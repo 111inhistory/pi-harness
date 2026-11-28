@@ -247,6 +247,35 @@ test('Codemode owns accumulated model usage without mutating the producer', { ti
   assert.equal(producerUsage.cost.total, 0.003);
 });
 
+test('Codemode forwards image controls and rejects caller-supplied transport options', { timeout: 20000 }, async () => {
+  const { pi, definitions } = registrationFixture();
+  installCapabilityCodemode(pi, () => () => true, () => () => true);
+  const image = { provider: 'fake-provider', id: 'fake-image' };
+  const requests: { aspectRatio: string | undefined; size: string | undefined }[] = [];
+  const ctx = {
+    tools: [], sessionManager: { getBranch: () => [] },
+    modelRegistry: {
+      getModelOfType: () => image,
+      async generateImages(_model: unknown, _context: unknown, options: { aspectRatio?: string; size?: string }) {
+        requests.push({ aspectRatio: options.aspectRatio, size: options.size });
+        return { content: [], stopReason: 'stop' };
+      },
+    },
+  } as unknown as ExtensionToolContext;
+  const result = await definitions.get('codemode')!.execute('image-options', { code: `
+    const image = { provider: 'fake-provider', id: 'fake-image' };
+    await models.generateImages(image, { prompt: 'fixture' }, { aspectRatio: '16:9', size: '2K' });
+    try {
+      await models.generateImages(image, { prompt: 'fixture' }, { apiKey: 'fake-key' });
+    } catch (error) {
+      if (String(error).includes('does not accept options.apiKey')) return { rejected: true };
+      throw error;
+    }
+    throw new Error('Transport options were accepted');` }, undefined, undefined, ctx);
+  assert.deepEqual(returnedValue(result), { rejected: true });
+  assert.deepEqual(requests, [{ aspectRatio: '16:9', size: '2K' }]);
+});
+
 const BIG_PARAMETER_GUIDANCE = `BIG_PARAMETER_GUIDANCE ${'describe the query in detail. '.repeat(40)}`;
 const BIG_PROMPT_GUIDELINE = `BIG_PROMPT_GUIDELINE ${'prefer short queries. '.repeat(40)}`;
 

@@ -160,7 +160,7 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
     ...(['classifier', 'image'] as const).map((type): CodemodeTool => ({
       name: type === 'classifier' ? 'models.classify' : 'models.generateImages', spread: true,
       async execute(value, { signal }) {
-        const [input, context] = argsOf(value);
+        const [input, context, options] = argsOf(value);
         if (!input || typeof input !== 'object') throw new Error('Expected a model catalog identity.');
         const { provider, id } = input as { provider?: unknown; id?: unknown };
         if (typeof provider !== 'string' || typeof id !== 'string') throw new Error('Expected model provider and id.');
@@ -177,7 +177,26 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
           }
           const model = registry.getModelOfType('image', provider, id);
           if (!model) throw new Error('Image model is not in the model catalog.');
-          const result = await registry.generateImages(model, context as ImagesContext, { signal });
+          // Expose the image controls without forwarding credentials or transport options.
+          const imageOptions: { aspectRatio?: string; size?: string } = {};
+          if (options != null) {
+            if (typeof options !== 'object' || Array.isArray(options)) {
+              throw new Error('models.generateImages() expects an options object.');
+            }
+            for (const [key, value] of Object.entries(options)) {
+              if (key !== 'aspectRatio' && key !== 'size') {
+                throw new Error(`models.generateImages() does not accept options.${key}.`);
+              }
+              if (typeof value !== 'string' || value.trim().length === 0) {
+                throw new Error(`models.generateImages() options.${key} must be a non-empty string.`);
+              }
+              imageOptions[key] = value.trim();
+            }
+          }
+          const result = await registry.generateImages(model, context as ImagesContext, {
+            signal,
+            ...imageOptions,
+          });
           addUsage(result.usage);
           return result;
         } finally { release(); }
