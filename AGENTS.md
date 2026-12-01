@@ -11,16 +11,17 @@
 - **不要保留兼容性**：重构或演进一次做干净。严禁保留冗余 shim、过渡包装层、兼容别名、旧版格式回退或 `.bak`／`.new` 文件；`src/` 与 `extensions/` 生产代码一律使用严格 TypeScript。必要的迁移仅由 `scripts/` 中显式离线工具执行，生产模块不包含旧格式读取、迁移逻辑或迁移专用导出。
 - **范围**：基于 Pi SDK 的 Coding Agent Harness，包含树状 Subagent 编排、Capability 按需发现与分支记忆、以及本机受管 IPC 通信（Unix Socket / Windows Named Pipe）。不扩展脱离 Harness 的外部调度服务。
 - **文档索引**：
-  - 项目目标与总览：[docs/00-scope.md](docs/00-scope.md)、[docs/README.md](docs/README.md)
-  - 公开接口与行为契约：[docs/interface-contract.md](docs/interface-contract.md)
-  - 模块所有权与运行时边界：[docs/architecture.md](docs/architecture.md)
-  - 配置与传输：[docs/harness-configuration.md](docs/harness-configuration.md)、[docs/provider-transports.md](docs/provider-transports.md)
-  - 异步 Shell：[docs/async-shell.md](docs/async-shell.md)
-  - 会话存储 v2 与分支恢复：[docs/subagent-storage.md](docs/subagent-storage.md)、[docs/capability-prompt-memory.md](docs/capability-prompt-memory.md)
-  - 提示词资产与写作规范：[prompts/README.md](prompts/README.md)、[docs/writing-guide.md](docs/writing-guide.md)
-  - 开发工作流：[docs/development-workflow.md](docs/development-workflow.md)；按变更规模执行，资源／平台专项只在相关路径触发
-  - 测试架构与文档关联：[docs/testing.md](docs/testing.md)、[test/contracts.json](test/contracts.json)
-  - 已知问题与待验收边界：[docs/known-issues.md](docs/known-issues.md)
+  - 总导航与系统地图：[docs/README.md](docs/README.md)、[docs/dev/map.md](docs/dev/map.md)、[docs/dev/dev-guide.md](docs/dev/dev-guide.md)
+  - 项目目标与范围：[docs/dev/00-scope.md](docs/dev/00-scope.md)
+  - 公开接口与行为契约：[docs/dev/interface-contract.md](docs/dev/interface-contract.md)
+  - 模块所有权与运行时边界：[docs/dev/architecture.md](docs/dev/architecture.md)
+  - 配置与传输：[docs/dev/harness-configuration.md](docs/dev/harness-configuration.md)、[docs/dev/provider-transports.md](docs/dev/provider-transports.md)
+  - 异步 Shell 与权限：[docs/dev/async-shell.md](docs/dev/async-shell.md)、[docs/dev/shell-permissions.md](docs/dev/shell-permissions.md)
+  - 会话存储 v3 与分支恢复：[docs/dev/subagent-storage.md](docs/dev/subagent-storage.md)、[docs/dev/capability-prompt-memory.md](docs/dev/capability-prompt-memory.md)
+  - 提示词资产与写作规范：[prompts/README.md](prompts/README.md)、[docs/dev/writing-guide.md](docs/dev/writing-guide.md)
+  - 开发工作流：[docs/dev/development-workflow.md](docs/dev/development-workflow.md)；按变更规模执行，资源／平台专项只在相关路径触发
+  - 测试架构与文档关联：[docs/dev/testing.md](docs/dev/testing.md)、[test/contracts.json](test/contracts.json)
+  - 已知问题与待验收边界：[docs/dev/known-issues.md](docs/dev/known-issues.md)
 - **资产与配置入口**：工具链与脚本以 `package.json`、`tsconfig.json` 为准；模型提示词正文统一存于 `prompts/*.json`（由 `src/prompt-text.ts` 加载），路由示例见 `config/subagent-routing.toml`，不在业务代码中硬编码额外副本。
 
 ## 2. 不可破坏的系统不变量
@@ -37,19 +38,19 @@
   - 面对随历史长度、工具数量、规则数、Actor 数量或订阅数线性/超线性增长的改动，需明确这些输入规模以及跨调用方的总时间/空间开销。排查嵌套扫描、重复重放/排序/序列化及同步主线程工作；先复用单次操作内的局部结果，再考虑是否引入持久缓存或索引。
   - 区分瞬时分配量、峰值活跃内存与销毁后滞留内存。核算共享历史、完整投影、缓冲区与排队任务；降低 CPU 开销不能作为无界滞留内存的理由。任何实质性复制或缓存都必须明确所有权、容量上界及实际的修改/复用理由。
   - 沿着 Map、闭包、未决 Promise 和监听器追踪强引用链，明确完成、取消、退订、断连、启动失败与根服务退役时的释放动作。仅抑制回调不等于摘除观察者；释放外层包装器时，若底层任务仍在运行，不得提前移除资源围栏。
-  - 弱引用仅描述可达性，不负责清理。`WeakMap` 无法抵消其他强引用路径，`WeakRef` 和 `FinalizationRegistry` 也不能替代确定性销毁。可观测的资源释放与滞留对象行为需分别验证，方法见[资源与复杂度验证](docs/testing.md#复杂度与资源验证)。
+  - 弱引用仅描述可达性，不负责清理。`WeakMap` 无法抵消其他强引用路径，`WeakRef` 和 `FinalizationRegistry` 也不能替代确定性销毁。可观测的资源释放与滞留对象行为需分别验证，方法见[资源与复杂度验证](docs/dev/testing.md#复杂度与资源验证)。
 - **保持架构审美与主体性，变丑前先停下并交用户拍板**：
   - 面对边缘追问或审查意见时，不机械顺从、不为应付极端巧合而叠床架屋（审美是启动复核的信号，但不能作为删除已证必要正确性约束的理由）。
   - 当识别出某处属于弱边界、继续加保护会让架构、状态机、接口或 Prompt 变拧巴时，**先停下添加机制，向用户简列：① 触发条件；② 用户可见失败/残留状态及影响范围；③ 恢复办法；④ 增加保护的代价与推荐取舍**，由用户拍板后再修改；未获确认前不私自放宽契约或把部分失败包装成成功。
-- **开发流程与代码注释**：编写生产代码前，先审阅受影响的架构与实际调用方，明确相关职责是保留、合并、删除、替换还是新增，再确定核心算法、数据所有权、开销与可达边界条件。按[开发工作流](docs/development-workflow.md)执行，说明篇幅随改动规模调整，无需动辄另写报告。非显而易见的设计原因与所有权边界须用英文注释说明，并随实现更新或删除过时保证。注释规范见[代码注释指南](docs/writing-guide.md#代码注释)；不要求为每个符号都写注释，也不得仅因旧注释或旧测试的描述而保留无用机制。
+- **开发流程与代码注释**：编写生产代码前，先审阅受影响的架构与实际调用方，明确相关职责是保留、合并、删除、替换还是新增，再确定核心算法、数据所有权、开销与可达边界条件。按[开发工作流](docs/dev/development-workflow.md)执行，说明篇幅随改动规模调整，无需动辄另写报告。非显而易见的设计原因与所有权边界须用英文注释说明，并随实现更新或删除过时保证。注释规范见[代码注释指南](docs/dev/writing-guide.md#代码注释)；不要求为每个符号都写注释，也不得仅因旧注释或旧测试的描述而保留无用机制。
 - **Prompt 资产改动原则**：
   - Prompt 是系统契约的一部分，严禁混入内部实现细节噪音（底层函数名、中间变量、特定实验反馈要求）；修改已打磨的提示词遵循最小改动原则，使用明确的技术动词与行为原语，杜绝空洞说教与反向诱导。
 
 - **测试依据与审查责任**：
   - 测试应关联有效设计的具体行为契约，或实际发现的缺陷及其触发条件；新增前先检查现有覆盖，优先扩展已有行为用例，不按函数、文件或提交数量机械增加测试。
   - 断言应有独立于被测实现的预期。禁止以同一算法同时生成实际值和期望值，或只验证夹具自行完成的行为；不得把绕过真实入口的辅助函数组合测试称为完整链路验收。
-  - 文档与测试关联 hook 仅作非阻塞提醒；不得要求配对修改或复核记录才能提交。检查通过、双方都有修改或已有复核记录，都不替代编码与审查 Agent 对行为契约、测试价值和缺失路径的核对。需要记录复核时，可用一行 `--review ID --reason TEXT --write` 命令更新记录，无需手工补 JSON；见[测试架构](docs/testing.md)。
-  - 单侧修改可自行复核，记录理由是可选的；不得为消除提醒而添加无意义的文案、断言或宽泛映射。合并重复覆盖时，应保留代次、归属、持久化、未知交接结果等必要边界，并用已发现缺陷的复现条件验证回归。登记与复核用法见[测试架构](docs/testing.md)。
+  - 文档与测试关联 hook 仅作非阻塞提醒；不得要求配对修改或复核记录才能提交。检查通过、双方都有修改或已有复核记录，都不替代编码与审查 Agent 对行为契约、测试价值和缺失路径的核对。需要记录复核时，可用一行 `--review ID --reason TEXT --write` 命令更新记录，无需手工补 JSON；见[测试架构](docs/dev/testing.md)。
+  - 单侧修改可自行复核，记录理由是可选的；不得为消除提醒而添加无意义的文案、断言或宽泛映射。合并重复覆盖时，应保留代次、归属、持久化、未知交接结果等必要边界，并用已发现缺陷的复现条件验证回归。登记与复核用法见[测试架构](docs/dev/testing.md)。
 
 ## 4. 常用命令与验证门禁
 
@@ -66,9 +67,10 @@ npm run test:typed
 node --import tsx --test test/typed/parent-coordination-model.test.ts
 node --import tsx --test test/typed/subagent-surface.test.ts
 
-# 4) Prompt、配置与文档自检（JSON 合法性与 Markdown 技术语言/链接验证）
+# 4) Prompt、配置与文档自检（JSON 合法性、链接、技术语言与写作审计）
 npm run check:json
 npm run check:docs
+npm run check:docs -- --audit
 
 # 5) 可选的测试与文档契约审计（pre-commit 仅提醒，不阻塞提交；直接 CLI 返回审计状态）
 npm run check:test-contracts
@@ -84,7 +86,7 @@ git diff --cached
 ## 5. 隐私、Git 卫生与多 Agent 协作
 
 - **严禁提交本机真实信息**：代码、测试 fixture 与文档统一使用合成占位数据（如 `fake-provider`、`fake-model`、`/tmp/project`）。严禁提交真实 API Key、OAuth Token、主机名或开发机隐私路径。
-- **历史与文档分离**：公共文档（`docs/*.md`）只描述当前有效设计与接口契约，不写阶段进度表；代码审查与复现材料归入 `docs/reviews/`，淘汰/过时方案归入 `docs/archive/`。
+- **文档同步与清理（代码变更完毕后必做）**：开发文档位于 `docs/dev/`，用户文档预留于 `docs/user/`，不设 `archive/` 目录（历史由 Git 留存）。未实现的活跃提案放 `docs/dev/proposals/`，仍有现实意义的审查放 `docs/dev/reviews/`。代码变更完毕后，必须在同一交付中同步受影响的唯一主文档、清理已被替代的旧表述，并直接删除已落地的提案与已闭环的审查（长期教训提炼进 `LESSONS.md`）。
 - **提交拆分与依赖顺序**：
   - 开始暂存前，按可独立审查、解释和回退的行为列出提交边界；实现涉及多个功能或层次时，先拆分再提交，不能以“同一轮完成”或“已一起复核”为由一次打包。
   - 每个提交只表达一个完整意图，并包含该行为必需的实现、测试与当前契约文档。不要机械按文件类型拆成“代码提交”“测试提交”“文档提交”，也不要把独立的重构、功能、CI 或规范修改混在一起。

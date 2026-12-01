@@ -47,7 +47,7 @@
 - 改断言或删除旧测试前，回到对应的用户行为要求：究竟是要求已经改变，还是实现偏离了要求。不能仅因新类型已落定，就把旧行为测试判为过时。
 - 类型、测试和文档检查通过之后，仍需核对用户实际会看到的输出和收到的通知；工程一致性不能替代需求正确性。
 
-当前设计见[架构](docs/architecture.md)与[接口契约](docs/interface-contract.md)，模型验证见[测试说明](docs/testing.md)。
+当前设计见[架构](docs/dev/architecture.md)与[接口契约](docs/dev/interface-contract.md)，模型验证见[测试说明](docs/dev/testing.md)。
 
 ## L008：所有输出都要明确截断策略
 

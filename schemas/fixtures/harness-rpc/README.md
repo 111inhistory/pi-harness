@@ -1,6 +1,6 @@
 # Harness RPC 语言无关夹具
 
-本目录是 Harness RPC 线协议的测试向量，面向任意语言的解析器实现。夹具是普通 JSON／NDJSON 文本；`schemas/harness-rpc.schema.json` 与 `schemas/harness-rpc.manifest.json` 是生成的机器可读 schema 与方法清单。Git 追踪定义源码、夹具和 `schemas/SHA256SUMS`，不追踪这两个 JSON；运行 `npm run check:rpc-schema` 会校验 SHA-256 并生成本地文件。GitHub Actions 的 Harness RPC schema 工作流提供包含 JSON、校验和、文档与夹具的 artifact，下载入口见 [Schema 附录](../../../docs/harness-rpc-schema.md)。仓库内的 `scripts/check-rpc-schema.mjs` 只是 CI 校验器，不是其他语言的运行时依赖。
+本目录是 Harness RPC 线协议的测试向量，面向任意语言的解析器实现。夹具是普通 JSON／NDJSON 文本；`schemas/harness-rpc.schema.json` 与 `schemas/harness-rpc.manifest.json` 是生成的机器可读 schema 与方法清单。Git 追踪定义源码、夹具和 `schemas/SHA256SUMS`，不追踪这两个 JSON；运行 `npm run check:rpc-schema` 会校验 SHA-256 并生成本地文件。GitHub Actions 的 Harness RPC schema 工作流提供包含 JSON、校验和、文档与夹具的 artifact，下载入口见 [Schema 附录](../../../docs/dev/harness-rpc-schema.md)。仓库内的 `scripts/check-rpc-schema.mjs` 只是 CI 校验器，不是其他语言的运行时依赖。
 
 ## 目录
 

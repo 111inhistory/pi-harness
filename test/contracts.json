@@ -6,7 +6,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "## 配置位置与生效时间"
         }
       ],
@@ -21,14 +21,26 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "## Hooks"
+        },
+        {
+          "path": "docs/dev/interface-contract.md",
+          "heading": "## Hooks 与配置刷新"
+        },
+        {
+          "path": "docs/dev/architecture.md",
+          "heading": "## Hooks 与配置生命周期"
         }
       ],
       "tests": [
         "test/typed/hooks-sdk.test.ts",
         "test/typed/hooks-classifier-sdk.test.ts",
-        "test/typed/hooks-stats.test.ts"
+        "test/typed/hooks-stats.test.ts",
+        "test/typed/hooks-classify.test.ts",
+        "test/typed/hooks-projection.test.ts",
+        "test/typed/hooks-when.test.ts",
+        "test/typed/tool-observation.test.ts"
       ]
     },
     {
@@ -36,7 +48,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### Hook 查询"
         }
       ],
@@ -50,7 +62,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/testing.md",
+          "path": "docs/dev/testing.md",
           "heading": "## 提交前关联检查"
         }
       ],
@@ -63,7 +75,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 原生发现入口与 Codemode"
         }
       ],
@@ -80,7 +92,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "## Codemode"
         }
       ],
@@ -94,18 +106,19 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 原生发现入口与 Codemode"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### `/capability` 命令"
         }
       ],
       "tests": [
         "test/typed/capability-reachability.test.ts",
         "test/typed/capability-command.test.ts",
-        "test/typed/capability-command-picker.test.ts"
+        "test/typed/capability-command-picker.test.ts",
+        "test/typed/tui-picker-input.test.ts"
       ]
     },
     {
@@ -113,7 +126,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "### 延迟 schema"
         }
       ],
@@ -129,11 +142,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "### 默认禁用种子"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### `/capability` 命令"
         }
       ],
@@ -148,11 +161,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 内部批量检索与增量提交"
         },
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "### 搜索"
         }
       ],
@@ -167,11 +180,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 主 Agent 的可见范围"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 工具指引与缓存前缀"
         }
       ],
@@ -186,11 +199,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/capability-prompt-memory.md",
+          "path": "docs/dev/capability-prompt-memory.md",
           "heading": "## 压缩与未使用能力淘汰"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 压缩时收缩发现能力"
         }
       ],
@@ -205,7 +218,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 主 Agent 的可见范围"
         }
       ],
@@ -221,7 +234,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 主 Agent 的可见范围"
         }
       ],
@@ -235,7 +248,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/provider-transports.md",
+          "path": "docs/dev/provider-transports.md",
           "heading": "## 工具与指引更新"
         }
       ],
@@ -250,7 +263,7 @@
       "failure": "Strict CLI tool allowlist keeps an MCP registration but the SDK silently refuses to activate a non-matching member; the discovery record could still list the unactivated tool, so request memory advertised a tool the session could not call.",
       "docs": [
         {
-          "path": "docs/known-issues.md",
+          "path": "docs/dev/known-issues.md",
           "heading": "### 严格工具 allowlist 下的激活记忆不一致"
         }
       ],
@@ -263,7 +276,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "## 模型 Preset"
         }
       ],
@@ -276,7 +289,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "## 模型 Preset"
         }
       ],
@@ -293,7 +306,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/provider-transports.md",
+          "path": "docs/dev/provider-transports.md",
           "heading": "## 缓存标识"
         }
       ],
@@ -310,7 +323,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/provider-transports.md",
+          "path": "docs/dev/provider-transports.md",
           "heading": "## 工具与指引更新"
         }
       ],
@@ -325,7 +338,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/provider-transports.md",
+          "path": "docs/dev/provider-transports.md",
           "heading": "## 对话中 effort"
         }
       ],
@@ -339,7 +352,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "## 配置位置与生效时间"
         }
       ],
@@ -355,11 +368,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/provider-transports.md",
+          "path": "docs/dev/provider-transports.md",
           "heading": "## 工具与指引更新"
         },
         {
-          "path": "docs/capability-prompt-memory.md",
+          "path": "docs/dev/capability-prompt-memory.md",
           "heading": "## 时序与缓存行为"
         }
       ],
@@ -375,7 +388,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "## `/btw` 独立问答"
         }
       ],
@@ -391,7 +404,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 终端结果折叠"
         }
       ],
@@ -404,11 +417,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 跨 session 消息"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 广播"
         }
       ],
@@ -425,11 +438,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "### 外部 Socket"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 跨 session 消息"
         }
       ],
@@ -449,11 +462,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## 执行顺序"
         },
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## 审批模式"
         }
       ],
@@ -472,7 +485,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## 自动审查"
         }
       ],
@@ -486,11 +499,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## 静态命令策略"
         },
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## Codex WASM 策略程序"
         }
       ],
@@ -503,11 +516,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## 命令入口与状态"
         },
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## 边界"
         }
       ],
@@ -521,7 +534,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## Shell 执行前检查"
         }
       ],
@@ -535,11 +548,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/async-shell.md",
+          "path": "docs/dev/async-shell.md",
           "heading": "## 创建与查询"
         },
         {
-          "path": "docs/async-shell.md",
+          "path": "docs/dev/async-shell.md",
           "heading": "## 输入"
         }
       ],
@@ -555,11 +568,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/async-shell.md",
+          "path": "docs/dev/async-shell.md",
           "heading": "## 安装"
         },
         {
-          "path": "docs/async-shell.md",
+          "path": "docs/dev/async-shell.md",
           "heading": "## 当前限制"
         }
       ],
@@ -572,11 +585,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 创建、执行与恢复"
         },
         {
-          "path": "docs/provider-transports.md",
+          "path": "docs/dev/provider-transports.md",
           "heading": "## 缓存标识"
         }
       ],
@@ -590,7 +603,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 创建、执行与恢复"
         }
       ],
@@ -607,11 +620,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### `/subagent` 命令"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 用户查看入口"
         }
       ],
@@ -627,15 +640,15 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### Subagent 调用形态"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### Subagent 提示词装配"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 通信指引"
         }
       ],
@@ -648,19 +661,19 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "### Fresh routing Presets"
         },
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "## Subagent"
         },
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "### 路由重试"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 思考强度"
         }
       ],
@@ -671,7 +684,9 @@
         "test/typed/subagent-runtime-config.test.ts",
         "test/typed/root-service-propagation.test.ts",
         "test/typed/session-model-runtime.test.ts",
-        "test/typed/runtime-domain-contract.test.ts"
+        "test/typed/runtime-domain-contract.test.ts",
+        "test/typed/config-toml-migration.test.ts",
+        "test/typed/routing-v4-migration.test.ts"
       ]
     },
     {
@@ -679,19 +694,19 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 结果与历史"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 显式交付与收尾提醒"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 普通消息投递"
         },
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "### 原生交接"
         }
       ],
@@ -711,7 +726,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/harness-configuration.md",
+          "path": "docs/dev/harness-configuration.md",
           "heading": "### Budget"
         }
       ],
@@ -727,15 +742,15 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 等待子任务"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 显式交付与收尾提醒"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 广播"
         }
       ],
@@ -748,7 +763,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 退役、树切换与写入权限"
         }
       ],
@@ -766,15 +781,15 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/subagent-storage.md",
+          "path": "docs/dev/subagent-storage.md",
           "heading": "## 4. 架构"
         },
         {
-          "path": "docs/subagent-storage.md",
+          "path": "docs/dev/subagent-storage.md",
           "heading": "## 5. 关键流程"
         },
         {
-          "path": "docs/subagent-storage.md",
+          "path": "docs/dev/subagent-storage.md",
           "heading": "## 6. 版本边界与离线迁移"
         }
       ],
@@ -795,7 +810,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 通信指引"
         }
       ],
@@ -808,47 +823,47 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### Subagent 调用形态"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 内部批量检索与增量提交"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 结果与历史"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 广播"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 跨 session 消息"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 显式交付与收尾提醒"
         },
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 普通消息投递"
         },
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "### 外部 Socket"
         },
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 创建、执行与恢复"
         },
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 退役、树切换与写入权限"
         },
         {
-          "path": "docs/subagent-storage.md",
+          "path": "docs/dev/subagent-storage.md",
           "heading": "## 4. 架构"
         }
       ],
@@ -861,7 +876,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "### 外部 Socket"
         }
       ],
@@ -874,7 +889,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 插件注册"
         }
       ],
@@ -887,7 +902,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/shell-permissions.md",
+          "path": "docs/dev/shell-permissions.md",
           "heading": "## Codex WASM 策略程序"
         }
       ],
@@ -900,7 +915,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/subagent-storage.md",
+          "path": "docs/dev/subagent-storage.md",
           "heading": "### 4.3 所属权与 Fork：写时复制"
         }
       ],
@@ -918,7 +933,8 @@
         }
       ],
       "tests": [
-        "test/typed/prompt-text.test.ts"
+        "test/typed/prompt-text.test.ts",
+        "test/typed/tool-prompts.test.ts"
       ]
     },
     {
@@ -926,11 +942,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/capability-prompt-memory.md",
+          "path": "docs/dev/capability-prompt-memory.md",
           "heading": "## 时序与缓存行为"
         },
         {
-          "path": "docs/capability-prompt-memory.md",
+          "path": "docs/dev/capability-prompt-memory.md",
           "heading": "## 原生发现边界"
         }
       ],
@@ -943,7 +959,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/async-shell.md",
+          "path": "docs/dev/async-shell.md",
           "heading": "## Harness 接入"
         }
       ],
@@ -957,7 +973,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### Shell Job 观察"
         }
       ],
@@ -972,11 +988,11 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "## 工具权限管理"
         },
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## 所有权"
         }
       ],
@@ -994,19 +1010,19 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "## Harness RPC 独立接口"
         },
         {
-          "path": "docs/architecture.md",
+          "path": "docs/dev/architecture.md",
           "heading": "## Harness RPC 独立接口"
         },
         {
-          "path": "docs/harness-rpc-schema.md",
+          "path": "docs/dev/harness-rpc-schema.md",
           "heading": "# Harness RPC Schema"
         },
         {
-          "path": "docs/harness-rpc-wire-spec.md",
+          "path": "docs/dev/harness-rpc-wire-spec.md",
           "heading": "# Harness RPC 线协议规范"
         }
       ],
@@ -1020,7 +1036,8 @@
         "test/typed/harness-rpc-subprocess.test.ts",
         "test/typed/harness-rpc-schema.test.ts",
         "test/typed/harness-rpc-application.test.ts",
-        "test/typed/harness-rpc-main.test.ts"
+        "test/typed/harness-rpc-main.test.ts",
+        "test/typed/main-controls.test.ts"
       ]
     },
     {
@@ -1028,7 +1045,7 @@
       "kind": "design",
       "docs": [
         {
-          "path": "docs/interface-contract.md",
+          "path": "docs/dev/interface-contract.md",
           "heading": "### 子会话"
         }
       ],

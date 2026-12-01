@@ -436,7 +436,7 @@ if (!fs.existsSync(fixtureManifest)) {
 const schemaDocument = `${JSON.stringify(HARNESS_RPC_SCHEMA, null, 2)}\n`;
 const manifestDocument = `${JSON.stringify({
   protocolVersion: HARNESS_RPC_PROTOCOL_VERSION,
-  spec: 'docs/harness-rpc-wire-spec.md',
+  spec: 'docs/dev/harness-rpc-wire-spec.md',
   schema: 'schemas/harness-rpc.schema.json',
   transport: {
     framing: 'newline-delimited-json',

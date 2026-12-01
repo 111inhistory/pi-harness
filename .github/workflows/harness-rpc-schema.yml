@@ -83,5 +83,5 @@ jobs:
             schemas/harness-rpc.manifest.json
             schemas/SHA256SUMS
             schemas/fixtures/harness-rpc/
-            docs/harness-rpc-wire-spec.md
-            docs/harness-rpc-schema.md
+            docs/dev/harness-rpc-wire-spec.md
+            docs/dev/harness-rpc-schema.md

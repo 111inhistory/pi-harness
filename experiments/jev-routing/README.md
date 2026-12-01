@@ -6,7 +6,7 @@
 
 ## 1. 架构与边界规范
 
-依据历史设计 `docs/archive/subagent-routing-experiment.md` 与 `docs/archive/subagent-contract.md`；当前运行契约见 `docs/interface-contract.md`。
+依据早期历史设计（已从工作树移除，见 Git 历史）；当前运行契约见 `docs/dev/interface-contract.md`。
 
 1. **两阶段串行调用**：
    - **阶段 1（Role 选择）**：输入完整的任务说明（`delegated_assignment = # Batch context + # Task`，以及可选的 `startup_context`），在候选角色（`researcher`、`executor`、`reviewer`）中单选。

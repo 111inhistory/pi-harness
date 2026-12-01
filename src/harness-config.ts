@@ -51,10 +51,11 @@ export interface HarnessConfig {
     /**
      * Blacklist patterns (exact names, a trailing `*` prefix, or
      * `mcp://server` / `namespace://name`) applied as the `startup` source.
-     * A blacklisted tool never enters model discovery or execution and is
-     * inherited as a denial; adding it to base or activating it never overrides
-     * the prohibition. An explicit branch `blacklist remove` can override the
-     * matching target for the session.
+     * At a chain root, an explicit base/Preset selection can override the local
+     * startup ban while keeping the stored record; in child sessions the same
+     * patterns act as an ancestor fence that no child base or Preset can lift.
+     * Ordinary activation and discovery always respect active bans. An explicit
+     * branch `blacklist remove` can override the matching target for the session.
      */
     readonly blacklist: readonly string[];
     /**

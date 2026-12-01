@@ -4,7 +4,7 @@ import { join, dirname, resolve } from 'node:path';
 /**
  * Self-check script for documentation assets:
  * 1. Link integrity: ensures all internal relative Markdown links point to existing files.
- * 2. Technical language: verifies writing guidelines from docs/writing-guide.md:
+ * 2. Technical language: verifies writing guidelines from docs/dev/writing-guide.md:
  *    - code fence balance (unclosed ``` blocks)
  *    - avoided packaging verbs (e.g. "进行检查") and vague conditions (e.g. "基本上", "适当")
  *    - mixed half-width punctuation after Chinese characters
@@ -55,7 +55,7 @@ let totalLinksChecked = 0;
 
 const linkPattern = /\[([^\]]+)\]\(([^)]+)\)/g;
 
-// Packaging phrases and vague conditions defined in docs/writing-guide.md
+// Packaging phrases and vague conditions defined in docs/dev/writing-guide.md
 const packagingPatterns = [
   { pattern: /进行(检查|处理|测试|分析|验证|修改|更新|评估|排查)/g, label: '包装动词 (直接使用动词，不写"进行...")' },
   { pattern: /基本上/g, label: '模糊条件词 (写明具体条件，不用"基本上")' },
@@ -115,7 +115,7 @@ for (const file of mdFiles) {
   // Normalize native Windows paths before checking document categories.
   const portableFile = file.replaceAll('\\', '/');
   const isHistoricOrMeta =
-    portableFile.includes('/archive/') ||
+    portableFile.includes('/proposals/') ||
     portableFile.includes('/reviews/') ||
     portableFile.endsWith('writing-guide.md');
 
