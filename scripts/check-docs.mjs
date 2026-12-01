@@ -1,17 +1,21 @@
+import { execFileSync } from 'node:child_process';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, dirname, resolve } from 'node:path';
 
 /**
  * Self-check script for documentation assets:
- * 1. Link integrity: ensures all internal relative Markdown links point to existing files.
+ * 1. Link integrity: ensures all internal relative Markdown links and #anchors point to existing targets.
  * 2. Technical language: verifies writing guidelines from docs/dev/writing-guide.md:
  *    - code fence balance (unclosed ``` blocks)
  *    - avoided packaging verbs (e.g. "进行检查") and vague conditions (e.g. "基本上", "适当")
  *    - mixed half-width punctuation after Chinese characters
+ * 3. Optional prose audit: npm run check:docs -- --audit [file ...]
+ *    Reports review candidates without failing the check.
  */
 
 const rootDocs = [
   'AGENTS.md',
+  'LESSONS.md',
   'README.md',
   'prompts/README.md',
 ];
@@ -39,10 +43,15 @@ async function collectMarkdownFiles(dir) {
   }
 }
 
-const args = process.argv.slice(2);
+const stagedAudit = process.argv.includes('--audit-staged', 2);
+const audit = stagedAudit || process.argv.includes('--audit', 2);
+const args = process.argv.slice(2).filter(arg => arg !== '--audit' && arg !== '--audit-staged');
 let mdFiles = [];
 
-if (args.length > 0) {
+if (stagedAudit) {
+  const paths = execFileSync('git', ['diff', '--cached', '--name-only', '--diff-filter=ACMRT', '-z'], { encoding: 'utf8' });
+  mdFiles = paths.split('\0').filter(path => path.endsWith('.md'));
+} else if (args.length > 0) {
   mdFiles = args;
 } else {
   const dirFiles = (await Promise.all(docDirs.map(collectMarkdownFiles))).flat();
@@ -51,6 +60,7 @@ if (args.length > 0) {
 
 const linkErrors = [];
 const languageErrors = [];
+const auditFindings = [];
 let totalLinksChecked = 0;
 
 const linkPattern = /\[([^\]]+)\]\(([^)]+)\)/g;
@@ -62,48 +72,127 @@ const packagingPatterns = [
   { pattern: /适当/g, label: '模糊条件词 (写明具体条件，不用"适当")' },
 ];
 
+// Detect explicit references to an implementation phase, not ordinary runtime turns.
+const phaseWording = /(?:不纳入|不在)(?:本轮|本阶段|当前[^。；，]{0,24}重构)|不作为(?:本轮|本阶段)配置项|(?:本轮|本阶段)(?:暂不|仅做)|本条目记录/;
+// Three consecutive exclusions are a review signal. A single caveat can answer the reader's question.
+const stackedExclusions = /不(?:改写|读取|添加|引入|复制|提供|承诺|保证|支持|允许)[^，、。；！？]*[，、]\s*(?:也|且)?不[^，、。；！？]*[，、]\s*(?:也|且)?不/;
+
+const headingCache = new Map();
+const htmlAnchorPattern = /<(?:a|span|div|section|h[1-6])\b[^>]*\b(?:id|name)=["']([^"']+)["']/gi;
+
+function slugifyHeading(text) {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/(^|\s)_([^_]+)_(?=\s|$)/g, '$1$2')
+    .replace(/[^\p{L}\p{N}\s_-]/gu, '')
+    .replace(/\s+/g, '-');
+}
+
+async function headingsFor(absPath) {
+  let cached = headingCache.get(absPath);
+  if (cached !== undefined) return cached;
+  const text = await readFile(absPath, 'utf8');
+  const slugs = new Set();
+  const counts = new Map();
+  let inCode = false;
+  for (const line of text.split('\n')) {
+    if (line.trim().startsWith('```')) { inCode = !inCode; continue; }
+    if (inCode) continue;
+    for (const htmlAnchor of line.matchAll(htmlAnchorPattern)) {
+      const id = htmlAnchor[1].trim().toLowerCase();
+      if (id) slugs.add(id);
+    }
+    const heading = line.match(/^#{1,6}\s+(.+)$/);
+    if (!heading) continue;
+    const base = slugifyHeading(heading[1]);
+    const count = counts.get(base) ?? 0;
+    slugs.add(count === 0 ? base : `${base}-${count}`);
+    counts.set(base, count + 1);
+  }
+  headingCache.set(absPath, slugs);
+  return slugs;
+}
+
 for (const file of mdFiles) {
-  const content = await readFile(file, 'utf8');
+  const content = stagedAudit
+    ? execFileSync('git', ['show', `:${file}`], { encoding: 'utf8' })
+    : await readFile(file, 'utf8');
   const lines = content.split('\n');
 
   // --- 1. Link Check ---
-  let match;
-  while ((match = linkPattern.exec(content)) !== null) {
-    const rawTarget = match[2].trim();
-    // Skip external URLs, mailto and page-local anchors
-    if (
-      rawTarget.startsWith('http://') ||
-      rawTarget.startsWith('https://') ||
-      rawTarget.startsWith('mailto:') ||
-      rawTarget.startsWith('#')
-    ) {
-      continue;
-    }
+  if (!stagedAudit) {
+    let inLinkCode = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) { inLinkCode = !inLinkCode; continue; }
+      if (inLinkCode) continue;
+      for (const match of line.matchAll(linkPattern)) {
+        const rawTarget = match[2].trim();
+        if (
+          rawTarget.startsWith('http://') ||
+          rawTarget.startsWith('https://') ||
+          rawTarget.startsWith('mailto:')
+        ) {
+          continue;
+        }
 
-    totalLinksChecked++;
-    const [pathPart] = rawTarget.split('#');
-    if (!pathPart) continue;
+        totalLinksChecked++;
+        const hashIndex = rawTarget.indexOf('#');
+        const pathPart = hashIndex === -1 ? rawTarget : rawTarget.slice(0, hashIndex);
+        let anchorPart = '';
+        if (hashIndex !== -1) {
+          const rawAnchor = rawTarget.slice(hashIndex + 1);
+          try {
+            anchorPart = decodeURIComponent(rawAnchor);
+          } catch {
+            linkErrors.push({
+              file,
+              line: i + 1,
+              rawTarget,
+              message: `Invalid anchor encoding: #${rawAnchor}`,
+            });
+            continue;
+          }
+        }
+        const targetPath = pathPart ? resolve(dirname(file), pathPart) : resolve(file);
 
-    const targetPath = resolve(dirname(file), pathPart);
-    try {
-      await stat(targetPath);
-    } catch {
-      // Find line number
-      const offset = match.index;
-      const lineNum = content.slice(0, offset).split('\n').length;
-      linkErrors.push({
-        file,
-        line: lineNum,
-        rawTarget,
-        message: `Dead link: target does not exist (${pathPart})`,
-      });
+        let targetStat;
+        try {
+          targetStat = await stat(targetPath);
+        } catch {
+          linkErrors.push({
+            file,
+            line: i + 1,
+            rawTarget,
+            message: `Dead link: target does not exist (${pathPart})`,
+          });
+          continue;
+        }
+
+        if (anchorPart && targetStat.isFile() && targetPath.endsWith('.md')) {
+          const slugs = await headingsFor(targetPath);
+          if (!slugs.has(anchorPart.toLowerCase())) {
+            linkErrors.push({
+              file,
+              line: i + 1,
+              rawTarget,
+              message: `Dead anchor: #${anchorPart} not found in ${pathPart || file}`,
+            });
+          }
+        }
+      }
     }
   }
 
   // --- 2. Technical Language Check ---
   // Unclosed code fences
   const fences = content.match(/^```/gm) || [];
-  if (fences.length % 2 !== 0) {
+  if (!stagedAudit && fences.length % 2 !== 0) {
     languageErrors.push({
       file,
       line: lines.length,
@@ -111,7 +200,7 @@ for (const file of mdFiles) {
     });
   }
 
-  // Skip archive, reviews, and writing-guide itself from prose rule enforcement
+  // Skip proposals, reviews, and writing-guide itself from prose rule enforcement.
   // Normalize native Windows paths before checking document categories.
   const portableFile = file.replaceAll('\\', '/');
   const isHistoricOrMeta =
@@ -132,6 +221,20 @@ for (const file of mdFiles) {
 
       // Strip inline code blocks before inspecting prose
       const prose = line.replace(/`[^`]+`/g, '');
+
+      if (audit && !/^\s*(?:[|>#]|!\[)/.test(prose)) {
+        const phase = phaseWording.exec(prose);
+        if (phase) {
+          auditFindings.push(`${file}:${i + 1}: 阶段措辞「${phase[0]}」；核对是否应改为当前事实或移入历史记录。`);
+        }
+        const exclusions = stackedExclusions.exec(prose);
+        if (exclusions) {
+          const firstClause = exclusions[0].split(/[，、]/, 1)[0];
+          auditFindings.push(`${file}:${i + 1}: 连续排除项（从「${firstClause}」开始）；核对是否可先写当前行为。`);
+        }
+      }
+
+      if (stagedAudit) continue;
 
       // Check mixed punctuation (Chinese character followed directly by half-width comma or period)
       if (/[\u4e00-\u9fa5],/.test(prose) || /[\u4e00-\u9fa5]\./.test(prose)) {
@@ -166,7 +269,7 @@ if (linkErrors.length > 0) {
   for (const err of linkErrors) {
     console.error(`  - ${err.file}:${err.line} -> ${err.rawTarget} (${err.message})`);
   }
-} else {
+} else if (!stagedAudit) {
   console.log(`[Link Check] Passed: verified ${totalLinksChecked} local link(s) across ${mdFiles.length} file(s).`);
 }
 
@@ -176,8 +279,13 @@ if (languageErrors.length > 0) {
   for (const err of languageErrors) {
     console.error(`  - ${err.file}:${err.line}: ${err.message}`);
   }
-} else {
-  console.log(`[Technical Language Check] Passed: all active documents follow writing guidelines.`);
+} else if (!stagedAudit) {
+  console.log('[Technical Language Check] Passed: no violations of the enforced language rules.');
+}
+
+if (audit && (!stagedAudit || auditFindings.length > 0)) {
+  console.log(`[Prose Audit] ${auditFindings.length} item(s) for review:`);
+  for (const finding of auditFindings) console.log(`  - ${finding}`);
 }
 
 if (failed) {
