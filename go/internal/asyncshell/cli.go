@@ -23,6 +23,7 @@ var Usage = strings.Join([]string{
 	"pi-job key <id> <key>",
 	"pi-job cancel <id>",
 	"pi-job __host <create|cancel|send|key> ...   (host protocol; one JSON result on stdout)",
+	"pi-job __host cancel <id> --status   (terminal state only; never consumes output)",
 }, "\n")
 
 // usageErrors is TS USAGE_ERRORS.
@@ -359,20 +360,23 @@ func run(argv []string, machine bool) (err error) {
 		}
 		return report(result, machine)
 	case "cancel":
-		var id string
-		var extra []string
-		if len(rest) > 0 {
-			id = rest[0]
+		if len(rest) == 0 {
+			_, idErr := requireId("", "cancel")
+			return idErr
 		}
-		if len(rest) > 1 {
-			extra = rest[1:]
-		}
-		if len(extra) != 0 {
-			return aserr.New("invalid_command_args", "cancel takes one task id.")
-		}
-		taskID, idErr := requireId(id, "cancel")
+		taskID, idErr := requireId(rest[0], "cancel")
 		if idErr != nil {
 			return idErr
+		}
+		statusOnly := len(rest) == 2 && rest[1] == "--status"
+		if len(rest) > 1 && !statusOnly {
+			return aserr.New("invalid_command_args", "cancel accepts only a task id and the host-only --status option.")
+		}
+		// The host-only status read exists so an owner retirement can report the
+		// terminal state a released Job really reached; the plain CLI keeps its
+		// documented poll increment.
+		if statusOnly && !machine {
+			return aserr.New("invalid_command_args", "cancel --status is a host-only option.")
 		}
 		dir, dirErr := TaskDirectory(taskID, StateRoot())
 		if dirErr != nil {
@@ -382,6 +386,15 @@ func run(argv []string, machine bool) (err error) {
 			return err
 		}
 		if machine {
+			if statusOnly {
+				// Status only: the caller needs the proven terminal state without
+				// consuming the unread window, so the shared cursor stays put.
+				status, statusErr := StatusTask(dir)
+				if statusErr != nil {
+					return statusErr
+				}
+				return report(status, machine)
+			}
 			// The host reports the Job to the model, so a cancel is a delivery
 			// window rather than a sequential CLI increment.
 			window, windowErr := WindowTask(dir)
