@@ -333,3 +333,48 @@ func TestHostCreateRegistersCallIDAndStripsItFromTheShell(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// A cancelled pipe task must end its whole process group, including a process
+// that ignores the stop signal after its shell exits. The runner keeps the group
+// leader alive until the group is removed, so the safer kill stage stays
+// authorized instead of refusing an unprovable group.
+func TestPipeCancelStopsTreeThatIgnoresStopSignals(t *testing.T) {
+	binary := buildPiJob(t)
+	for _, shape := range []string{"trap", "grandchild"} {
+		t.Run(shape, func(t *testing.T) {
+			root := taskRoot(t)
+			argv, pidFile := stopIgnoringCommand(t, t.TempDir(), shape)
+			result := requireHostCreate(t, binary, root, append([]string{"--wait", "0", "--pipe", "--"}, argv...)...)
+			paths := taskPaths(taskDirFromResult(result))
+			treePid := readPidFile(t, pidFile)
+			cancelled, stderr, err := hostResult(t, binary, root, "", nil, "cancel", result.ID)
+			if err != nil {
+				t.Fatalf("cancel failed: %v\n%s", err, stderr)
+			}
+			if cancelled.Status != StatusCancelled {
+				t.Fatalf("cancel result = %#v, want cancelled", cancelled)
+			}
+			waitTaskClosed(t, root, result.ID)
+			requireTaskTreeGone(t, paths, treePid)
+			state := readStateFile(paths, safeReadTask(paths))
+			if state.Status != StatusCancelled {
+				t.Fatalf("state = %s, want cancelled", state.Status)
+			}
+		})
+	}
+}
+
+// A deadline owns the task's own tree even after the command exited: the runner
+// keeps the group's leader present while descendants still run, so the timeout
+// stops them instead of letting output outlive the deadline.
+func TestPipeTimeoutStopsADescendantThatOutlivesTheCommand(t *testing.T) {
+	binary := buildPiJob(t)
+	root := taskRoot(t)
+	argv := deadlineTreeCommand(t, t.TempDir())
+	result := requireHostCreate(t, binary, root, append([]string{"--wait", "10s", "--timeout", "300ms", "--pipe", "--"}, argv...)...)
+	if result.Status != StatusTimedOut {
+		t.Fatalf("result = %#v, want timed_out", result)
+	}
+	waitTaskClosed(t, root, result.ID)
+	requireTaskTreeGone(t, taskPaths(taskDirFromResult(result)))
+}

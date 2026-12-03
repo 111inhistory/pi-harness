@@ -3,18 +3,10 @@
 package asyncshell
 
 import (
-	"errors"
 	"os"
-	"syscall"
 
 	"pijob/internal/asyncshell/aserr"
 	"pijob/internal/asyncshell/proc"
-)
-
-const (
-	pipeTermWaitMs         = 2_000
-	pipeKillWaitMs         = 2_000
-	pipeOwnershipTimeoutMs = 5_000
 )
 
 // pipeSupported reports that this platform has a proven process-tree stop path.
@@ -53,77 +45,11 @@ func awaitMonitorHandoff(TaskPaths) error { return nil }
 
 // pipeSupervise gives the monitor the process-group liveness it drains against.
 func pipeSupervise(paths TaskPaths) (alive func() bool, release func()) {
-	return func() bool { return pipeTreeAlive(paths) }, func() {}
-}
-
-// pipeTreeGone is true only for an explicit ESRCH for the recorded process
-// group. EPERM and other failures are not proof of exit.
-func pipeTreeGone(record *ownershipRecord) bool {
-	pid := record.RunnerPid
-	if pid <= 0 {
-		return true
-	}
-	err := syscall.Kill(-pid, 0)
-	if err == nil {
-		return false
-	}
-	return errors.Is(err, syscall.ESRCH)
-}
-
-// waitPipeTreeGone polls the process group without resetting its deadline.
-func waitPipeTreeGone(record *ownershipRecord, timeoutMs int) bool {
-	deadline := nowMs() + int64(timeoutMs)
-	for nowMs() < deadline {
-		if pipeTreeGone(record) {
-			return true
-		}
-		sleep(25)
-	}
-	return pipeTreeGone(record)
-}
-
-func pipeTreeAlive(paths TaskPaths) bool {
-	pid := readPid(paths.RunnerPid)
-	if pid == nil {
-		return !fileExists(paths.Exit)
-	}
-	return !pipeTreeGone(&ownershipRecord{RunnerPid: *pid})
+	return func() bool { return taskTreeAlive(paths) }, func() {}
 }
 
 // stopPipeTree terminates the runner's own process group after proving the
-// leader is the runner recorded for this task dir. Both the TERM and the KILL
-// stage are individually bounded and the KILL is re-authorized.
+// leader is the runner recorded for this task dir.
 func stopPipeTree(_ string, dir string, record *ownershipRecord) error {
-	pid := record.RunnerPid
-	if pipeTreeGone(record) {
-		return nil
-	}
-	if !alive(pid) {
-		return aserr.New("process_unknown", "The task process group still has members after its runner exited; no unproven kill is attempted.")
-	}
-	if !pipeOwnsRunner(pid, dir) {
-		return aserr.New("process_unknown", "The task runner ownership is not proven; no kill is attempted.")
-	}
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	if waitPipeTreeGone(record, pipeTermWaitMs) {
-		return nil
-	}
-	if !alive(pid) || !pipeOwnsRunner(pid, dir) {
-		return aserr.New("process_unknown", "The task process tree did not exit and its ownership can no longer be proven.")
-	}
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	if waitPipeTreeGone(record, pipeKillWaitMs) {
-		return nil
-	}
-	return aserr.New("process_unknown", "The task process tree did not exit after SIGKILL; the fence is retained.")
-}
-
-func pipeOwnsRunner(pid int, dir string) bool {
-	owned := false
-	if recovered := caught(func() {
-		owned = proc.OwnsCommandWithin(pid, "__run", dir, pipeOwnershipTimeoutMs)
-	}); recovered != nil {
-		return false
-	}
-	return owned
+	return stopRunnerGroup(dir, record.RunnerPid)
 }

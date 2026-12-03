@@ -153,3 +153,89 @@ func TestTerminalPathsReleaseOwnedSocket(t *testing.T) {
 		}
 	})
 }
+
+// A cancelled terminal task must stop its own command tree, not just the tmux
+// server: kill-server only SIGHUPs the pane, so a command that ignores the
+// hangup outlives the server and would otherwise be reported as cleanly closed.
+func TestTerminalCancelStopsTreeThatIgnoresStopSignals(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is required for the POSIX terminal stop test")
+	}
+	if output, err := exec.Command("tmux", "-V").CombinedOutput(); err != nil {
+		t.Skipf("tmux is not usable: %v %s", err, output)
+	}
+	binary := buildPiJob(t)
+	for _, shape := range []string{"trap", "grandchild"} {
+		t.Run(shape, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Chmod(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				entries, _ := os.ReadDir(root)
+				for _, entry := range entries {
+					if !strings.HasPrefix(entry.Name(), "job_") {
+						continue
+					}
+					_ = exec.Command("tmux", "-S", filepath.Join(root, entry.Name(), taskSocketName), "kill-server").Run()
+				}
+			})
+			argv, pidFile := stopIgnoringCommand(t, t.TempDir(), shape)
+			output, err := runPiJob(t, binary, root, append([]string{"create", "--wait", "0", "--"}, argv...)...)
+			if err != nil {
+				t.Fatalf("create failed: %v\n%s", err, output)
+			}
+			id := taskIDFrom(t, output)
+			paths := taskPaths(filepath.Join(root, id))
+			treePid := readPidFile(t, pidFile)
+			if output, err := runPiJob(t, binary, root, "cancel", id); err != nil {
+				t.Fatalf("cancel failed: %v\n%s", err, output)
+			}
+			waitTaskClosed(t, root, id)
+			state := readStateFile(paths, safeReadTask(paths))
+			if state.Status != StatusCancelled {
+				t.Fatalf("state = %s, want cancelled", state.Status)
+			}
+			requireTaskTreeGone(t, paths, treePid)
+			assertNoTaskSocket(t, root, id)
+		})
+	}
+}
+
+// The same deadline authority has to hold for the terminal backend: the pane
+// leader stays while the task's group still has members.
+func TestTerminalTimeoutStopsADescendantThatOutlivesTheCommand(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux is required for the POSIX terminal deadline test")
+	}
+	if output, err := exec.Command("tmux", "-V").CombinedOutput(); err != nil {
+		t.Skipf("tmux is not usable: %v %s", err, output)
+	}
+	binary := buildPiJob(t)
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		entries, _ := os.ReadDir(root)
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), "job_") {
+				continue
+			}
+			_ = exec.Command("tmux", "-S", filepath.Join(root, entry.Name(), taskSocketName), "kill-server").Run()
+		}
+	})
+	argv := deadlineTreeCommand(t, t.TempDir())
+	output, err := runPiJob(t, binary, root, append([]string{"create", "--wait", "10s", "--timeout", "300ms", "--"}, argv...)...)
+	if err != nil {
+		t.Fatalf("create failed: %v\n%s", err, output)
+	}
+	id := taskIDFrom(t, output)
+	waitTaskClosed(t, root, id)
+	paths := taskPaths(filepath.Join(root, id))
+	state := readStateFile(paths, safeReadTask(paths))
+	if state.Status != StatusTimedOut {
+		t.Fatalf("state = %s, want timed_out", state.Status)
+	}
+	requireTaskTreeGone(t, paths)
+}

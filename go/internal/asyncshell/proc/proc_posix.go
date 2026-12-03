@@ -3,6 +3,8 @@
 package proc
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // proc_posix.go: process control primitives for POSIX.
@@ -106,6 +109,53 @@ func OwnsCommandWithin(pid int, marker string, dir string, timeoutMs int) bool {
 
 func OwnsCommand(pid int, marker string, dir string) bool {
 	return OwnsCommandWithin(pid, marker, dir, 5_000)
+}
+
+// GroupHasOthers reports whether the process group pgid has a member other than
+// exceptPID. A failed inspection returns an error and is never read as "no
+// others": the caller keeps a group's leader alive only on a positive answer.
+//
+// The probe runs in its own process group: ps would otherwise be a member of the
+// group it inspects and read as a leftover task process.
+func GroupHasOthers(pgid int, exceptPID int, timeoutMs int) (bool, error) {
+	if pgid <= 0 {
+		return false, nil
+	}
+	ctx := context.Background()
+	cancel := func() {}
+	if timeoutMs > 0 {
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	}
+	defer cancel()
+	command := exec.CommandContext(ctx, "ps", "-A", "-o", "pid=,pgid=")
+	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stdout, stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+	err := command.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return false, aserr.Coded(ctx.Err(), "ETIMEDOUT")
+	}
+	if err != nil {
+		var exitError *exec.ExitError
+		if errors.As(err, &exitError) {
+			return false, errors.New("ps exited " + strconv.Itoa(exitError.ExitCode()) + " " + strings.TrimSpace(stderr.String()))
+		}
+		return false, aserr.Coded(err, "ENOENT")
+	}
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		pid, pidErr := strconv.Atoi(fields[0])
+		group, groupErr := strconv.Atoi(fields[1])
+		if pidErr != nil || groupErr != nil || group != pgid || pid == exceptPID {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // MonitorExited reports whether this create process's detached monitor has

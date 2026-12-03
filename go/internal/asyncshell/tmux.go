@@ -30,10 +30,21 @@ import (
 var backend shellbackend.ShellBackend = shellbackend.Default()
 
 const (
-	MonitorTickMs     = 60
-	QuietFlushMs      = 150
-	DrainQuietMs      = 200
-	DrainLimitMs      = 5000
+	MonitorTickMs = 60
+	QuietFlushMs  = 150
+	DrainQuietMs  = 200
+	DrainProbeMs  = 200
+	DrainLimitMs  = 5000
+	// runnerStopGraceMs is how long a stopped runner lets its command group react
+	// to the forwarded stop before it kills the group. It stays below the
+	// platform group-stop TERM wait so the runner finishes the stop while the
+	// ownership proof that authorized it is still valid.
+	runnerStopGraceMs = 1_000
+	// runnerKillWaitMs bounds the confirmation window after a group SIGKILL.
+	runnerKillWaitMs = 2_000
+	// runnerHoldPollMs is how often a runner whose command already exited asks
+	// whether its group still has members.
+	runnerHoldPollMs  = 100
 	CancelWaitMs      = 15000
 	StartupWaitMs     = 5000
 	StartupGateWaitMs = 15000
@@ -1024,17 +1035,59 @@ func RunnerMain(dir string) (exit int) {
 		writePrivateFile(paths.ChildPid, []byte(strconv.Itoa(child.Process.Pid)+"\n"))
 	}
 
-	stopped := func(signal string) {
-		if child.Process != nil {
-			_ = caught(func() { _ = child.Process.Signal(proc.TerminateSignal()) })
+	// A stop signal must not leave same-group members behind. Once this runner -
+	// the group leader - exits, neither the terminal backend nor the monitor can
+	// re-prove ownership of the group, so the stop is finished here instead: the
+	// leader forwards the stop, keeps the leader present for the bounded grace,
+	// and removes the whole group. The group therefore never outlives the proof
+	// that authorized its termination.
+	stopSignals := make(chan string, 1)
+	proc.InstallStopHandlers(func(signal string) {
+		select {
+		case stopSignals <- signal:
+		default:
 		}
-		writeExit(paths, exitFile{Code: nil, Signal: &signal, Error: nil})
-		sleep(150)
-		os.Exit(0)
-	}
-	proc.InstallStopHandlers(stopped)
+	})
+	waited := make(chan error, 1)
+	go func() { waited <- child.Wait() }()
 
-	waitErr := child.Wait()
+	finishStop := func(signal string) {
+		writeExit(paths, exitFile{Code: nil, Signal: &signal, Error: nil})
+		terminateRunnerGroup(child.Process)
+		// The direct child exiting is not proof that the group is empty: a shell
+		// that does not trap the stop dies at once while the children it started
+		// keep running. The leader owns the group, so the group is removed after
+		// the same bounded grace; exiting earlier would leave members that no
+		// later kill could prove.
+		grace := time.Now().Add(time.Duration(runnerStopGraceMs) * time.Millisecond)
+		select {
+		case <-waited:
+			if rest := time.Until(grace); rest > 0 {
+				time.Sleep(rest)
+			}
+		case <-time.After(time.Duration(runnerStopGraceMs) * time.Millisecond):
+		}
+		if killRunnerGroup() {
+			// The group SIGKILL ends this runner as well; the bounded sleep only
+			// covers a signal that was not delivered.
+			sleep(runnerKillWaitMs)
+		}
+	}
+
+	var waitErr error
+	select {
+	case waitErr = <-waited:
+		// A stop that raced the command's own exit still owns the group removal.
+		select {
+		case signal := <-stopSignals:
+			finishStop(signal)
+			return 0
+		default:
+		}
+	case signal := <-stopSignals:
+		finishStop(signal)
+		return 0
+	}
 	state := child.ProcessState
 	if state == nil {
 		writeExit(paths, exitFile{Code: nil, Signal: nil, Error: strPtr(messageOf(waitErr))})
@@ -1042,7 +1095,65 @@ func RunnerMain(dir string) (exit int) {
 	}
 	code, signal := proc.DescribeExit(state)
 	writeExit(paths, exitFile{Code: code, Signal: signal, Error: nil})
+	// The command exited, but its group may still have members: a descendant that
+	// outlives the shell is still this task's tree, and once this leader exits no
+	// later kill can prove the group. Keep the leader while the group has others
+	// so a cancel or the deadline can still stop it; the monitor bounds the hold
+	// through its drain and release.
+	for runnerGroupHasOthers() && !exists(paths.Closed) {
+		select {
+		case stopSignal := <-stopSignals:
+			finishStop(stopSignal)
+			return 0
+		case <-time.After(time.Duration(runnerHoldPollMs) * time.Millisecond):
+		}
+	}
 	return 0
+}
+
+// drainCapture pumps the task capture until the task's own tree is proven gone
+// and no new bytes arrived for DrainQuietMs, or until DrainLimitMs bounds the
+// wait. Liveness keeps coming from fresh probes: a quiet capture never proves the
+// tree finished, and a cached answer must not cut off output a live tree writes
+// later. stopPending is asked every tick, and a probe answers it even while the
+// capture is still growing, so an expired deadline cannot be outlived by output;
+// it reports whether the stop authority now owns a tree that is still active.
+func drainCapture(pump func() bool, treeAlive func() bool, stopPending func() bool, now func() int64, wait func(int)) (stopped bool) {
+	startedAt := now()
+	lastGrowth := startedAt
+	nextProbe := int64(0)
+	stopSeen := false
+	for {
+		if pump() {
+			lastGrowth = now()
+		}
+		at := now()
+		quiet := at-lastGrowth >= DrainQuietMs
+		stop := stopPending()
+		if stop && !stopSeen {
+			// The first observation of a pending stop bypasses the probe throttle:
+			// a deadline that expires inside one probe window must not be lost to a
+			// drain that ends at its limit first.
+			stopSeen = true
+			nextProbe = 0
+		}
+		if (quiet || stop) && at >= nextProbe {
+			nextProbe = at + DrainProbeMs
+			alive := treeAlive()
+			if stop && alive {
+				return true
+			}
+			if quiet && !alive {
+				// A tree that already exited is only flushing its final bytes; the
+				// terminal status it reported stays the task's status.
+				return false
+			}
+		}
+		if at-startedAt > DrainLimitMs {
+			return false
+		}
+		wait(25)
+	}
 }
 
 // MonitorMain owns the detached per-task monitor. Panic reporting and cleanup
@@ -1165,41 +1276,57 @@ func MonitorMain(dir string) {
 		if task.Pipe {
 			return pipeAlive()
 		}
-		return !backend.PaneGone(dir)
+		return ptyTreeAlive(paths)
 	}
 
 	released := false
 	var releaseErr error
 
 	finish := func() {
-		// A cancel or timeout owns the stop decision: terminate and prove the
-		// task's own process tree before draining, so drain is bounded by real
-		// exit rather than by DrainLimitMs. A release failure is reported once.
-		if task.Pipe && (cancelled || timedOut) {
+		// The release is the single terminal authority for both backends: it
+		// verifies the backend identity, proves the task's own tree gone, removes
+		// only the recorded socket and records the cleaned fact once. A cancel or
+		// timeout therefore stops the tree through that same path - before the
+		// drain, and again if one first becomes ripe during it - instead of running
+		// a second teardown next to it, and the stop is bounded by the tree's real
+		// exit rather than by DrainLimitMs.
+		stopTree := func() {
+			if released {
+				return
+			}
 			released = true
 			releaseErr = releaseTaskBackend(dir)
 		}
-		startedAt := nowMs()
-		quietSince := nowMs()
-		nextProbe := int64(0)
-		for {
-			if pump() {
-				quietSince = nowMs()
+		if cancelled || timedOut {
+			stopTree()
+		}
+		// The stop authority stays in force for the whole drain: while the tracked
+		// tree is still active, a cancel or the total timeout ends it instead of
+		// letting output outlive the deadline. A tree that already exited only
+		// flushes its final bytes, so its reported status is preserved.
+		stopApplied := cancelled || timedOut
+		stopPending := func() bool {
+			if stopApplied {
+				return false
 			}
-			if nowMs()-quietSince >= DrainQuietMs {
-				busy := false
-				if nowMs() >= nextProbe {
-					nextProbe = nowMs() + 200
-					busy = paneAlive()
-				}
-				if !busy {
-					break
-				}
+			if exists(paths.Cancel) {
+				return true
 			}
-			if nowMs()-startedAt > DrainLimitMs {
-				break
+			return task.TimeoutMs != nil && nowMs() >= task.CreatedAt+*task.TimeoutMs
+		}
+		applyStop := func() {
+			if !cancelled && exists(paths.Cancel) {
+				cancelled = true
 			}
-			sleep(25)
+			if !timedOut && task.TimeoutMs != nil && nowMs() >= task.CreatedAt+*task.TimeoutMs {
+				timedOut = true
+			}
+			stopApplied = true
+		}
+		if drainCapture(pump, paneAlive, stopPending, nowMs, sleep) {
+			applyStop()
+			stopTree()
+			drainCapture(pump, paneAlive, func() bool { return false }, nowMs, sleep)
 		}
 		pump()
 		flushPending(true)
@@ -1232,10 +1359,7 @@ func MonitorMain(dir string) {
 			mustAppend(written, "async-shell: the task exited without reporting a status\n")
 		}
 
-		if !released {
-			released = true
-			releaseErr = releaseTaskBackend(dir)
-		}
+		stopTree()
 		if releaseErr != nil {
 			status = StatusInternalError
 			exitCode = nil

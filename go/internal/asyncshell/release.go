@@ -19,10 +19,10 @@ const PostKillWaitMs = postKillWaitMs
 
 // CancelBudgetMs is the static upper bound for cancel: startup gate <= 15s
 // (mutually exclusive with a live monitor), monitor wait 15s, monitor
-// ownership 5s, SIGKILL wait 2s, and release (POSIX PTY <= 13s; Windows PTY <=
-// 20s including one 5s probe begun just before the 5s post-kill deadline; pipe
-// <= 4s). All stages are individually bounded; there is no wall-clock watchdog
-// or retry authority.
+// ownership 5s, SIGKILL wait 2s, and release (POSIX PTY <= 22s: the pane-group
+// stop of <= 9s, one 5s probe begun just before the 5s post-kill deadline and
+// the probe identity check; Windows PTY <= 20s; pipe <= 4s). All stages are
+// individually bounded; there is no wall-clock watchdog or retry authority.
 const CancelBudgetMs = 45_000
 
 type processState int
@@ -94,6 +94,13 @@ func releaseTaskBackend(dir string) error {
 	}
 	if usesFilesystemSocket && record.Socket == nil {
 		return aserr.New("socket_unknown", "The backend bound without a captured socket identity; no kill or unlink is attempted.")
+	}
+	// The terminal server's exit is not the task's exit: kill-server only
+	// SIGHUPs the pane, so a command that ignores HUP or TERM outlives it. Prove
+	// the runner-led pane group is gone before any branch below can record the
+	// cleaned fact; an unproven group keeps the release unknown.
+	if err := confirmPtyTreeGone(dir); err != nil {
+		return err
 	}
 
 	state, stateErr := backend.ServerState(dir, serverProbeTimeoutMs)
