@@ -167,7 +167,7 @@ func TestTerminalCancelStopsTreeThatIgnoresStopSignals(t *testing.T) {
 	binary := buildPiJob(t)
 	for _, shape := range []string{"trap", "grandchild"} {
 		t.Run(shape, func(t *testing.T) {
-			root := t.TempDir()
+			root := taskRoot(t)
 			if err := os.Chmod(root, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -212,7 +212,7 @@ func TestTerminalTimeoutStopsADescendantThatOutlivesTheCommand(t *testing.T) {
 		t.Skipf("tmux is not usable: %v %s", err, output)
 	}
 	binary := buildPiJob(t)
-	root := t.TempDir()
+	root := taskRoot(t)
 	if err := os.Chmod(root, 0o700); err != nil {
 		t.Fatal(err)
 	}

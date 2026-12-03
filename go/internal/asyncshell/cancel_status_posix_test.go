@@ -18,7 +18,13 @@ import (
 func TestHostCancelStatusDoesNotConsumeOutput(t *testing.T) {
 	binary := buildPiJob(t)
 	root := taskRoot(t)
-	result := requireHostCreate(t, binary, root, "--wait", "0", "--pipe", "--", "sh", "-c", `printf "unread output\n"; sleep 30`)
+	gate := filepath.Join(t.TempDir(), "write-output")
+	result := requireHostCreate(t, binary, root, "--wait", "0", "--timeout", "15s", "--pipe", "--", "sh", "-c",
+		`while [ ! -f "$1" ]; do sleep 0.02; done; printf "unread output\n"; sleep 30`, "sh", gate)
+	// The create reply owns any output already available at handoff.
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	readUntil(t, binary, root, result.ID, "unread output")
 	status, stderr, err := hostResult(t, binary, root, "", nil, "cancel", result.ID, "--status")
 	if err != nil {
