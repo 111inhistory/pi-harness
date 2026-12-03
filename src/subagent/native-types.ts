@@ -381,6 +381,9 @@ export interface NativeJobRunnerDeps {
   readonly routing: NativeRoutingPort;
   readonly tools: NativeToolCatalogProvider;
   /** Direct children and external shell tasks owned by the current execution. */
-  readonly work: { hasPending(agentId: string): boolean };
+  readonly work: {
+    hasPending(agentId: string): boolean;
+    recoveryNotice?(agentId: string, manager: Pick<SessionManager, 'getBranch'>): NativeCustomMessageBody | undefined;
+  };
   readonly notify?: ((message: string, level: "error") => void) | undefined;
 }

@@ -750,6 +750,12 @@ export class NativeJobRunner {
           // Append each buffered event as its own native entry BEFORE the
           // single control prompt. `triggerTurn:false` keeps that prompt the
           // only model call of this step and adds no scheduler.
+          if (isContinuation && !live.cancelled) {
+            try {
+              const notice = deps.work.recoveryNotice?.(request.agentId, manager);
+              if (notice !== undefined) await native.session.sendCustomMessage(notice, { triggerTurn: false });
+            } catch { /* A passive notice must not block the accepted wake message. */ }
+          }
           for (const entry of assigned) await appendCustomMessage(native.session, entry.message);
           // Whatever the run then does — finish, fail or be stopped — its own
           // outcome decides the Job; the prompt submission itself is final.

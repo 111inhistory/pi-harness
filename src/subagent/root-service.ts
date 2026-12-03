@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { AsyncShellHost } from '../async-shell/host.ts';
+import { recoverShellJobs, ShellJobLedger, shellLedgerPath, type RecoveredShellJob } from '../async-shell/recovery.ts';
 import { installAsyncShellSurface } from '../async-shell/surface.ts';
 import { installInheritedShellChecks } from '../shell-approval/bridge.ts';
 import { cancelTask } from '../async-shell/cancel.ts';
@@ -10,10 +11,13 @@ import {
   SessionManager,
   type ExtensionAPI,
   type ExtensionContext,
+  type AgentBeforeSettleEvent,
+  type SessionEntry,
   type ModelRegistry,
 } from '@earendil-works/pi-coding-agent';
 import type { Api, Model } from '@earendil-works/pi-ai';
 import { DEFAULT_HARNESS_CONFIG, type HarnessConfig } from '../harness-config.ts';
+import { branchShellOutcomes, recoverStoppedChildren, recoveryNotice, recoveryReceipts, RECOVERY_NOTICE, RETIRED_JOBS_RECORD } from '../session/recovery-notice.ts';
 import { createSubagentStore, EVENTS, SUBAGENT_SESSIONS_DIR } from './storage.ts';
 import { hasJobView, jobViewPaths, writeJobView, readTranscript } from './view.ts';
 import { interruptionNotice } from './prompt.ts';
@@ -106,6 +110,7 @@ export class RootService implements ManagedWriteHost {
   readonly runner: NativeJobRunner;
   readonly listeners: RootListener;
   readonly shell: AsyncShellHost;
+  readonly #shellLedger: ShellJobLedger | undefined;
   readonly #delivery: NativeDeliveryRouter;
   readonly #peers: SessionPeers;
   readonly #store: ReturnType<typeof createSubagentStore<SessionManager>>;
@@ -130,6 +135,8 @@ export class RootService implements ManagedWriteHost {
   #failure: Error | null = null;
   #persistenceFailure: Error | null = null;
   #retirement: Promise<void> | null = null;
+  #stoppedChildren: ReturnType<typeof recoverStoppedChildren> = new Map();
+  #shellRecovery: readonly RecoveredShellJob[] = [];
 
   constructor(options: RootServiceOptions) {
     this.#options = { ...options, config: options.config ?? DEFAULT_HARNESS_CONFIG };
@@ -140,6 +147,7 @@ export class RootService implements ManagedWriteHost {
     const sessionFile = manager.getSessionFile();
     const cwd = options.context.cwd;
     const durable = typeof sessionFile === 'string' && sessionFile !== '';
+    this.#shellLedger = durable ? new ShellJobLedger({ file: shellLedgerPath(options.agentDir, sessionId), agentId: MAIN_ACTOR }) : undefined;
     const socketRoot = path.resolve(cwd, DEFAULT_SOCKET_DIR);
     const socketDir = path.join(socketRoot, deriveSessionUid(sessionId));
     this.#historyDir = path.join(options.agentDir, SUBAGENT_SESSIONS_DIR, sessionId, 'views');
@@ -170,6 +178,8 @@ export class RootService implements ManagedWriteHost {
     // endpoint; the frame, not the destination path, names the owning Actor.
     const mainAddress = formatMainEndpointPath(socketDir);
     this.shell = new AsyncShellHost({
+      record: (job) => { if (job.agentId === MAIN_ACTOR) this.#shellLedger?.record(job); },
+      settle: (job) => { if (job.agentId === MAIN_ACTOR) this.#shellLedger?.settle(job); },
       mainAddress: () => mainAddress,
       accepting: () => this.active,
       wake: (actorId) => { if (this.#canAdmit()) return this.runner.wake(actorId); },
@@ -220,7 +230,10 @@ export class RootService implements ManagedWriteHost {
       models: { inherited: (model) => capturedModel(model, this.#registry) },
       routing: { route: (input) => this.#route(input) },
       tools: { catalog: () => options.api.getAllTools() },
-      work: { hasPending: (agentId) => this.runtime.hasActiveChildren(agentId) || this.shell.hasPending(agentId) },
+      work: {
+        hasPending: (agentId) => this.runtime.hasActiveChildren(agentId) || this.shell.hasPending(agentId),
+        recoveryNotice: (agentId, manager) => this.recoveryNotice(agentId, manager),
+      },
       notify: (message) => this.#report(new Error(message)),
     });
     this.runtime = createSubagentRuntime({
@@ -282,6 +295,8 @@ export class RootService implements ManagedWriteHost {
   /** Compaction holds SDK handoff; admitted messages remain owned by this root. */
   #compaction: { readonly promise: Promise<void>; readonly resolve: () => void } | null = null;
   readonly #mainDeliveries: Array<{ message: DeliveryCustomMessage; triggerTurn: boolean }> = [];
+  readonly #mainDeliveryWakes = new WeakSet<object>();
+  readonly #pendingShellReceipts = new Set<string>();
   #mainDeliveryDrain: Promise<void> | null = null;
   /** The resolved nesting limit of this root's snapshot. */
   get maxDepth(): number { return this.#options.config.subagent.maxDepth; }
@@ -342,8 +357,20 @@ export class RootService implements ManagedWriteHost {
       this.actors.restateAssignments(initial);
       this.#phase = 'open';
       for (const event of this.#pendingEvents.splice(0)) this.#event(event);
+      if (this.#store.durable && jobs.length !== 0) {
+        this.#stoppedChildren = recoverStoppedChildren(this.#options.context.sessionManager.getBranch(), this.sessionId, this.runtime.jobs().jobs);
+      }
       await this.listeners.sync();
       await this.#peers.publish();
+      if (this.#shellLedger !== undefined && this.#shellLedger.pending().length !== 0) {
+        // A process can exit after saving the notice but before dropping the
+        // ledger rows. The persisted receipt remains authoritative on reopen.
+        const entries = this.#options.context.sessionManager.getEntries();
+        const { seenShell } = recoveryReceipts(entries, this.sessionId, null);
+        const outstanding = new Set(this.#shellLedger.pending().map(job => job.id));
+        this.#acknowledgeShellJobs([...seenShell, ...this.#persistedShellResults(entries, outstanding)]);
+        this.#shellRecovery = await recoverShellJobs({ ledger: this.#shellLedger });
+      }
     } catch (error) {
       const primary = errorOf(error);
       this.#failure = primary;
@@ -531,7 +558,7 @@ export class RootService implements ManagedWriteHost {
     return this.runner.liveSnapshot(jobId);
   }
 
-  async #shellResult(actorId: string, result: ShellResult): Promise<void> {
+  async #shellResult(actorId: string, result: ShellResult): Promise<void | false> {
     const gate = this.#compaction;
     if (gate !== null) await gate.promise;
     this.assertOperational();
@@ -542,8 +569,12 @@ export class RootService implements ManagedWriteHost {
       details: { source: 'host', result },
     };
     if (actorId === MAIN_ACTOR) {
-      await this.#options.api.sendMessage(message, { triggerTurn: this.#canAdmit(), deliverAs: 'steer' });
-      return;
+      if (this.#shellLedger !== undefined && result.status !== 'running' && result.status !== 'internal_error') {
+        this.#pendingShellReceipts.add(result.id);
+      }
+      await this.#deliverMain(message, this.#canAdmit());
+      if (this.#options.context.isIdle()) this.acknowledgeMainShellResults();
+      return false;
     }
     const job = this.runtime.jobs().jobs.find(item => item.agentId === actorId && item.status === 'running');
     // Cancellation may already have closed input before surface shutdown
@@ -608,7 +639,53 @@ export class RootService implements ManagedWriteHost {
 
   async #handoffMain(message: DeliveryCustomMessage, triggerTurn: boolean): Promise<void> {
     if (!this.#mayPersist()) throw new SubagentError('runtime_closed', 'The original root no longer owns this delivery.');
-    await this.#options.api.sendMessage(message, { triggerTurn: triggerTurn && this.#canAdmit(), deliverAs: 'steer' });
+    await this.#deliverMain(message, triggerTurn && this.#canAdmit());
+  }
+
+  async #deliverMain(message: { customType: string; content: string; display: boolean; details: object }, wake: boolean): Promise<void> {
+    if (wake && !this.#options.context.isIdle()) {
+      // Escape clears the editable steer queue. Pi's passive queue instead
+      // writes after the tool batch, including when the run is aborted.
+      this.#mainDeliveryWakes.add(message.details);
+      await this.#options.api.sendMessage(message, { triggerTurn: false });
+      return;
+    }
+    await this.#options.api.sendMessage(message, { triggerTurn: wake, deliverAs: 'steer' });
+  }
+
+  continueForMainDelivery(event: AgentBeforeSettleEvent): boolean {
+    if (!this.#canAdmit() || event.outcome !== 'completed') return false;
+    const { contextMessages, pendingMessages } = event.context;
+    // Pi shares custom-message details between handoff and boundary projection.
+    // Only deliveries after the last response can require a continuation.
+    const lastAssistant = contextMessages.findLastIndex(message => message.role === 'assistant');
+    let wake = false;
+    for (const message of [...contextMessages.slice(lastAssistant + 1), ...pendingMessages]) {
+      if (message.role !== 'custom' || typeof message.details !== 'object' || message.details === null) continue;
+      if (this.#mainDeliveryWakes.delete(message.details)) wake = true;
+    }
+    return wake;
+  }
+
+  acknowledgeMainShellResults(): void {
+    if (this.#pendingShellReceipts.size === 0 || !this.#mayPersist()) return;
+    // Passive messages may stay queued until Pi finishes the tool batch.
+    // The same generation must see the history entry before retiring the receipt.
+    const entries = this.#options.context.sessionManager.getBranch();
+    this.#acknowledgeShellJobs(this.#persistedShellResults(entries, this.#pendingShellReceipts));
+  }
+
+  #persistedShellResults(entries: readonly SessionEntry[], pending: Set<string>): string[] {
+    const persisted: string[] = [];
+    for (let index = entries.length - 1; index >= 0 && pending.size > 0; index--) {
+      const entry = entries[index];
+      if (entry?.type !== 'custom_message' || entry.customType !== 'async-shell-result') continue;
+      const details = entry.details as { source?: string; result?: ShellResult | null } | undefined;
+      const result = details?.result;
+      if (details?.source !== 'host' || result == null || result.status === 'internal_error' || result.status === 'running') continue;
+      if (pending.delete(result.id)) persisted.push(result.id);
+    }
+    return persisted;
   }
 
   #flushMainDeliveries(): void {
@@ -650,6 +727,33 @@ export class RootService implements ManagedWriteHost {
 
   syncSessionName(name: string | null): Promise<void> { return this.#peers.syncName(name); }
 
+  recoveryNotice(parent: string | null, manager: Pick<SessionManager, 'getBranch'>, branchOnly = false) {
+    const children = this.#stoppedChildren.get(parent) ?? [];
+    const shell = parent === null ? this.#shellRecovery : [];
+    if (children.length === 0 && shell.length === 0) return undefined;
+    const branch = manager.getBranch();
+    return recoveryNotice(branch, this.sessionId, parent, children, branchShellOutcomes(branch, shell, !branchOnly));
+  }
+
+  publishRecoveryNotice(): void {
+    if (!this.#canAdmit()) return;
+    const { api, context: { sessionManager } } = this.#options;
+    const notice = this.recoveryNotice(null, sessionManager);
+    if (notice === undefined) return;
+    api.sendMessage(notice, { triggerTurn: false });
+    // Pi persists passive messages synchronously when idle. The send API is
+    // void, so acknowledge only when we can see this receipt in native history.
+    const leaf = sessionManager.getLeafId();
+    const entry = leaf === null ? undefined : sessionManager.getEntry(leaf);
+    if (entry?.type === 'custom_message' && entry.customType === RECOVERY_NOTICE && entry.details === notice.details) {
+      this.#acknowledgeShellJobs(notice.details.shellJobs);
+    }
+  }
+
+  #acknowledgeShellJobs(ids: readonly string[]): void {
+    if (ids.length !== 0) this.#shellLedger?.settle(ids.map(id => ({ id, agentId: MAIN_ACTOR })));
+  }
+
   retire(): Promise<void> {
     if (this.#retirement !== null) return this.#retirement;
     this.#phase = 'quiescing';
@@ -657,6 +761,11 @@ export class RootService implements ManagedWriteHost {
     // context before detaching; quiescence prevents them from waking Main.
     this.endCompaction();
     const jobs = this.runtime.jobs().jobs.filter((job) => ['running', 'stopping', 'finalizing'].includes(job.status));
+    const retiringJobIds = jobs.filter(job => job.status === 'running').map(job => job.jobId);
+    if (retiringJobIds.length !== 0 && this.#store.durable && this.#mayPersist()) {
+      try { this.#options.api.appendEntry(RETIRED_JOBS_RECORD, { sessionId: this.sessionId, jobIds: retiringJobIds }); }
+      catch (error) { this.#report(errorOf(error)); } // A notice failure cannot block cancellation.
+    }
     for (const job of jobs) if (job.status === 'running') this.runtime.cancelJob(job.jobId);
     this.#retirement = (async () => {
       const results: Array<PromiseSettledResult<unknown>> = [];
@@ -698,7 +807,8 @@ export class RootService implements ManagedWriteHost {
   #event(event: RuntimeEvent): void {
     if (this.#phase === 'initializing') { this.#pendingEvents.push(event); return; }
     const { type, ...data } = event;
-    this.#append(({ job: EVENTS.job, 'job-start': EVENTS.jobStart, 'job-end': EVENTS.jobEnd })[type], data);
+    this.#append(({ job: EVENTS.job, 'job-start': EVENTS.jobStart, 'job-end': EVENTS.jobEnd })[type],
+      type === 'job' ? { ...data, sessionId: this.sessionId } : data);
   }
 
   async #finalize({ job, outcome }: FinalizeJobInput): Promise<void> {

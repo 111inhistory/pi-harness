@@ -17,6 +17,7 @@ import { piJobExecutable } from './executable.ts';
 import { describeShellResult, shellText, type ShellPresentation } from './presentation.ts';
 import { renderShellPresentation } from '../result-rendering.ts';
 import { readTailFile } from '../text-output.ts';
+import { toolCallEntryId } from '../session/tool-call-entry.ts';
 
 const jobId = Type.String({ pattern: '^job_[0-9a-f]{8}$' });
 const shellOutput = Type.Object({
@@ -193,7 +194,8 @@ export function installAsyncShellSurface(
                   ...(waitMs === undefined ? ['--foreground'] : ['--wait', String(waitMs)]),
                   ...(timeoutMs === undefined ? [] : ['--timeout', String(Math.ceil(timeoutMs))]),
                   '--', shell.shell, ...shell.args, text,
-                ], cwd, env, signal, startPreview, { shell: shell.shell, command });
+                ], cwd, env, signal, startPreview, { shell: shell.shell, command,
+                  entryId: toolCallEntryId(context.sessionManager, id) });
               } finally {
                 previewEnded = true;
                 clearTimeout(previewTimer);

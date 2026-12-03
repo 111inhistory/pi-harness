@@ -2,50 +2,59 @@
  * Cancel one registered task through the native CLI. The host owns retirement;
  * the CLI owns the on-disk cancel protocol and server shutdown.
  */
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-import { piJobExecutable } from "./executable.ts";
+import { runJobCommand } from "./job-command.ts";
+import type { ShellResult, ShellStatus } from "./protocol.ts";
 
 /**
- * One upper bound for the whole native cancel finalization.
+ * The terminal state one successful release proves for a task.
  *
- * Go owns the cleanup contract in `go/internal/asyncshell/release.go` and
- * `tmux.go`: a single `releaseTaskBackend` verifies persisted ownership,
- * probes the backend tri-state, kills only after verification, and confirms
- * stop with a bounded post-kill probe. Its cancel budget is
- * `CancelBudgetMs = 45_000` (conservative static worst case ~35s on POSIX and
- * ~42s on Windows when a final 5s probe overlaps the 5s post-kill deadline,
- * with cancel-scoped controls at 5s); there is no retry or supervisor, and an
- * unknown outcome returns nonzero and never writes `closed`.
- *
- * This TS timeout adds a fixed 5s process/exit margin over that native budget.
- * It is a timeout, never a retry, watchdog or second authority. The host
- * retains its owner/task fence when this rejects.
+ * Native writes the task's own terminal state before it writes `closed`, so a
+ * historical `internal_error` that a later release cleans up still reports
+ * `internal_error`: retirement must show that outcome instead of inventing a
+ * cancellation.
  */
-export const NATIVE_CANCEL_TIMEOUT_MS = 50_000;
+export interface NativeCancelStatus {
+  readonly status: Exclude<ShellStatus, "running">;
+  readonly exitCode: number | null;
+  readonly truncated: boolean;
+}
 
-export function cancelTask(directory: string, root: string): Promise<void> {
-  if (!existsSync(directory)) return Promise.resolve();
+/**
+ * Every rejection is an unconfirmed cleanup, so the host keeps the owner/task
+ * fence: a timeout, a nonzero exit, an unreadable reply and a missing task
+ * directory all mean the native release never proved that the backend stopped.
+ */
+function unconfirmed(message: string, cause?: unknown): Error {
+  const detail = `${message} (cleanup outcome unknown; the owner/task fence is retained)`;
+  return cause === undefined ? new Error(detail) : new Error(detail, { cause });
+}
+
+export async function cancelTask(directory: string, root: string): Promise<NativeCancelStatus> {
   const id = path.basename(directory);
-  return new Promise((resolve, reject) => {
-    execFile(piJobExecutable(), ["cancel", id], {
+  // A missing task directory proves nothing: `pi-job cancel` verifies the
+  // persisted ownership record and the backend state outside that directory
+  // before it writes `closed`, so its absence is not a completed cancellation.
+  if (!existsSync(directory)) {
+    throw unconfirmed(`pi-job cancel ${id} failed: the task directory is missing`);
+  }
+  let result: ShellResult;
+  try {
+    // `--status` reads the terminal state the release just proved without
+    // consuming the transcript window a model-facing delivery would own.
+    result = await runJobCommand(["cancel", id, "--status"], {
+      cwd: process.cwd(),
       env: { ...process.env, PI_ASYNC_SHELL_ROOT: root },
-      encoding: "utf8",
-      timeout: NATIVE_CANCEL_TIMEOUT_MS,
-      windowsHide: true,
-    }, (error, _stdout, stderr) => {
-      if (error !== null) {
-        const detail = stderr.trim() || error.message;
-        // A timeout is an unknown native cleanup outcome, never a successful
-        // cancellation. The host retains the execution lease on this rejection.
-        const timedOut = (error as { readonly killed?: unknown }).killed === true;
-        const outcome = timedOut ? ' (cleanup outcome unknown; the owner/task fence is retained)' : '';
-        reject(new Error(`pi-job cancel ${id} failed: ${detail}${outcome}`, { cause: error }));
-        return;
-      }
-      resolve();
     });
-  });
+  } catch (error) {
+    throw unconfirmed(`pi-job cancel ${id} failed: ${error instanceof Error ? error.message : String(error)}`, error);
+  }
+  // A release that still reports a running task has not proven the outcome;
+  // treating it as settled would fake both the status and the fence.
+  if (result.status === "running") {
+    throw unconfirmed(`pi-job cancel ${id} failed: the release reported a running task`);
+  }
+  return { status: result.status, exitCode: result.exitCode, truncated: result.truncated };
 }

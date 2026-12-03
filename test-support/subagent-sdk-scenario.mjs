@@ -162,6 +162,7 @@ try {
     const mainExit = controlledGate();
     const delivered = controlledGate();
     const steering = scenario === "upstream-main-steer";
+    const childWrote = controlledGate();
     const childExit = controlledGate();
     let armed = scenario !== "upstream-main-reload";
     let mainRequests = 0;
@@ -174,7 +175,11 @@ try {
         assert.ok(request.text.includes(mainActorAddress), "child context exposes its creator address");
         const wrote = request.context.messages.some((message) => message.role === "toolResult" && message.toolName === "msg_write");
         if (armed && !wrote) return toolAnswer("msg_write", { to: mainActorAddress, content: "UPSTREAM_MAIN_MARKER" }, "upstream-write");
-        if (steering) await childExit.promise;
+        if (steering) {
+          assert.ok(wrote, "child received the message handoff result while Main was busy");
+          childWrote.resolve();
+          await childExit.promise;
+        }
         return textAnswer("Child done");
       }
       mainRequests++;
@@ -205,7 +210,7 @@ try {
       await call("msg_write", { to: restored.address, content: "Send the explicit upstream message after reload" });
     }
     if (steering) {
-      await waitFor(() => session.agent.hasQueuedMessages(), { label: "ordinary progress queued before the child can terminate" });
+      await childWrote.promise;
       childExit.resolve();
       await settled(sender.id);
       mainExit.resolve();

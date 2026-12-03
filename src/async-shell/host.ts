@@ -6,6 +6,8 @@ import { sliceUtf8Head } from '../text-output.ts';
 import { AsyncShellError } from './errors.ts';
 import { validateAsyncShellFrame, type ShellResult, type ShellStatus } from './protocol.ts';
 import { runJobCommand } from './job-command.ts';
+import type { NativeCancelStatus } from './cancel.ts';
+import type { ShellJobRecord } from './recovery.ts';
 
 interface TerminalJob {
   readonly finishedAt: number;
@@ -51,6 +53,7 @@ interface Owner {
   readonly launches: Map<string, {
     pty: boolean;
     metadata: Pick<BackgroundShellJob, 'shell' | 'cwd' | 'command' | 'commandTruncated'>;
+    entryId?: string | undefined;
     registered: (task: OwnedTask) => void;
   }>;
   retiring: boolean;
@@ -64,9 +67,28 @@ export interface AsyncShellHostOptions {
    */
   mainAddress(): string;
   accepting(): boolean;
-  deliver(actorId: string, result: ShellResult): Promise<void>;
+  /**
+   * Hand one terminal result to the Actor. `false` reports that delivery was
+   * accepted but its durable ownership stays with the caller: the Root settles
+   * Main's evidence from persisted history, so this host must not drop the
+   * ledger entry for that callback.
+   */
+  deliver(actorId: string, result: ShellResult): Promise<void | false>;
   wake(actorId: string): void;
-  cancel(directory: string, root: string): Promise<void>;
+  /**
+   * Release one task's native backend and report the terminal state the release
+   * proved. A native cancel may find a task that already completed, failed or
+   * timed out, so the reported status is the Job's real outcome; only a
+   * rejected release leaves the outcome unproven.
+   */
+  cancel(directory: string, root: string): Promise<NativeCancelStatus>;
+  /**
+   * Best-effort durable evidence of this root's Jobs. `record` admits one Job,
+   * `settle` drops it once its terminal result reached the Actor. Failure or
+   * absence never changes ownership, delivery or cleanup.
+   */
+  record?(job: ShellJobRecord): void;
+  settle?(job: Pick<ShellJobRecord, 'id' | 'agentId'>): void;
 }
 
 /** One root owns execution leases; a shell result never impersonates an Agent. */
@@ -112,6 +134,32 @@ export class AsyncShellHost {
     if (task.observed) this.#emit({ phase: 'finished', ...task.job, ...terminal });
   }
 
+  #record(task: OwnedTask, entryId: string | undefined): void {
+    try { this.#options.record?.({ id: task.job.jobId, agentId: task.job.agentId, startedAt: task.job.startedAt,
+      ...(entryId === undefined ? {} : { entryId }) }); }
+    catch { /* Evidence cannot affect ownership or delivery. */ }
+  }
+
+  #settle(id: string, agentId: string, status: ShellStatus): void {
+    // A running result is not terminal, and an internal error remains a fence
+    // whose cleanup is unproven: both keep their resume evidence.
+    if (status === 'running' || status === 'internal_error') return;
+    try { this.#options.settle?.({ id, agentId }); }
+    catch { /* Evidence cannot affect ownership or delivery. */ }
+  }
+
+  /**
+   * Release one owner entry after its terminal outcome reached the Actor or
+   * after the native backend proved cleanup. Only an internal error keeps the
+   * entry: its resource lease has no confirmed release yet.
+   */
+  #releaseTask(actorId: string, task: OwnedTask): void {
+    const tasks = this.#owners.get(actorId)?.tasks;
+    if (tasks?.get(task.job.jobId) !== task) return;
+    tasks.delete(task.job.jobId);
+    this.#options.wake(actorId);
+  }
+
   environment(actorId: string): NodeJS.ProcessEnv {
     if (this.#closed || !this.#options.accepting()) throw new Error('The async shell host is retiring.');
     let owner = this.#owners.get(actorId);
@@ -137,7 +185,7 @@ export class AsyncShellHost {
 
   /** Correlate registration with the admitted launch without exposing its lease. */
   async start(actorId: string, pty: boolean, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal, onRegister?: (directory: string) => void,
-    display?: { readonly shell: string; readonly command: string }): Promise<ShellResult> {
+    display?: { readonly shell: string; readonly command: string; readonly entryId?: string | undefined }): Promise<ShellResult> {
     signal?.throwIfAborted();
     const owner = this.#owners.get(actorId);
     if (this.#closed || !this.#options.accepting() || !owner || owner.retiring || owner.token !== env.PI_ASYNC_SHELL_TOKEN) {
@@ -145,7 +193,7 @@ export class AsyncShellHost {
     }
     const callId = randomBytes(24).toString('hex');
     let registered: OwnedTask | undefined;
-    let cancellation: Promise<void> | undefined;
+    let cancellation: Promise<NativeCancelStatus> | undefined;
     const abort = (): void => {
       if (registered === undefined || cancellation !== undefined || owner.retiring) return;
       // The native startup gate prevents cancellation from releasing an
@@ -156,7 +204,7 @@ export class AsyncShellHost {
     // Encode at most a preview's worth of characters, plus room for a surrogate pair.
     const command = display === undefined ? null : sliceUtf8Head(display.command.slice(0, 4098), 4096);
     owner.launches.set(callId, { pty, metadata: { shell: display?.shell ?? null, cwd, command,
-      commandTruncated: display !== undefined && command !== display.command }, registered: task => {
+      commandTruncated: display !== undefined && command !== display.command }, entryId: display?.entryId, registered: task => {
       registered = task;
       if (signal?.aborted) queueMicrotask(abort);
       else onRegister?.(task.directory);
@@ -169,10 +217,25 @@ export class AsyncShellHost {
       signal?.removeEventListener('abort', abort);
       owner.launches.delete(callId);
       await cancellation;
+      // A confirmed foreground abort returns through the tool's own result.
+      // Retirement still owns the notice if it began while cancellation waited.
+      if (cancellation !== undefined && registered !== undefined && !owner.retiring && !this.#closed) {
+        this.#settle(registered.job.jobId, registered.job.agentId, 'cancelled');
+      }
       signal?.throwIfAborted();
     }
     if (result.status === 'running' && registered !== undefined && registered.job.jobId === result.id &&
       !this.#closed && !owner.retiring && this.#owners.get(actorId) === owner && this.#options.accepting()) this.#background(registered);
+    if (result.status !== 'running' && registered !== undefined && registered.job.jobId === result.id &&
+      owner.tasks.get(result.id) === registered) {
+      // A synchronous terminal result is the Actor's delivery, so no completion
+      // callback is needed to release the lease. An internal error still keeps
+      // its fence while its wait ends, exactly like a reported one.
+      this.#finish(registered, result);
+      if (result.status === 'internal_error') registered.status = 'internal_error';
+      else this.#releaseTask(actorId, registered);
+    }
+    this.#settle(registered?.job.jobId ?? result.id, registered?.job.agentId ?? actorId, result.status);
     return result;
   }
 
@@ -189,26 +252,31 @@ export class AsyncShellHost {
     const stop: NonNullable<OwnedTask['stopping']> = {};
     task.stopping = stop;
     let reportedCancellation = false;
+    let outcome: ShellResult | undefined;
     try {
       const result = await runJobCommand(['cancel', id], { cwd, env: { ...process.env, PI_ASYNC_SHELL_ROOT: this.#root } });
       reportedCancellation = result.status === 'cancelled';
-      this.#finish(task, stop.cancelled ?? result);
-      return reportedCancellation ? stop.cancelled ?? result : result;
+      // A cancellation callback that arrived while stopping is the same result;
+      // receive() kept it instead of delivering a second notification.
+      outcome = stop.cancelled ?? result;
+      this.#finish(task, outcome);
+      this.#settle(task.job.jobId, task.job.agentId, outcome.status);
+      return reportedCancellation ? outcome : result;
     } finally {
       delete task.stopping;
-      if (reportedCancellation || stop.cancelled !== undefined) {
-        if (stop.cancelled !== undefined) this.#finish(task, stop.cancelled);
-        try {
-          if (!reportedCancellation && stop.cancelled !== undefined && !this.#closed && this.#options.accepting() && !this.#owners.get(actorId)?.retiring) {
-            await this.#options.deliver(actorId, stop.cancelled);
-          }
-        } finally {
-          // Native cancel may finalize after an exited monitor without a callback.
-          const tasks = this.#owners.get(actorId)?.tasks;
-          if (tasks?.get(id) === task) {
-            tasks.delete(id);
-            this.#options.wake(actorId);
-          }
+      // The captured completion is the Job's real outcome, so report it even
+      // when the native release itself stays unconfirmed.
+      if (stop.cancelled !== undefined) this.#finish(task, stop.cancelled);
+      try {
+        if (!reportedCancellation && stop.cancelled !== undefined && !this.#closed && this.#options.accepting() && !this.#owners.get(actorId)?.retiring) {
+          await this.#options.deliver(actorId, stop.cancelled);
+        }
+      } finally {
+        // A resolved native cancel proved cleanup, so the owner entry is no
+        // longer needed even when no completion callback ever arrived. Only an
+        // internal-error outcome or an unconfirmed (running) state keeps it.
+        if (outcome !== undefined && outcome.status !== 'running' && outcome.status !== 'internal_error') {
+          this.#releaseTask(actorId, task);
         }
       }
     }
@@ -263,9 +331,17 @@ export class AsyncShellHost {
       refuse('The async shell execution no longer owns this Agent context.');
     }
     if (this.#closed || owner.retiring) {
-      // The original lease still owns cancellation. Acknowledge its terminal
-      // cleanup without delivering into a retiring context or a revived Actor.
-      if (frame.operation === 'complete' && owner.tasks.has(frame.id)) return;
+      // The original lease still owns cancellation. A completion that arrives
+      // now is still the Job's real outcome: record it so retirement cannot
+      // rewrite a natural completion as a synthetic cancellation, but never
+      // deliver into a retiring context or a revived Actor.
+      if (frame.operation === 'complete') {
+        const task = owner.tasks.get(frame.id);
+        if (task !== undefined) {
+          this.#finish(task, frame.result);
+          return;
+        }
+      }
       refuse('The async shell execution no longer owns this Agent context.');
     }
     if (frame.operation === 'register') {
@@ -279,12 +355,20 @@ export class AsyncShellHost {
         job: { jobId: frame.id, agentId: actorId, pid: frame.pid, pty, startedAt: Date.now(), logPath: join(frame.directory, 'output.log'),
           ...(launch?.metadata ?? { shell: null, cwd: null, command: null, commandTruncated: false }) } };
       owner.tasks.set(frame.id, task);
+      this.#record(task, launch?.entryId);
       if (launch !== undefined) launch.registered(task);
       else this.#background(task);
       return;
     }
     const task = owner.tasks.get(frame.id);
-    if (task === undefined) throw new Error(`Unknown async shell task ${frame.id}.`);
+    if (task === undefined) {
+      // A completion without a notification carries a result the caller already
+      // received synchronously, so its owner entry may be released before the
+      // frame arrives; acknowledge it as settled. A notified completion never
+      // outlives its lease.
+      if (!frame.notify) return;
+      throw new Error(`Unknown async shell task ${frame.id}.`);
+    }
     if (frame.notify && frame.result.status === 'cancelled' && task.stopping) {
       task.stopping.cancelled = frame.result;
       return;
@@ -292,7 +376,12 @@ export class AsyncShellHost {
     try {
       // Queue the result before releasing the wait: the runner must observe
       // either an outstanding task or its completion entry, with no gap.
-      if (frame.notify && this.#options.accepting()) await this.#options.deliver(actorId, frame.result);
+      if (frame.notify && this.#options.accepting()) {
+        const handedOff = await this.#options.deliver(actorId, frame.result);
+        // Only a queued result reaches the Actor; a failed delivery keeps the
+        // evidence for resume. A callback that keeps settling rights does not.
+        if (handedOff !== false) this.#settle(task.job.jobId, task.job.agentId, frame.result.status);
+      }
     } finally {
       // An internal error ends the wait, but does not certify cleanup. The
       // existing owner release still holds and cancels that resource lease.
@@ -312,9 +401,11 @@ export class AsyncShellHost {
     owner.release = (async () => {
       const tasks = [...owner.tasks.values()];
       const settled = await Promise.allSettled(tasks.map(async task => {
-        let status: 'cancelled' | 'internal_error' = 'internal_error';
-        try { await this.#options.cancel(task.directory, this.#root); status = 'cancelled'; }
-        finally { this.#finish(task, { status, exitCode: null, truncated: false }); }
+        // Only the native release proves a terminal state; a rejected one
+        // keeps the internal-error fence instead of reporting a cancellation.
+        let outcome: NativeCancelStatus = { status: 'internal_error', exitCode: null, truncated: false };
+        try { outcome = await this.#options.cancel(task.directory, this.#root); }
+        finally { this.#finish(task, outcome); }
       }));
       this.#options.wake(actorId);
       const failures = settled.filter((result): result is PromiseRejectedResult => result.status === 'rejected');

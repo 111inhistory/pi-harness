@@ -24,7 +24,10 @@ test('host task lookup and retirement retain the assigned root when ambient stat
   const host = new AsyncShellHost({
     mainAddress: () => '/tmp/project/main.sock', accepting: () => true,
     deliver: async () => {}, wake: () => {},
-    cancel: async (directory, assignedRoot) => { canceled.push([directory, assignedRoot]); },
+    cancel: async (directory, assignedRoot) => {
+      canceled.push([directory, assignedRoot]);
+      return { status: 'cancelled', exitCode: null, truncated: false };
+    },
   });
   const env = host.environment('Main');
   process.env.PI_ASYNC_SHELL_ROOT = path.join(root, 'other');

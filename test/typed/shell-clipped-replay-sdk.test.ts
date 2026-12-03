@@ -230,7 +230,7 @@ test('a clipped Shell result is replayed byte for byte after reopening its SDK s
     mainAddress: () => socketPath,
     deliver: async () => {},
     wake: () => {},
-    cancel: async () => {},
+    cancel: async () => ({ status: 'cancelled', exitCode: null, truncated: false }),
   });
   const shellHost = host;
   callbacks = await callbackServer(shellHost, socketPath);

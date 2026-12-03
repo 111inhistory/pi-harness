@@ -257,7 +257,7 @@ function userText(messages: readonly AgentMessage[]): string[] {
 }
 
 /** A real SDK session running the real harness, with a scripted offline model. */
-async function sdkFixture(t: TestContext, options: { blacklist?: boolean } = {}) {
+async function sdkFixture(t: TestContext, options: { blacklist?: boolean; setup?: (pi: ExtensionAPI) => void } = {}) {
   const cwd = await mkdtemp(path.join(tmpdir(), 'pi-session-connect-sdk-'));
   const agentDir = path.join(cwd, 'agent');
   await mkdir(agentDir);
@@ -305,7 +305,8 @@ async function sdkFixture(t: TestContext, options: { blacklist?: boolean } = {})
   const resourceLoader = new DefaultResourceLoader({
     cwd, agentDir, settingsManager,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-    extensionFactories: [{ name: 'session-connect-fixture', factory: harnessExtension }],
+    extensionFactories: [{ name: 'session-connect-fixture', factory: harnessExtension },
+      ...(options.setup ? [{ name: 'blocked-tool-fixture', factory: options.setup }] : [])],
   });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
@@ -393,6 +394,90 @@ test('connect base grant overrides a configured local blacklist without deleting
   assert.equal(f.contacts(), 1, 'the base grant makes msg_write callable despite the local ban');
   assert.equal(f.grants(), 1, 'the durable base intent is recorded for later restoration');
   assert.ok(f.session.getActiveToolNames().includes('msg_write'));
+});
+
+test('Escape during a blocked tool retains the acknowledged peer message without waking Main', { timeout: 15_000 }, async (t) => {
+  let entered = false;
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const f = await sdkFixture(t, { setup: pi => pi.registerTool({
+    name: 'blocked_tool', label: 'Blocked tool', description: 'Waits for abort.', parameters: { type: 'object', properties: {} },
+    async execute() {
+      entered = true;
+      await blocked;
+      return { content: [{ type: 'text', text: 'aborted' }], details: undefined };
+    },
+  }) });
+  f.session.setActiveToolsByName([...f.session.getActiveToolNames(), 'blocked_tool']);
+  f.respondWith(() => {
+    const stream = new AssistantMessageEventStream();
+    stream.push({ type: 'done', reason: 'toolUse', message: {
+      ...textReply(f.model, ''), stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'blocked-call', name: 'blocked_tool', arguments: {} }],
+    } });
+    stream.end();
+    return stream;
+  });
+  const { writeSocket } = await import('../../src/ipc/socket.ts');
+  let runs = 0;
+  const unsubscribe = f.session.subscribe(event => { if (event.type === 'agent_start') runs += 1; });
+  const running = f.session.prompt('Start the blocked tool');
+  try {
+    await waitFor(() => entered, { label: 'blocking tool starts' });
+    const own = (await f.directory.liveSessions(SOCKET_ROOT)).find(record => record.sessionId === f.session.sessionManager.getSessionId());
+    assert.ok(own);
+    const body = 'acknowledged-peer-message';
+    await writeSocket(f.directory.sessionMainAddress(own), { from: f.address, to: f.directory.sessionSenderId(own.uid), content: body });
+    // Interactive Escape restores editable user input, then aborts the run.
+    assert.deepEqual(f.session.clearQueue(), { steering: [], followUp: [] });
+    f.respondImmediately();
+    const aborting = f.session.abort();
+    release();
+    await aborting;
+    await running;
+    const delivered = f.session.sessionManager.getBranch().filter(e => e.type === 'custom_message' && e.customType === 'agent-delivery');
+    assert.equal(delivered.length, 1, 'the acknowledged message survives Escape exactly once');
+    const entry = delivered[0];
+    assert.ok(entry?.type === 'custom_message');
+    assert.match(String(entry.content), /acknowledged-peer-message/);
+    assert.equal(runs, 1, 'the retained message does not wake a new run on abort');
+    const afterAbort = f.requests.length;
+    f.respondImmediately();
+    await f.session.prompt('Continue');
+    assert.match(JSON.stringify(f.requests[afterAbort]), /acknowledged-peer-message/);
+  } finally {
+    unsubscribe();
+    f.respondImmediately();
+    const aborting = f.session.abort();
+    release();
+    await aborting;
+    await running;
+  }
+});
+
+test('a peer message received during the final response continues Main once', { timeout: 15_000 }, async t => {
+  const f = await sdkFixture(t);
+  f.respondWith(() => f.hold());
+  const running = f.session.prompt('Finish this response');
+  try {
+    await waitFor(() => f.held.length === 1, { label: 'first provider response' });
+    const own = (await f.directory.liveSessions(SOCKET_ROOT)).find(record => record.sessionId === f.session.sessionManager.getSessionId());
+    assert.ok(own);
+    const { writeSocket } = await import('../../src/ipc/socket.ts');
+    await writeSocket(f.directory.sessionMainAddress(own), {
+      from: f.address, to: f.directory.sessionSenderId(own.uid), content: 'peer-continuation-fixture',
+    });
+    f.respondImmediately();
+    f.finish(f.held[0]!, 'original response');
+    await running;
+    assert.equal(f.requests.length, 2);
+    assert.match(JSON.stringify(f.requests[1]), /peer-continuation-fixture/);
+    assert.equal(f.session.sessionManager.getBranch().filter(e => e.type === 'custom_message' && e.customType === 'agent-delivery').length, 1);
+  } finally {
+    f.respondImmediately();
+    if (f.held[0]) f.finish(f.held[0], 'fixture cleanup');
+    await f.session.abort();
+    await running;
+  }
 });
 
 test('connect delivers contacts and preserves the native conversation', { timeout: 60_000 }, async (t) => {

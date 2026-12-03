@@ -32,6 +32,7 @@ export function installHarnessSession(api: ExtensionAPI): HarnessSessionApplicat
   const lifecycle = new ServiceLifecycle<RootService>({ retire: (service) => service.retire() });
   let epoch = 0;
   let transitionPending = false;
+  let pendingTreeNotice: RootService | undefined;
   const report = (ctx: ExtensionContext, error: unknown): void => {
     try { ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error'); }
     catch { /* UI failure must never turn a rejected transition into approval. */ }
@@ -108,12 +109,33 @@ export function installHarnessSession(api: ExtensionAPI): HarnessSessionApplicat
 
   api.on('session_start', async (_event, ctx) => {
     configSnapshot = undefined;
+    pendingTreeNotice = undefined;
     epoch += 1;
     const service = await activate(ctx);
     await armRpc(ctx, service);
+    if (!transitionPending && lifecycle.service === service) service.publishRecoveryNotice();
   });
-  api.on('session_tree', async (_event, ctx) => { epoch += 1; const service = await activate(ctx); await armRpc(ctx, service); });
+  api.on('session_tree', async (_event, ctx) => {
+    pendingTreeNotice = undefined;
+    epoch += 1;
+    const service = await activate(ctx);
+    await armRpc(ctx, service);
+    if (!transitionPending && lifecycle.service === service) pendingTreeNotice = service;
+  });
+  api.on('before_agent_start', (event, ctx) => {
+    if (event.messageType !== 'user' || pendingTreeNotice === undefined) return undefined;
+    const service = pendingTreeNotice;
+    pendingTreeNotice = undefined;
+    if (transitionPending || lifecycle.service !== service) return undefined;
+    const message = service.recoveryNotice(null, ctx.sessionManager, true);
+    return message === undefined ? undefined : { message };
+  });
   api.on('session_before_compact', () => { lifecycle.service?.beginCompaction(); });
+  api.on('agent_before_settle', event => {
+    if (lifecycle.service?.continueForMainDelivery(event)) return { continue: true };
+    return undefined;
+  });
+  api.on('agent_settled', () => lifecycle.service?.acknowledgeMainShellResults());
   api.on('session_compact', () => { lifecycle.service?.endCompaction(); });
   api.on('session_compact_failed', () => { lifecycle.service?.endCompaction(); });
   api.on('session_info_changed', async (event, ctx) => {
@@ -133,6 +155,7 @@ export function installHarnessSession(api: ExtensionAPI): HarnessSessionApplicat
   api.on('session_before_fork', async (_event, ctx) => beforeTransition(ctx));
   api.on('session_shutdown', async (event, ctx) => {
     configSnapshot = undefined;
+    pendingTreeNotice = undefined;
     transitionPending = true;
     try {
       suspendRpc();

@@ -633,7 +633,7 @@ Bash／PowerShell 工具接受 `background` 和 `pty`，长时间运行的命令
 - Capability 共享底层执行入口，仅检索本地资源；基于 `capability-discovery` 分支规范记录保留记忆。
 - 终态裁定覆盖正常完成、取消与失败。parent-hold 保留正常执行的父 Subagent 当前 Job；取消或失败后的晚到子节点状态只作为保留历史，不自动创建新轮次。
 - Job 终态是 Runtime 内部状态与唤醒，不伪装成 collaborator 结果消息；模型可见交付只有显式 `msg_write`。
-- 消息投递为纯文本接口与宿主分帧，基于 Pi steer message；不维护合并状态、自动重试或结果重放。
+- 消息投递使用纯文本接口与宿主分帧。Main 忙时，Pi 在当前工具批次结束后追加已接收的消息；用户中断时保留消息，不由该消息自动启动新一轮。正常运行时，消息进入下一次模型请求；如果本轮已准备结束，待处理消息可使 Main 继续一次。宿主不合并消息、不自动重试或重放。
 - 每个根只绑定一个 Agent IPC 外部端点 `main.sock`；Harness RPC 使用独立协议的 `harness-rpc.sock`。同根流量直接进入领域路由，逻辑地址不映射为独立 Socket。关闭时每个端点（Agent IPC `main.sock` 与 Harness RPC `harness-rpc.sock`）都只在确认绑定的 dev／ino 与有效 UID 后释放；最后一个端点释放并完成清理后，才删除本根创建且已空的 session 目录，不依赖关闭顺序，也不按路径重试。持久化 Actor/Job 历史保留。
 - 交接异常不证明未入队，严禁盲目重发。
 - 会话切换与服务退役通过代次围栏隔离晚到回调，禁止旧代次写入新根。

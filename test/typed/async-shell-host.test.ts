@@ -6,6 +6,7 @@ import fs from 'node:fs/promises';
 import { SessionManager, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { installAsyncShellSurface } from '../../src/async-shell/surface.ts';
 import { AsyncShellHost, type ShellJobObservation } from '../../src/async-shell/host.ts';
+import { cancelTask, type NativeCancelStatus } from '../../src/async-shell/cancel.ts';
 import type { ShellResult } from '../../src/async-shell/protocol.ts';
 
 const id = 'job_11111111';
@@ -20,14 +21,20 @@ const deferred = () => {
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
 };
-function fixture(options: { deliver?: () => Promise<void>; cancel?: () => Promise<void> } = {}) {
+const cancelled: NativeCancelStatus = { status: 'cancelled', exitCode: null, truncated: false };
+function fixture(options: {
+  deliver?: () => Promise<void | false>;
+  cancel?: () => Promise<NativeCancelStatus>;
+  settle?: (job: { readonly id: string }) => void;
+} = {}) {
   const events: string[] = [];
   const host = new AsyncShellHost({
     accepting: () => true,
     mainAddress: () => '/tmp/project/main.sock',
-    deliver: async owner => { events.push(`deliver:${owner}`); await options.deliver?.(); },
+    deliver: async owner => { events.push(`deliver:${owner}`); return options.deliver?.(); },
     wake: owner => { events.push(`wake:${owner}`); },
-    cancel: async () => { events.push('cancel'); await options.cancel?.(); },
+    cancel: async () => { events.push('cancel'); return options.cancel === undefined ? cancelled : options.cancel(); },
+    ...(options.settle === undefined ? {} : { settle: options.settle }),
   });
   const frame = (owner: string) => ({
     kind: 'async-shell', agentId: owner, token: host.environment(owner).PI_ASYNC_SHELL_TOKEN,
@@ -55,7 +62,7 @@ test('completion stays owned until its result is queued, then releases the same 
 
 test('an internal error stops waiting, delivers its reminder, and retains the existing cleanup lease', async () => {
   const gate = deferred();
-  const { host, events, frame } = fixture({ cancel: () => gate.promise });
+  const { host, events, frame } = fixture({ cancel: async () => { await gate.promise; return cancelled; } });
   const observations: ShellJobObservation[] = [];
   host.observe(undefined, () => { throw new Error('broken observer'); });
   host.observe('sub_1', event => observations.push(event));
@@ -131,7 +138,7 @@ test('Job input checks ownership before approval and does not carry approval acr
 
 test('retiring execution retains its resource fence until task cancellation finishes', async () => {
   const gate = deferred();
-  const { host, events, frame } = fixture({ cancel: () => gate.promise });
+  const { host, events, frame } = fixture({ cancel: async () => { await gate.promise; return cancelled; } });
   const register = frame('sub_1');
   await host.receive('sub_1', register);
   const retiring = host.release('sub_1');
@@ -165,6 +172,57 @@ test('cleanup failure keeps the execution fenced instead of authorizing a replac
   assert.equal(host.hasPending('sub_1'), true);
   await assert.rejects(host.close(), /did not retire all tasks/);
   assert.deepEqual(observed.map(event => event.phase === 'finished' ? event.status : event.phase), ['backgrounded', 'internal_error']);
+});
+
+test('retirement keeps a completion that arrives during cleanup instead of synthesizing a cancellation', async () => {
+  const gate = deferred();
+  const { host, events, frame } = fixture({ cancel: async () => { await gate.promise; return cancelled; } });
+  const observed: ShellJobObservation[] = [];
+  host.observe(undefined, event => observed.push(event));
+  const register = frame('sub_1');
+  await host.receive('sub_1', register);
+  const retiring = host.release('sub_1');
+  await host.receive('sub_1', { ...register, operation: 'complete', notify: true, result });
+  assert.deepEqual(events, ['cancel'], 'retirement delivers no further model turn');
+  assert.equal(host.hasPending('sub_1'), true, 'the resource lease outlives the result wait');
+  gate.resolve();
+  await retiring;
+  assert.deepEqual(observed.map(event => event.phase === 'finished' ? event.status : event.phase),
+    ['backgrounded', 'completed'], 'a natural completion is not rewritten as a cessation');
+  assert.equal(host.hasPending('sub_1'), false);
+  await host.close();
+});
+
+test('a missing task directory reports an unconfirmed cleanup instead of a cancellation', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-async-shell-cancel-'));
+  const missing = path.join(root, 'job_22222222');
+  try {
+    // The native cancel proves ownership from the task root's ownership record,
+    // so a vanished directory means the release never ran.
+    await assert.rejects(cancelTask(missing, root), /cleanup outcome unknown/);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('resume evidence is dropped here only when the handoff keeps no settling rights', async () => {
+  const settled: string[] = [];
+  const direct = fixture({ settle: job => settled.push(job.id) });
+  const directRegister = direct.frame('sub_1');
+  await direct.host.receive('sub_1', directRegister);
+  await direct.host.receive('sub_1', { ...directRegister, operation: 'complete', notify: true, result });
+  assert.deepEqual(settled, [id], 'a handoff without settling rights lets the host drop the evidence');
+  await direct.host.close();
+
+  settled.length = 0;
+  const kept = fixture({ deliver: async () => false, settle: job => settled.push(job.id) });
+  const keptRegister = kept.frame('sub_1');
+  await kept.host.receive('sub_1', keptRegister);
+  await kept.host.receive('sub_1', { ...keptRegister, operation: 'complete', notify: true, result });
+  assert.deepEqual(kept.events, ['deliver:sub_1', 'wake:sub_1']);
+  assert.equal(kept.host.hasPending('sub_1'), false, 'the wait still ends for the Actor');
+  assert.deepEqual(settled, [], 'a handoff that keeps settling rights retains the evidence');
+  await kept.host.close();
 });
 
 test('native shell still executes when callback IPC is unavailable and clears inherited leases', async t => {

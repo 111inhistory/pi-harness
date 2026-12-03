@@ -26,6 +26,8 @@ import { addBaseTools, addBlacklistTargets } from '../../src/capability/tool-acc
 import { deferred } from '../../test-support/async.ts';
 import { restorePresetSnapshot } from '../../src/preset/state.ts';
 import { effectiveCodemodeMode } from '../../src/capability/codemode-mode.ts';
+import { RECOVERY_NOTICE } from '../../src/session/recovery-notice.ts';
+import { EVENTS } from '../../src/subagent/storage.ts';
 
 function usage(): Usage {
   return {
@@ -111,6 +113,8 @@ test('a live root denial reaches a grandchild loadout created after it', { timeo
   const childReady = deferred();
   const releaseChild = deferred();
   const grandchildReady = deferred();
+  const releaseGrandchild = deferred();
+  const continuedChild = deferred<string>();
   const grandchildRequests: { text: string; thinking: unknown }[] = [];
   const scriptErrors: string[] = [];
   const turns = new Map<string, number>();
@@ -121,9 +125,15 @@ test('a live root denial reaches a grandchild loadout created after it', { timeo
     const turn = (turns.get(sessionId) ?? 0) + 1;
     turns.set(sessionId, turn);
     const text = lastUserText(context.messages as unknown as { role: string; content: unknown }[]);
+    const transcript = JSON.stringify(context.messages);
     void (async () => {
       let message: AssistantMessage;
-      if (text.includes('CHILD_MARKER')) {
+      if (transcript.includes('RESUME_NESTED_PARENT')) {
+        continuedChild.resolve(transcript);
+        message = answer([{ type: 'text', text: 'child resumed' }], 'stop');
+      } else if (transcript.includes('MAIN_BRANCH_A') || transcript.includes('MAIN_BRANCH_B')) {
+        message = answer([{ type: 'text', text: 'main done' }], 'stop');
+      } else if (text.includes('CHILD_MARKER')) {
         childSessions.add(sessionId);
         if (turn === 1) {
           childReady.resolve();
@@ -136,6 +146,12 @@ test('a live root denial reaches a grandchild loadout created after it', { timeo
       } else if (text.includes('NESTED_MARKER')) {
         grandchildRequests.push({ text: JSON.stringify(context.messages), thinking: streamOptions?.reasoning });
         grandchildReady.resolve();
+        const signal = streamOptions?.signal;
+        const abort = () => releaseGrandchild.resolve();
+        signal?.addEventListener('abort', abort, { once: true });
+        if (signal?.aborted) abort();
+        try { await releaseGrandchild.promise; }
+        finally { signal?.removeEventListener('abort', abort); }
         message = answer([{ type: 'text', text: 'grandchild completed' }], 'stop');
       } else if (childSessions.has(sessionId)) {
         // The parent-hold continuation control prompt after its child settled.
@@ -174,6 +190,7 @@ test('a live root denial reaches a grandchild loadout created after it', { timeo
       sessionManager: SessionManager.create(cwd, path.join(cwd, 'sessions')), settingsManager, resourceLoader,
     }));
     await session.bindExtensions({ onError: (error) => extensionErrors.push(error) });
+    const beforeChild = session.sessionManager.appendMessage({ role: 'user', content: 'Durable root fixture', timestamp: Date.now() });
     AgentSession.prototype.prompt = async function (...args: Parameters<AgentSession['prompt']>) {
       const branch = this.sessionManager.getBranch();
       prompted.push({ text: String(args[0]), tools: this.getActiveToolNames(),
@@ -189,7 +206,8 @@ test('a live root denial reaches a grandchild loadout created after it', { timeo
     assert.deepEqual(messageGrant.activated, ['msg_write'], 'the root base addition makes the reply tool available');
     const created = await create.execute('create-child', { agents: [{ goal: 'CHILD_MARKER', inheritContext: true }] },
       undefined, undefined, session.extensionRunner.createToolContext('create-child', undefined));
-    assert.ok((created.details as { items: unknown[] }).items[0]);
+    const child = (created.details as { items: { address: string }[] }).items[0];
+    assert.ok(child);
     await childReady.promise;
 
     // The live child started before the rule existed and keeps its loadout.
@@ -222,10 +240,56 @@ test('a live root denial reaches a grandchild loadout created after it', { timeo
       'Preset instructions reach the actual child model request');
     assert.match(grandchildRequests[0]!.text, /Complete the delegated assignment\./,
       'role instructions remain separate from Preset instructions');
+
+    const sessionFile = session.sessionManager.getSessionFile();
+    assert.ok(sessionFile);
+    async function reopen(previous: AgentSession): Promise<AgentSession> {
+      await previous.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      previous.dispose();
+      await resourceLoader.reload();
+      const { session: restored } = await createAgentSession({ cwd, agentDir, modelRuntime: runtime, model,
+        sessionManager: SessionManager.open(sessionFile!), settingsManager, resourceLoader,
+      });
+      await restored.bindExtensions({ onError: (error) => extensionErrors.push(error) });
+      return restored;
+    }
+    session = await reopen(session);
+    const notices = session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE);
+    assert.equal(notices.length, 1);
+    const notice = notices[0];
+    assert.ok(notice?.type === 'custom_message');
+    assert.equal(String(notice.content).split('\n').filter(line => line.startsWith('- ')).length, 1);
+    assert.ok(String(notice.content).includes(child.address));
+    assert.match(String(notice.content), /msg_write/);
+    assert.equal(session.isIdle, true, 'recovery does not start a model turn');
+    session = await reopen(session);
+    assert.equal(session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE).length, 1);
+
+    const previousBranch = session.sessionManager.getBranch().findLast(entry => entry.type === 'custom' && entry.customType === EVENTS.jobEnd);
+    assert.ok(previousBranch);
+    assert.equal((await session.navigateTree(beforeChild)).cancelled, false);
+    await session.prompt('MAIN_BRANCH_A');
+    assert.equal(session.sessionManager.getBranch().some(entry => entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE), false);
+    assert.equal((await session.navigateTree(previousBranch.id)).cancelled, false);
+    assert.equal(session.sessionManager.getBranch().some(entry => entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE), false);
+    await session.prompt('MAIN_BRANCH_B');
+    const returnNotice = session.sessionManager.getBranch().find(entry => entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE);
+    assert.ok(returnNotice?.type === 'custom_message');
+    assert.ok(String(returnNotice.content).includes(child.address));
+    assert.equal(String(returnNotice.content).split('\n').filter(line => line.startsWith('- ')).length, 1);
+
+    const write = session.getToolDefinition('msg_write');
+    assert.ok(write);
+    await write.execute('resume-child', { to: child.address, content: 'RESUME_NESTED_PARENT' }, undefined, undefined,
+      session.extensionRunner.createToolContext('resume-child', undefined));
+    const continued = await continuedChild.promise;
+    assert.match(continued, /Direct subagents whose jobs stopped/);
+    assert.match(continued, /cancelled during runtime shutdown/);
     assert.deepEqual(extensionErrors, []);
     assert.deepEqual(scriptErrors, []);
   } finally {
     releaseChild.resolve();
+    releaseGrandchild.resolve();
     AgentSession.prototype.prompt = originalPrompt;
     try { await session?.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); } catch { /* retirement is best effort */ }
     session?.dispose();

@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 
 import { stateRoot } from '../../src/async-shell/task-path.ts';
 import { AsyncShellHost } from '../../src/async-shell/host.ts';
+import type { NativeCancelStatus } from '../../src/async-shell/cancel.ts';
 import { pipePath } from '../../src/ipc/address.ts';
 import { validateAsyncShellFrame, type AsyncShellFrame, type ShellResult } from '../../src/async-shell/protocol.ts';
 import { waitFor } from '../../test-support/async.ts';
@@ -77,10 +78,13 @@ function taskDirOf(result: ShellResult): string {
 }
 
 /** Cancel through the native CLI, the same entry point production uses. */
-async function cancelTask(dir: string, root = stateRoot()): Promise<void> {
-  if (!existsSync(dir)) return;
-  const result = await runCli(bundle, ['cancel', path.basename(dir)], { env: { PI_ASYNC_SHELL_ROOT: root } });
+async function cancelTask(dir: string, root = stateRoot()): Promise<NativeCancelStatus> {
+  // The host reads the proven terminal state without consuming the transcript,
+  // exactly like the installed CLI's retirement path.
+  const result = await runCli(bundle, ['__host', 'cancel', path.basename(dir), '--status'], { env: { PI_ASYNC_SHELL_ROOT: root } });
   if (result.code !== 0) throw new Error(result.stderr.trim() || `pi-job cancel exited ${result.code}`);
+  const status = JSON.parse(result.stdout) as NativeCancelStatus;
+  return { status: status.status, exitCode: status.exitCode, truncated: status.truncated };
 }
 
 /** Remove one test task after it is stopped, so no state outlives the run. */

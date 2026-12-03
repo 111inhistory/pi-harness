@@ -18,7 +18,8 @@ test('async shell callbacks share the root main endpoint and cannot target sibli
   const delivered: string[] = [];
   const host = new AsyncShellHost({
     mainAddress: () => main, accepting: () => true,
-    deliver: async owner => { delivered.push(owner); }, wake() {}, cancel: async () => {},
+    deliver: async owner => { delivered.push(owner); }, wake() {},
+    cancel: async () => ({ status: 'cancelled', exitCode: null, truncated: false }),
   });
   let agentMessages = 0;
   const listener = new RootListener({

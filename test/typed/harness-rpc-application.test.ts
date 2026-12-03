@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import test from "node:test";
 import { stringify } from "smol-toml";
 
-import { fauxProvider, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { fauxProvider, InMemoryCredentialStore, type AssistantMessage, type JsonValue } from "@earendil-works/pi-ai";
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai/utils/event-stream";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
@@ -32,6 +32,8 @@ import capabilityExtension from "../../extensions/capability.ts";
 import { harnessRpcTarget } from "../../src/harness-rpc/discovery.ts";
 import { PRESET_STATE_RECORD } from "../../src/preset/state.ts";
 import { installHarnessSession } from "../../src/session/application.ts";
+import { RECOVERY_NOTICE } from '../../src/session/recovery-notice.ts';
+import { ShellJobLedger, shellLedgerPath } from '../../src/async-shell/recovery.ts';
 import shellPreflightExtension, { shellApprovalController } from "../../src/shell-approval/extension.ts";
 import type { ShellApprovalController } from "../../src/shell-approval/types.ts";
 import { installRootSubagentSurface } from "../../src/subagent/extension.ts";
@@ -53,6 +55,35 @@ function asString(value: unknown): string {
 function asArray(value: unknown): unknown[] {
   assert.ok(Array.isArray(value));
   return value;
+}
+
+function installShellCli(t: test.TestContext, cwd: string): void {
+  const cli = path.join(cwd, 'pi-job');
+  const build = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/build-async-shell.mjs', import.meta.url)), cli], { encoding: 'utf8' });
+  assert.equal(build.status, 0, `the async-shell CLI must build: ${build.stderr}`);
+  const previousCli = process.env['PI_ASYNC_SHELL_CLI'];
+  process.env['PI_ASYNC_SHELL_CLI'] = cli;
+  t.after(() => {
+    if (previousCli === undefined) delete process.env['PI_ASYNC_SHELL_CLI'];
+    else process.env['PI_ASYNC_SHELL_CLI'] = previousCli;
+  });
+}
+
+function recoveryNotices(session: AgentSession) {
+  return session.sessionManager.getBranch()
+    .filter((entry): entry is Extract<typeof entry, { type: 'custom_message' }> =>
+      entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE);
+}
+
+/** A persisted native assistant tool call; the Shell host records this entry as the launch anchor. */
+function assistantShellCall(toolCallId: string, command: string): AssistantMessage {
+  return {
+    role: 'assistant', api: 'fixture', provider: 'fixture', model: 'fixture',
+    content: [{ type: 'toolCall', id: toolCallId, name: 'bash', arguments: { command, background: true, timeout: 10 } }],
+    stopReason: 'toolUse', timestamp: Date.now(),
+    usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  };
 }
 
 class RpcFailure extends Error {
@@ -163,9 +194,10 @@ interface ApplicationFixture {
   readonly controller: ShellApprovalController;
   readonly runtime: ModelRuntime;
   readonly permissionStatuses: readonly (string | undefined)[];
+  reopen(): Promise<AgentSession>;
 }
 
-async function startApplication(t: test.TestContext, hooks = false, approvalModeEnabled?: boolean): Promise<ApplicationFixture> {
+async function startApplication(t: test.TestContext, hooks = false, approvalModeEnabled?: boolean, durable = false): Promise<ApplicationFixture> {
   const cwd = await mkdtemp(path.join(os.tmpdir(), "harness-rpc-application-"));
   const agentDir = path.join(cwd, "agent");
   const socketDir = path.join(cwd, "uds");
@@ -253,7 +285,7 @@ async function startApplication(t: test.TestContext, hooks = false, approvalMode
   try {
     const created = await createAgentSession({
       cwd, agentDir, modelRuntime: runtime, model, settingsManager, resourceLoader,
-      sessionManager: SessionManager.inMemory(cwd),
+      sessionManager: durable ? SessionManager.create(cwd, path.join(cwd, 'sessions')) : SessionManager.inMemory(cwd),
     });
     session = created.session;
     // Bind the SDK extension runner in RPC mode before session_start so the
@@ -264,7 +296,7 @@ async function startApplication(t: test.TestContext, hooks = false, approvalMode
         if (key === 'shell-permission') permissionStatuses.push(value);
       } },
     });
-    assert.deepEqual(extensionErrors, []);
+    assert.equal(extensionErrors.length, 0);
 
     const context = session.extensionRunner.createCommandContext();
     const root = await access.current(context);
@@ -273,7 +305,21 @@ async function startApplication(t: test.TestContext, hooks = false, approvalMode
     client = await RpcClient.connect(target.address);
     const controller = shellApprovalController(api);
     assert.ok(controller, "the real Shell approval extension provides its controller");
-    return { cwd, session, root, api, client, controller, permissionStatuses, runtime };
+    return { cwd, session, root, api, client, controller, permissionStatuses, runtime, async reopen() {
+      assert.ok(session);
+      const file = session.sessionManager.getSessionFile();
+      assert.ok(file);
+      client?.close();
+      await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+      session.dispose();
+      await resourceLoader.reload();
+      session = (await createAgentSession({ cwd, agentDir, modelRuntime: runtime, model, settingsManager, resourceLoader,
+        sessionManager: SessionManager.open(file),
+      })).session;
+      await session.bindExtensions({ mode: 'rpc', onError: error => extensionErrors.push(error) });
+      assert.deepEqual(extensionErrors, []);
+      return session;
+    } };
   } catch (error) {
     await cleanup();
     throw error;
@@ -387,16 +433,8 @@ test('Hook writes refuse a busy Main on the real socket', async t => {
 test('Shell Job subscription snapshots live jobs and receives background and terminal metadata on the real socket', {
   skip: process.platform === 'win32', timeout: 20000,
 }, async t => {
-  const { cwd, root, session, client } = await startApplication(t);
-  const cli = path.join(cwd, 'pi-job');
-  const build = spawnSync(process.execPath, [fileURLToPath(new URL('../../scripts/build-async-shell.mjs', import.meta.url)), cli], { encoding: 'utf8' });
-  assert.equal(build.status, 0, `the async-shell CLI must build: ${build.stderr}`);
-  const previousCli = process.env['PI_ASYNC_SHELL_CLI'];
-  process.env['PI_ASYNC_SHELL_CLI'] = cli;
-  t.after(() => {
-    if (previousCli === undefined) delete process.env['PI_ASYNC_SHELL_CLI'];
-    else process.env['PI_ASYNC_SHELL_CLI'] = previousCli;
-  });
+  const { cwd, root, session, client, reopen } = await startApplication(t, false, undefined, true);
+  installShellCli(t, cwd);
   const leaf = session.sessionManager.appendMessage({ role: 'user', content: 'Shell fixture anchor', timestamp: Date.now() });
   const first = asRecord(await client.request('shell.jobs.subscribe', { agentId: 'main', future: true }));
   assert.equal(validateMethodResult('shell.jobs.subscribe', first).ok, true);
@@ -435,9 +473,152 @@ test('Shell Job subscription snapshots live jobs and receives background and ter
     assert.equal(client.events.length, 2);
     await session.navigateTree(leaf);
     assert.deepEqual(asRecord(await client.request('shell.jobs.subscribe'))?.['jobs'], []);
+    const leaving = asRecord((await run('left-running', 'while true; do sleep 0.02; done', true)).structuredContent);
+    const leavingId = asString(leaving?.['job_id']);
+    const reopened = await reopen();
+    const notice = reopened.sessionManager.getBranch().find(entry => entry.type === 'custom_message' && entry.customType === RECOVERY_NOTICE);
+    assert.ok(notice?.type === 'custom_message');
+    assert.equal(String(notice.content).split('\n').filter(line => line.startsWith('- ')).join('\n'), `- ${leavingId}: cancelled`);
+    assert.equal(reopened.isIdle, true);
+    assert.deepEqual(new ShellJobLedger({ file: shellLedgerPath(path.join(cwd, 'agent'), root.sessionId) }).pending(), []);
   } finally {
     await writeFile(path.join(cwd, 'finish-shell-fixture'), 'finish');
   }
+});
+
+test('Main retains a background Shell result across Escape and reopen', {
+  skip: process.platform === 'win32', timeout: 20000,
+}, async t => {
+  const { cwd, root, session, runtime, client, reopen } = await startApplication(t, false, undefined, true);
+  installShellCli(t, cwd);
+  await client.request('shell.jobs.subscribe', { agentId: 'main' });
+  const bash = session.getToolDefinition('bash');
+  assert.ok(bash);
+  const marker = path.join(cwd, 'release-background-fixture');
+  const launch = await bash.execute('background-fixture', {
+    command: 'while [ ! -f release-background-fixture ]; do sleep 0.02; done; printf background', background: true, timeout: 10,
+  }, undefined, undefined, session.extensionRunner.createToolContext('background-fixture', undefined));
+  const jobId = asString(asRecord(launch.structuredContent)?.['job_id']);
+  const ledgerFile = shellLedgerPath(path.join(cwd, 'agent'), root.sessionId);
+  const pending = () => new ShellJobLedger({ file: ledgerFile }).pending().some(job => job.id === jobId);
+  const provider = deferred<{ finish(): void }>();
+  let requests = 0;
+  let deliveredToModel = false;
+  runtime.streamSimple = (model, context) => {
+    const stream = new AssistantMessageEventStream();
+    const finish = () => {
+      stream.push({ type: 'done', reason: 'stop', message: {
+        ...assistantShellCall('unused', ''), api: model.api, provider: model.provider, model: model.id,
+        stopReason: 'stop', content: [{ type: 'text', text: 'done' }],
+      } });
+      stream.end();
+    };
+    if (++requests === 1) provider.resolve({ finish });
+    else {
+      deliveredToModel = JSON.stringify(context.messages).includes(jobId);
+      finish();
+    }
+    return stream;
+  };
+  const run = session.prompt('Hold the provider response');
+  const reply = await provider.promise;
+  try {
+    await writeFile(marker, '');
+    await waitFor(() => client.events.some(event => asRecord(event)?.['phase'] === 'finished'), { label: 'Shell terminal handoff' });
+    assert.equal(pending(), true, 'enqueue does not acknowledge the Shell result');
+    session.clearQueue();
+    const aborting = session.abort();
+    reply.finish();
+    await aborting;
+    await run;
+    const delivered = session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === 'async-shell-result');
+    assert.equal(delivered.length, 1, 'the result survives Escape exactly once');
+    assert.match(JSON.stringify(delivered[0]), new RegExp(jobId));
+    assert.equal(pending(), false, 'a persisted result clears recovery evidence');
+    assert.equal(requests, 1, 'the retained notification does not wake Main on abort');
+    await session.prompt('Continue after Escape');
+    assert.equal(deliveredToModel, true, 'the next user prompt includes the result');
+  } finally {
+    if (!session.isIdle) reply.finish();
+    await run;
+  }
+  // Recreate the disk state of a process exit after the history append but before ledger settlement.
+  new ShellJobLedger({ file: ledgerFile }).record({ id: jobId, agentId: 'main', startedAt: Date.now() });
+  const reopened = await reopen();
+  assert.deepEqual(recoveryNotices(reopened), []);
+  assert.equal(pending(), false, 'reopen acknowledges the persisted result');
+});
+
+test('Tree rewind defers a cancelled Shell Job notice to the target branch next user prompt', {
+  skip: process.platform === 'win32', timeout: 30000,
+}, async t => {
+  const { cwd, root, session, api } = await startApplication(t, false, undefined, true);
+  installShellCli(t, cwd);
+
+  let agentStarts = 0;
+  api.on('agent_start', () => { agentStarts += 1; });
+
+  const base = session.sessionManager.appendMessage({ role: 'user', content: 'Root anchor', timestamp: Date.now() });
+  session.sessionManager.appendMessage({ role: 'user', content: 'Branch A', timestamp: Date.now() + 1 });
+  const branchATip = session.sessionManager.appendCustomEntry('fixture-branch-a', {});
+  await session.navigateTree(base);
+  session.sessionManager.appendMessage({ role: 'user', content: 'Branch B', timestamp: Date.now() + 2 });
+
+  const bash = session.getToolDefinition('bash');
+  assert.ok(bash);
+  const command = 'while true; do sleep 0.02; done';
+  const cancelledCall = 'rewind-already-cancelled-job';
+  session.sessionManager.appendMessage(assistantShellCall(cancelledCall, command));
+  const abort = new AbortController();
+  const ledgerFile = shellLedgerPath(path.join(cwd, 'agent'), root.sessionId);
+  const cancelled = assert.rejects(bash.execute(cancelledCall, { command, timeout: 10 },
+    abort.signal, undefined, session.extensionRunner.createToolContext(cancelledCall, abort.signal)), { name: 'AbortError' });
+  try {
+    await waitFor(() => new ShellJobLedger({ file: ledgerFile }).pending().length > 0, { label: 'foreground Shell Job registration' });
+  } finally {
+    abort.abort();
+    await cancelled;
+  }
+  session.sessionManager.appendMessage({ role: 'toolResult', toolCallId: cancelledCall, toolName: 'bash',
+    content: [{ type: 'text', text: 'This operation was aborted' }], isError: true, timestamp: Date.now() });
+  const toolCallId = 'rewind-active-job';
+  const assistantEntry = session.sessionManager.appendMessage(assistantShellCall(toolCallId, command));
+  const launch = await bash.execute(toolCallId, { command, background: true, timeout: 10 },
+    undefined, undefined, session.extensionRunner.createToolContext(toolCallId, undefined));
+  const jobId = asString(asRecord(launch.structuredContent)?.['job_id']);
+  const branchB = session.sessionManager.appendMessage({
+    role: 'toolResult', toolCallId, toolName: 'bash',
+    content: launch.content, ...(launch.details === undefined ? {} : { details: launch.details as JsonValue }),
+    isError: launch.isError === true, timestamp: Date.now(),
+  });
+  assert.equal(recoveryNotices(session).length, 0);
+  await waitFor(() => new ShellJobLedger({ file: shellLedgerPath(path.join(cwd, 'agent'), root.sessionId) })
+    .pending().some(job => job.id === jobId), { label: 'admitted Shell Job evidence' });
+
+  agentStarts = 0;
+  assert.equal((await session.navigateTree(branchATip)).cancelled, false);
+  assert.equal(session.sessionManager.getLeafId(), branchATip);
+  assert.equal(recoveryNotices(session).length, 0, 'tree navigation appends no notice');
+  assert.equal(agentStarts, 0, 'tree navigation starts no model turn');
+  assert.equal(session.sessionManager.getBranch().some(entry => entry.id === assistantEntry), false,
+    'branch A does not contain the launch entry from branch B');
+  await session.prompt('Continue on Branch A.');
+  assert.equal(recoveryNotices(session).length, 0, 'branch B state never reaches branch A');
+
+  agentStarts = 0;
+  assert.equal((await session.navigateTree(branchB)).cancelled, false);
+  assert.equal(recoveryNotices(session).length, 0, 'returning to branch B appends no notice');
+  assert.equal(agentStarts, 0, 'returning to branch B starts no model turn');
+  await session.sendCustomMessage({ customType: 'fixture-rewind-wake', content: 'Wake without a user prompt.', display: false },
+    { triggerTurn: true });
+  assert.ok(agentStarts > 0, 'the custom message starts its own model turn');
+  assert.equal(recoveryNotices(session).length, 0, 'a custom-trigger turn receives no deferred notice');
+
+  await session.prompt('Continue on Branch B.');
+  const notices = recoveryNotices(session);
+  assert.equal(notices.length, 1, 'the next user prompt appends one notice');
+  assert.equal(String(notices[0]?.content).split('\n').filter(line => line.startsWith('- ')).join('\n'),
+    `- ${jobId}: cancelled`);
 });
 
 function presetEntries(session: AgentSession): JsonObject[] {

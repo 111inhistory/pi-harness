@@ -13,6 +13,7 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import net from 'node:net';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,6 +21,7 @@ import test from 'node:test';
 import { formatMainEndpointPath } from '../../src/subagent/address.ts';
 import { RootListener } from '../../src/subagent/listeners.ts';
 import { AsyncShellHost, type ShellJobObservation } from '../../src/async-shell/host.ts';
+import { cancelTask } from '../../src/async-shell/cancel.ts';
 import type { ShellResult } from '../../src/async-shell/protocol.ts';
 import { deferred, waitFor } from '../../test-support/async.ts';
 
@@ -89,15 +91,44 @@ function send(frame) {
         fs.writeFileSync(path.join(control, 'completed'), '');
       }
       await waitForFile('result');
-      process.stdout.write(JSON.stringify(Object.assign({}, base, { status: 'running', exitCode: null })) + '\\n');
+      // A host result may carry the full 50 KiB foreground output; control
+      // bytes expand sixfold under JSON escaping, which is the transport bound
+      // this stub exercises.
+      const output = process.env.PI_OBSERVATION_OUTPUT === 'control' ? String.fromCharCode(1).repeat(50 * 1024) : '';
+      const finished = process.env.PI_OBSERVATION_RESULT === 'completed';
+      const answer = Object.assign({}, base, { output: output, cursor: output.length,
+        window: output === '' ? window : { firstLine: 1, headLines: 0, headBytes: 0, tailFirstLine: 1, totalLines: 1 },
+        status: finished ? 'completed' : 'running', exitCode: finished ? 0 : null });
+      // A piped max-size result must be flushed before exit, or the reply is
+      // truncated mid-escape.
+      await new Promise(resolve => process.stdout.write(JSON.stringify(answer) + '\\n', resolve));
       process.exit(0);
     }
     if (verb === 'cancel') {
       const id = process.argv[3];
+      const statusOnly = process.argv.includes('--status');
       if (id !== ID || !fs.existsSync(directory)) throw new Error('cancel does not match the active registered Job');
       // A real native cancel prints only after releaseTaskBackend proved the
-      // backend stopped and wrote the cancelled state plus closed marker.
-      process.stdout.write(JSON.stringify(Object.assign({}, base, { id: id, status: 'cancelled', exitCode: null })) + '\\n');
+      // backend stopped and wrote the terminal state plus closed marker; a Job
+      // that ended on its own reports that natural status.
+      let status = fs.existsSync(path.join(directory, 'natural-completed')) ? 'completed' : 'cancelled';
+      let exitCode = status === 'completed' ? 0 : null;
+      if (statusOnly) {
+        // The status-only mode reads the persisted terminal state without
+        // consuming the transcript; a completed Job is never rewritten.
+        try {
+          const state = JSON.parse(fs.readFileSync(path.join(directory, 'state.json'), 'utf8'));
+          if (typeof state.status === 'string' && state.status !== 'running') {
+            status = state.status;
+            exitCode = typeof state.exitCode === 'number' ? state.exitCode : null;
+          }
+        } catch {}
+      }
+      const payload = Object.assign({}, base, { id: id, status: status, exitCode: exitCode });
+      // A real internal error result carries the cleanup reminder the host
+      // protocol validates, so the stub must not drop it.
+      if (status === 'internal_error') payload.message = 'Cleanup is best effort; do not assume the command has stopped or cleanup is complete.';
+      process.stdout.write(JSON.stringify(payload) + '\\n');
       process.exit(0);
     }
     throw new Error('unsupported verb: ' + verb);
@@ -109,6 +140,7 @@ function send(frame) {
 `;
 
 let base = '';
+let previousCwd = '';
 let socketRoot = '';
 let work = '';
 let shellRoot = '';
@@ -125,6 +157,11 @@ test.before(async () => {
   await fsp.writeFile(path.join(work, '__host'), STUB);
   process.env.PI_ASYNC_SHELL_CLI = process.execPath;
   process.env.PI_ASYNC_SHELL_ROOT = shellRoot;
+  // `start` passes the launch cwd, but the status-only cancel runs from
+  // `process.cwd()` because the installed CLI is an absolute path. The stub is
+  // resolved relative to this file's working directory, so make it `work`.
+  previousCwd = process.cwd();
+  process.chdir(work);
 });
 
 test.after(async () => {
@@ -132,15 +169,37 @@ test.after(async () => {
   else process.env.PI_ASYNC_SHELL_CLI = previous.cli;
   if (previous.root === undefined) delete process.env.PI_ASYNC_SHELL_ROOT;
   else process.env.PI_ASYNC_SHELL_ROOT = previous.root;
+  process.chdir(previousCwd);
   await fsp.rm(base, { recursive: true, force: true });
 });
 
-async function fixture(t: test.TestContext, name: string, notify: boolean, completion = true) {
+/** Post one shell frame to the root endpoint and resolve on its empty acknowledgement. */
+function sendShellFrame(target: string, frame: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const client = net.connect(target);
+    let buffer = '';
+    client.on('connect', () => client.write(JSON.stringify(frame) + '\n'));
+    client.on('data', chunk => {
+      buffer += chunk;
+      const index = buffer.indexOf('\n');
+      if (index < 0) return;
+      const line = buffer.slice(0, index).trim();
+      client.end();
+      if (line === '') { resolve(); return; }
+      reject(new Error('refused: ' + line));
+    });
+    client.on('error', reject);
+  });
+}
+
+async function fixture(t: test.TestContext, name: string, notify: boolean, completion = true, extra: Readonly<Record<string, string>> = {},
+  nativeCancel = false) {
   const control = path.join(base, 'control', name);
   await fsp.mkdir(control, { recursive: true });
   const sessionDir = path.join(socketRoot, name);
   const main = formatMainEndpointPath(sessionDir);
   const events: ShellJobObservation[] = [];
+  const listenerErrors: unknown[] = [];
   const cancelCalls: Array<{ directory: string; root: string }> = [];
   const cancelGate = deferred<void>();
   const host = new AsyncShellHost({
@@ -148,9 +207,10 @@ async function fixture(t: test.TestContext, name: string, notify: boolean, compl
     accepting: () => true,
     deliver: async () => {},
     wake: () => {},
-    cancel: async (directory, root) => {
+    cancel: nativeCancel ? cancelTask : async (directory, root) => {
       cancelCalls.push({ directory, root });
       await cancelGate.promise;
+      return { status: 'cancelled', exitCode: null, truncated: false };
     },
   });
   const listener = new RootListener({
@@ -160,11 +220,12 @@ async function fixture(t: test.TestContext, name: string, notify: boolean, compl
     isAccepting: () => true,
     deliver: async input => ({ ok: true, to: input.to, jobId: null }),
     receiveShell: (actorId, frame) => host.receive(actorId, frame),
-    onError: () => {},
+    onError: error => listenerErrors.push(error),
   });
   await listener.sync();
-  const env = { ...process.env, ...host.environment('Main'), PI_OBSERVATION_CONTROL: control,
-    PI_OBSERVATION_NOTIFY: notify ? '1' : '0', PI_OBSERVATION_COMPLETE: completion ? '1' : '0' };
+  const lease = host.environment('Main');
+  const env = { ...process.env, ...lease, PI_OBSERVATION_CONTROL: control,
+    PI_OBSERVATION_NOTIFY: notify ? '1' : '0', PI_OBSERVATION_COMPLETE: completion ? '1' : '0', ...extra };
   const observation = host.observe(undefined, event => events.push(event));
   t.after(async () => {
     cancelGate.resolve();
@@ -178,7 +239,7 @@ async function fixture(t: test.TestContext, name: string, notify: boolean, compl
   });
   const trigger = (name: string) => fsp.writeFile(path.join(control, name), '');
   return {
-    host, control, env, events, observation, cancelCalls, cancelGate, trigger,
+    host, control, env, events, main, token: lease.PI_ASYNC_SHELL_TOKEN, listenerErrors, observation, cancelCalls, cancelGate, trigger,
     completed: path.join(control, 'completed'),
     directory: path.join(shellRoot, ID),
   };
@@ -297,6 +358,144 @@ test('a native cancelled stop result finishes the observation without a callback
   // succeeded and the cancelled state plus closed marker exist, so stop releases
   // the task entry and wake gate without any callback frame.
   assert.equal(f.host.hasPending('Main'), false, 'native cancel releases the task lease');
+});
+
+test('a synchronous terminal result releases its lease without a completion callback', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'sync-terminal', true, false, { PI_OBSERVATION_RESULT: 'completed' });
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    undefined, { shell: '/bin/bash', command: 'printf hello' });
+  await f.trigger('result');
+  const result = await started;
+  assert.equal(result.status, 'completed');
+  // The tool call owns this delivery, so nothing is announced and no waiter is
+  // left behind when the monitor never reports the completion over the socket.
+  assert.equal(f.host.hasPending('Main'), false, 'a synchronous terminal result owns no wait');
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.host.observe(undefined, () => {}).jobs, []);
+  assert.deepEqual(f.listenerErrors, []);
+});
+
+test('a late un-notified completion is acknowledged after the synchronous release', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'sync-late', true, false, { PI_OBSERVATION_RESULT: 'completed' });
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    undefined, { shell: '/bin/bash', command: 'printf hello' });
+  await f.trigger('result');
+  const result = await started;
+  assert.equal(result.status, 'completed');
+  assert.equal(f.host.hasPending('Main'), false, 'the synchronous result released the lease');
+
+  // The sync delivery decision reports the same terminal result without a
+  // notification after the create result returned, so the frame reaches a host
+  // that already released the lease. Its empty acknowledgement proves the host
+  // accepted it as settled instead of refusing an unknown task.
+  await sendShellFrame(f.main, { kind: 'async-shell', agentId: 'Main', token: f.token,
+    operation: 'complete', id: ID, notify: false, result });
+  assert.deepEqual(f.listenerErrors, []);
+  assert.equal(f.host.hasPending('Main'), false);
+  assert.deepEqual(f.events, [], 'the un-notified result is never delivered twice');
+});
+
+test('a stop that confirms a natural terminal result releases the lease without a callback frame', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'stop-completed', true, false);
+  const registered = deferred<string>();
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    directory => registered.resolve(directory), { shell: '/bin/bash', command: 'sleep 30' });
+  void started.catch(() => {});
+  await registered.promise;
+  await f.trigger('result');
+  assert.equal((await started).status, 'running');
+  assert.equal(f.host.hasPending('Main'), true);
+  // The Job ends on its own before the stop reaches the native release.
+  await fsp.writeFile(path.join(f.directory, 'natural-completed'), '');
+
+  const stopped = await f.host.stop('Main', ID, work);
+  assert.equal(stopped.status, 'completed', 'a Job that ended on its own reports that terminal status');
+  assert.equal(stopped.exitCode, 0);
+  assert.equal(f.host.hasPending('Main'), false, 'a confirmed terminal stop owns no wait');
+  assert.deepEqual(f.events.map(event => event.phase === 'finished' ? event.status : event.phase), ['backgrounded', 'completed']);
+  assert.deepEqual(f.host.observe(undefined, () => {}).jobs, []);
+});
+
+test('a maximal control-byte result survives JSON escaping in the host transport', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'sync-large', true, false, { PI_OBSERVATION_RESULT: 'completed', PI_OBSERVATION_OUTPUT: 'control' });
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    undefined, { shell: '/bin/bash', command: 'printf control' });
+  await f.trigger('result');
+  const result = await started;
+  // 50 KiB of control bytes is legal output whose JSON form exceeds 300 KiB;
+  // the transport bound follows the encoded size, not the decoded cap.
+  assert.equal(result.status, 'completed');
+  assert.equal(Buffer.byteLength(result.output, 'utf8'), 50 * 1024);
+  assert.equal(result.cursor, 50 * 1024);
+  assert.deepEqual(f.listenerErrors, []);
+});
+
+test('retirement reports a natural completion that never sent a callback', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'retire-natural', true, false, {}, true);
+  const registered = deferred<string>();
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    directory => registered.resolve(directory), { shell: '/bin/bash', command: 'printf hello' });
+  void started.catch(() => {});
+  await registered.promise;
+  await f.trigger('result');
+  assert.equal((await started).status, 'running');
+  assert.deepEqual(f.events.map(event => event.phase), ['backgrounded']);
+  // The monitor finalized the Job and wrote its terminal evidence, but its
+  // completion callback never reached the host.
+  const finalizedAt = Date.now();
+  await fsp.writeFile(path.join(f.directory, 'state.json'),
+    JSON.stringify({ id: ID, status: 'completed', exitCode: 0, createdAt: finalizedAt - 5, finalizedAt }));
+  await fsp.writeFile(path.join(f.directory, 'closed'), '');
+
+  // Retirement releases through the real native cancel path: the status-only
+  // read reports the persisted terminal instead of inventing a cancellation.
+  await f.host.release('Main');
+  assert.deepEqual(f.events.map(event => event.phase === 'finished' ? event.status : event.phase),
+    ['backgrounded', 'completed'], 'retirement reports the proven terminal outcome');
+  assert.equal(f.host.hasPending('Main'), false);
+  assert.deepEqual(f.listenerErrors, []);
+});
+
+test('retirement keeps a historical internal error that the release cleaned up', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'retire-internal', true, false, {}, true);
+  const registered = deferred<string>();
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    directory => registered.resolve(directory), { shell: '/bin/bash', command: 'printf hello' });
+  void started.catch(() => {});
+  await registered.promise;
+  await f.trigger('result');
+  assert.equal((await started).status, 'running');
+  // An earlier internal error whose cleanup a later release proved: the state
+  // keeps the original outcome while `closed` records the confirmed release.
+  const finalizedAt = Date.now();
+  await fsp.writeFile(path.join(f.directory, 'state.json'),
+    JSON.stringify({ id: ID, status: 'internal_error', exitCode: null, createdAt: finalizedAt - 5, finalizedAt }));
+  await fsp.writeFile(path.join(f.directory, 'closed'), '');
+
+  await f.host.release('Main');
+  assert.deepEqual(f.events.map(event => event.phase === 'finished' ? event.status : event.phase),
+    ['backgrounded', 'internal_error'], 'the original outcome is not rewritten as cancelled');
+  assert.equal(f.host.hasPending('Main'), false);
+  assert.deepEqual(f.listenerErrors, []);
+});
+
+test('retirement of a live job reports the proven cancellation', { timeout: TEST_TIMEOUT }, async t => {
+  const f = await fixture(t, 'retire-cancelled', true, false, {}, true);
+  const registered = deferred<string>();
+  const started = f.host.start('Main', false, ['--pipe', '--wait', '0', '--', 'ignored'], work, f.env, undefined,
+    directory => registered.resolve(directory), { shell: '/bin/bash', command: 'sleep 30' });
+  void started.catch(() => {});
+  await registered.promise;
+  await f.trigger('result');
+  assert.equal((await started).status, 'running');
+
+  // No terminal evidence existed before the release, so the native cancel wrote
+  // the cancelled state itself.
+  await f.host.release('Main');
+  assert.deepEqual(f.events.map(event => event.phase === 'finished' ? event.status : event.phase),
+    ['backgrounded', 'cancelled']);
+  assert.equal(f.host.hasPending('Main'), false);
+  assert.deepEqual(f.listenerErrors, []);
 });
 
 test('aborting before registration still cancels through the launch correlation without observation', { timeout: TEST_TIMEOUT }, async t => {

@@ -1,4 +1,12 @@
 {
+  "recovery": {
+    "heading": "Background work from the previous session runtime:",
+    "shell": "Harness makes a best-effort attempt to stop managed Shell jobs during shutdown. Last known status:",
+    "children": "Direct subagents whose jobs stopped:",
+    "cancelled": "cancelled during runtime shutdown",
+    "interrupted": "interrupted; this branch had no terminal result when opened",
+    "wake": "To continue their work, use msg_write for each selected address. If Codemode is available, batch the msg_write calls in one script."
+  },
   "namespace": "Orchestrate independent background subagents for concurrent collaboration.",
   "instructions": "Background collaborators are independent sessions; coordinate them through these tools.",
   "create": {
