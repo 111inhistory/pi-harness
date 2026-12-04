@@ -86,6 +86,7 @@ Pi 1.6.0 在移除已从目标分支历史恢复的活跃工具时，会清空�
 - **Capability lazy schema**：离线 SDK 用例验证命中组 schema 不进入独立声明也不进入 Codemode 目录、`describeTool` 可取完整接口且脚本可执行、后续内部继承检索不重发这些 schema。真实提供方缓存命中、多轮模型遵循和长期保持未验收。
 - **模型 Preset**：`/preset`、`--preset` 的模型切换、thinking、工具修饰符基于稳定基线、instructions 段落投影、分支指令快照恢复、`codemode.mode` 生效覆盖已有离线单测与离线 SDK 冒烟；真实 TUI 下的 `/preset` 选择器与 `--preset` 命令交互、真实提供方的模型切换与在线缓存仍未验收。
 - **异步 Shell**：Linux tmux 与原生 Windows psmux 已通过真实 SDK 的离线回归，Windows 覆盖 Bash／PowerShell 入口、Main／Subagent 回调和取消清理。真实提供方多轮运行、长时压力与 Windows 进程查询不可用的故障注入仍未验收。Windows 全量测试中的 Bash 用例曾留下一次 `connect ENOENT` 注册拒绝记录，其管道可用性原因尚未证明。
+  - **近期生命周期修复的验证范围**：本地在 Linux 验证进程组清理、取消与超时、`/fork` 时退役，以及 Escape 后保留后台完成通知并重开。[Actions 47169426915](https://github.com/111inhistory/pi-harness/actions/runs/47169426915) 的 Linux、macOS 和 Windows 门禁通过。PTY 进程组退出检查及对应回归只适用于 POSIX 后端。Windows 实机仍需验收本次修改后的 Job Object、psmux／ConPTY、取消终态、分叉清理和会话恢复。
 - **平台与用户边界**：当前 Linux、原生 Windows 与 macOS CI（短目录 `/private/tmp`）的完整离线门禁均已通过；Linux 与 Windows 的跳过项及基线版本见[审计记录](reviews/rpc-permission-audit.md)。常规 macOS 临时目录、macOS 实机、多用户切换与管道权限隔离仍待验收。
 
 现有在线样本只证明记录中的具体场景，不替代当前调用链的完整验收。
