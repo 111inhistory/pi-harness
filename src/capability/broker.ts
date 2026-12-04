@@ -182,8 +182,8 @@ async function skills(providers: CapabilityProviders, cwd: string): Promise<{ sk
 function candidates(tools: Tool[], warnings: string[], limits: CapabilitySearchConfig['limits']): Candidate[] {
   const groups = new Map<string, Tool[]>();
   for (const tool of tools) {
+    if (tool.active) continue;
     if (tool.isMcp && !tool.mcp && !tool.namespace) warnings.push(`mcp tool "${tool.name}" exposes no parseable server identity`);
-    if (!tool.namespace && !tool.isMcp && tool.active && ['builtin', 'sdk'].includes(tool.source)) continue;
     const key = tool.namespace ? capabilityRef('namespace', tool.namespace) : tool.mcp ? mcpRef(tool.mcp.server) : toolRef(tool.name);
     const group = groups.get(key) ?? [];
     group.push(tool);
@@ -304,7 +304,7 @@ export function createCapabilityBroker(
         : rank(text, entries, searchConfig);
       if (requested?.startsWith('tool://') && !ranked.length) {
         const name = decodeURIComponent(requested.slice('tool://'.length));
-        if (tools.some((tool) => tool.name === name && tool.mcp)) result.warnings.push(`ref "${text}" names an MCP tool; MCP tools are addressed by their mcp://<server>/<tool> ref`);
+        if (tools.some((tool) => !tool.active && tool.name === name && tool.mcp)) result.warnings.push(`ref "${text}" names an MCP tool; MCP tools are addressed by their mcp://<server>/<tool> ref`);
       }
       // Only top metadata matches are opened; no catalog-wide body scan.
       const selectedSkills = ranked.filter(({ candidate }) => candidate.hit.kind === 'skill').slice(0, limits.skillBodies);

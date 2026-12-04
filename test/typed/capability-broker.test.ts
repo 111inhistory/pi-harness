@@ -88,18 +88,26 @@ function plainProviders(overrides: Partial<CapabilityProviders> = {}): Capabilit
   };
 }
 
-test("already-active builtin and SDK additional tools are omitted from search", async () => {
+test("already-active tools are omitted regardless of source or group", async () => {
   const additional = { ...BASH, name: "sdk_tool", sourceInfo: { source: "sdk" } };
+  const extension = { ...BASH, name: "extension_shell", sourceInfo: { source: "tool" } };
+  const member = { ...extension, name: "extension_member", namespace: { name: "extensions" } };
   const broker = createCapabilityBroker(
     plainProviders({
-      listTools: () => [BASH, additional],
-      listActiveTools: () => ["bash", "sdk_tool"],
+      listTools: () => [BASH, additional, extension, member, LIST_PAGES, RESTART_FIREFOX],
+      listActiveTools: () => ["bash", "sdk_tool", extension.name, member.name, LIST_PAGES.name],
     }),
   );
-  for (const query of ["bash", "tool://bash", "sdk_tool"]) {
+  for (const query of ["bash", "tool://bash", "sdk_tool", "tool://extension_shell", "namespace://extensions"]) {
     const result = await broker.search({ query, src: "local" });
     assert.deepEqual(result.tools, []);
   }
+  const mcp = await broker.search({ query: "namespace://mcp__firefox_devtools", src: "local" });
+  assert.deepEqual(mcp.mcp[0]?.tools?.map(tool => tool.name), [RESTART_FIREFOX.name]);
+  assert.equal(mcp.mcp[0]?.toolCount, 1);
+  const activeMcp = await broker.search({ query: `tool://${LIST_PAGES.name}`, src: "local" });
+  assert.deepEqual(activeMcp.mcp, []);
+  assert.deepEqual(activeMcp.warnings, []);
 });
 
 test("runs the local source groups concurrently and returns the host-facing result shape", async () => {
@@ -320,7 +328,7 @@ test("exact ref lookup resolves tools, namespaces, mcp, and skills without fallb
   assert.equal(exactTool.tools[0]!.ref, "tool://bash");
   assert.equal(exactTool.tools[0]!.match, "ref");
 
-  const exactMcp = await broker.search({ query: "mcp://firefox_devtools/list_pages", src: "local" });
+  const exactMcp = await broker.search({ query: "mcp://firefox_devtools/restart_firefox", src: "local" });
   assert.equal(exactMcp.mcp.length, 1);
   assert.equal(exactMcp.mcp[0]!.match, "ref");
   assert.equal(exactMcp.mcp[0]!.ref, "namespace://mcp__firefox_devtools");
@@ -333,7 +341,7 @@ test("exact ref lookup resolves tools, namespaces, mcp, and skills without fallb
   const missingRef = await broker.search({ query: "tool://non_existent_tool", src: "local" });
   assert.deepEqual(missingRef.tools, []);
 
-  const aliasMcp = await broker.search({ query: `tool://${LIST_PAGES.name}`, src: "local" });
+  const aliasMcp = await broker.search({ query: `tool://${RESTART_FIREFOX.name}`, src: "local" });
   assert.deepEqual(aliasMcp.tools, []);
   assert.ok(aliasMcp.warnings.some((w) => /names an MCP tool/.test(w)));
 });

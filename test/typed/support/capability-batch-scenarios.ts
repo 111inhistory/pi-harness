@@ -253,6 +253,11 @@ export async function runResponsesPrefixScenario(fixture: CapabilityScenarioFixt
       if (!resultOf(CAPABILITY_STEP_TOOL_NAME)) {
         return toolAnswer(CAPABILITY_STEP_TOOL_NAME, { queries: ["namespace://subagent"], refs: [] }, "search-group");
       }
+      if (internalCalls > 4) {
+        assert.doesNotMatch(resultOf(CAPABILITY_STEP_TOOL_NAME)?.content.map(part => part.type === "text" ? part.text : "").join("\n") ?? "", /"ref":"namespace:\/\/subagent"/,
+          "an already active namespace is absent from search feedback");
+        return toolAnswer(CAPABILITY_STEP_TOOL_NAME, { queries: [], refs: [], finish: true }, "finish-repeat");
+      }
       return toolAnswer(CAPABILITY_STEP_TOOL_NAME, { queries: [], refs: ["namespace://subagent"], finish: true }, "submit-group");
     }
     return textAnswer("Parent completed");
@@ -314,8 +319,7 @@ export async function runResponsesPrefixScenario(fixture: CapabilityScenarioFixt
   assert.equal(repeatedText.guidance, undefined, "already-active groups do not duplicate memory guidance");
   assert.equal(occurrences(JSON.stringify(repeated.content), namespaceInstructions), 0);
   const repeatedDetails = repeated.details as CapabilityDiscoveryResult;
-  const repeatedToolsGroup = repeatedDetails.tools[0] as unknown as { tools: unknown[] };
-  assert.equal(repeatedToolsGroup.tools.length, members.length, "full selection remains in details, not model text");
+  assert.deepEqual(repeatedDetails.tools, [], "already active tools are not selected again");
   assert.equal(internalCalls, 8);
   await assert.rejects(fsp.stat(path.join(cwd, "forbidden.txt")), { code: "ENOENT" });
   await assert.rejects(fsp.stat(path.join(cwd, "forbidden-nested.txt")), { code: "ENOENT" });

@@ -434,9 +434,9 @@ class Command implements AsyncCommand<State, World> {
     } else if (this.action === 'discover') {
       world.selection = this.slot;
       world.response = { name: 'capability', slot: this.slot, schema: 0 };
-      // A locally banned name is never a discovery candidate: the hard fence
-      // wins over base membership too.
-      if (!tool.blacklisted) {
+      // Discovery grants new membership. Existing membership and branch bans
+      // exclude the name from discovery.
+      if (!requested(tool) && !tool.blacklisted) {
         tool.dynamic = true;
         tool.discovered = true;
         tool.discoveredDescription = tool.description;
@@ -798,6 +798,12 @@ export async function runCapabilityHistoryModel() {
   await runHistory([
     new Command('discover', 1, '', 0, false),
     new Command('compact', 0, '', 0, false),
+    new Command('discover', 0, '', 0, false),
+  ]);
+  // The SDK can retain a declaration after base removal, but discovery must
+  // still be able to restore the removed tool's execution membership.
+  await runHistory([
+    new Command('base-remove', 0, '', 0, false),
     new Command('discover', 0, '', 0, false),
   ]);
   // Base and dynamic membership are independent: removing one keeps the other.

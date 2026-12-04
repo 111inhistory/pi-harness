@@ -57,6 +57,7 @@ interface Scenario {
   readonly parentExecutions: number;
   readonly manualExecutions: number;
   readonly capabilityResult: ToolResult;
+  readonly discoveryRecordCount: number;
   readonly errors: unknown[];
 }
 
@@ -99,7 +100,7 @@ function toolNames(messages: readonly AgentMessage[]): string[] {
   return getCurrentTools(messages).map((tool) => tool.name);
 }
 
-async function runScenario(api: 'openai-responses' | 'anthropic-messages'): Promise<Scenario> {
+async function runScenario(api: 'openai-responses' | 'anthropic-messages', activateDuringDiscovery = false): Promise<Scenario> {
   const cwd = await mkdtemp(path.join(tmpdir(), `pi-capability-session-${api}-`));
   const agentDir = path.join(cwd, 'agent');
   await mkdir(agentDir, { recursive: true });
@@ -154,6 +155,11 @@ async function runScenario(api: 'openai-responses' | 'anthropic-messages'): Prom
         } else if (step === 3) {
           reply = call(model, 'retrieval-search', CAPABILITY_STEP_TOOL_NAME, { queries: ['fixture_slides'] });
         } else if (step === 4) {
+          if (activateDuringDiscovery) {
+            assert.ok(extensionApi);
+            extensionApi.setActiveTools([...extensionApi.getActiveTools(), 'fixture_slides']);
+            assert.ok(extensionApi.getActiveTools().includes('fixture_slides'));
+          }
           reply = call(model, 'retrieval-finish', CAPABILITY_STEP_TOOL_NAME, {
             refs: ['tool://fixture_slides'], finish: true,
           });
@@ -249,6 +255,9 @@ async function runScenario(api: 'openai-responses' | 'anthropic-messages'): Prom
       parentExecutions,
       manualExecutions,
       capabilityResult: latestResult(session.messages, 'capability'),
+      discoveryRecordCount: session.sessionManager.getBranch().filter(
+        entry => entry.type === 'custom' && entry.customType === CAPABILITY_DISCOVERY_RECORD,
+      ).length,
       errors,
     };
   } finally {
@@ -565,6 +574,14 @@ test('SDK tree navigation vs shutdown: invalidate keeps retrieval usable; dispos
 test('cancelled SDK tree navigation uses invalidation, not disposal, and allows a fresh retrieval', { timeout: 30_000 }, async () => {
   await runCapabilityLifecycleCase('cancel');
 });
+test('explicit Capability does not publish a tool activated after search', async () => {
+  const scenario = await runScenario('openai-responses', true);
+  assert.equal(scenario.capabilityResult.isError, false);
+  assert.match(textOf(latestResult(scenario.retrievalRequests.at(-1)!.messages, CAPABILITY_STEP_TOOL_NAME)), /tool:\/\/fixture_slides/);
+  assert.deepEqual((scenario.capabilityResult.details as { tools: unknown[] }).tools, []);
+  assert.equal(scenario.discoveryRecordCount, 0);
+});
+
 test('background Capability can publish after Main settles without waking it', async () => {
   await runCapabilityLifecycleCase('background');
 });

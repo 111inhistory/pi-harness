@@ -514,13 +514,14 @@ export default function capabilityExtension(
       const eligible = createEligibleToolCatalog(pi, { blocked: tool => access.blocked(tool.name) }).names;
       result = retainReachableTools(pi, retainSelectedTools(pi, result, 'catalog', eligible));
       if (result.status !== 'failed') {
-        previouslyActive = new Set(pi.getActiveTools());
+        previouslyActive = new Set(availableDiscoveryTools(pi, access));
+        const additions = new Set([...eligible].filter(name => !previouslyActive.has(name)));
+        result = retainSelectedToolMembers(result, additions).result;
         if (seed !== undefined) {
-          const additions = new Set([...eligible].filter(name => !previouslyActive.has(name)));
-          result = backgroundDiscoveryDelta(result, currentBranch, additions);
-          if (result.tools.length + result.mcp.length + result.skills.length === 0) {
-            return { result, previouslyActive, activation, published };
-          }
+          result = backgroundDiscoveryDelta(result, currentBranch);
+        }
+        if (result.tools.length + result.mcp.length + result.skills.length === 0) {
+          return { result, previouslyActive, activation, published };
         }
         // Persist before making selected tools visible. The epoch check and
         // these synchronous mutations share one event-loop boundary.
@@ -642,7 +643,6 @@ export default function capabilityExtension(
 function backgroundDiscoveryDelta(
   result: CapabilityDiscoveryResult,
   branch: readonly SessionEntry[],
-  additions: ReadonlySet<string>,
 ): CapabilityDiscoveryResult {
   const knownRefs = new Set<string>();
   for (const { result: memory } of discoveryRecords(branch)) {
@@ -650,12 +650,11 @@ function backgroundDiscoveryDelta(
       if (hit.ref !== undefined) knownRefs.add(hit.ref);
     }
   }
-  const delta = retainSelectedToolMembers(result, additions).result;
   const isNew = (hit: { readonly ref?: string }): boolean => hit.ref !== undefined && !knownRefs.has(hit.ref);
   return {
-    ...delta,
-    tools: delta.tools.filter(hit => hit.kind === 'tool' || hit.tools?.length || isNew(hit)),
-    mcp: delta.mcp.filter(hit => hit.kind === 'tool' || hit.tools?.length || isNew(hit)),
+    ...result,
+    tools: result.tools.filter(hit => hit.kind === 'tool' || hit.tools?.length || isNew(hit)),
+    mcp: result.mcp.filter(hit => hit.kind === 'tool' || hit.tools?.length || isNew(hit)),
     skills: result.skills.filter(isNew),
   };
 }
@@ -730,7 +729,7 @@ function createProviders(
       const access = createToolAccessView(pi, branch());
       return createEligibleToolCatalog(pi, { blocked: (tool) => access.blocked(tool.name) }).tools;
     },
-    listActiveTools: () => pi.getActiveTools(),
+    listActiveTools: () => availableDiscoveryTools(pi, createToolAccessView(pi, branch())),
     discoverSkills: (cwd: string) => discoverSessionSkills(pi, {
       cwd,
       agentDir: service.agentDir,
@@ -738,6 +737,12 @@ function createProviders(
     }),
     readSkillFile: (filePath: string) => readFile(filePath, "utf8"),
   };
+}
+
+// A removed tool may retain its SDK declaration until compaction, but the
+// caller cannot execute it and discovery can grant its membership again.
+function availableDiscoveryTools(pi: ExtensionAPI, access: ReturnType<typeof createToolAccessView>): string[] {
+  return pi.getActiveTools().filter(name => access.requested(name) || !access.removalPending(name));
 }
 
 /**
