@@ -640,7 +640,7 @@ test('output larger than one response is truncated per chunk and continues on th
   // terminal's own wrapping behaviour and is covered separately.
   const lines = 5000;
   const expected = Array.from({ length: lines }, (_, index) => `line-${String(index).padStart(4, '0')}`).join('\n') + '\n';
-  const result = await job(['create', '--wait', '20s', '--', ...nodeScript(
+  const result = await job(['create', '--wait', '20s', '--pipe', '--', ...nodeScript(
     `for (let i = 0; i < ${String(lines)}; i += 1) process.stdout.write("line-" + String(i).padStart(4, "0") + "\\n")`,
   )]);
   t.after(() => cleanup(taskDirOf(result)));
