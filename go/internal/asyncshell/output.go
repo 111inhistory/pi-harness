@@ -1,6 +1,8 @@
 package asyncshell
 
-import "unicode/utf8"
+import (
+	"strings"
+)
 
 // output.go translates src/async-shell/output.ts (OutputFilter).
 //
@@ -45,10 +47,10 @@ const (
 type OutputFilter struct {
 	decoder     *utf8Decoder
 	state       filterState
-	line        string
-	returned    string
+	line        []rune
+	returned    []rune
 	afterReturn bool
-	pending     string
+	pending     strings.Builder
 }
 
 // NewOutputFilter is TS `new OutputFilter()` (default UTF-8 decoder).
@@ -65,19 +67,19 @@ func (f *OutputFilter) Write(chunk []byte) string {
 func (f *OutputFilter) Flush() string {
 	if f.afterReturn {
 		f.line = f.returned
-		f.returned = ""
+		f.returned = nil
 		f.afterReturn = false
 	}
-	if f.line != "" {
-		f.pending += f.line
-		f.line = ""
+	if len(f.line) > 0 {
+		f.pending.WriteString(string(f.line))
+		f.line = nil
 	}
 	return f.take()
 }
 
 func (f *OutputFilter) take() string {
-	text := f.pending
-	f.pending = ""
+	text := f.pending.String()
+	f.pending.Reset()
 	return text
 }
 
@@ -86,9 +88,10 @@ func (f *OutputFilter) newline() {
 	if f.afterReturn {
 		line = f.returned
 	}
-	f.pending += line + "\n"
-	f.line = ""
-	f.returned = ""
+	f.pending.WriteString(string(line))
+	f.pending.WriteByte('\n')
+	f.line = nil
+	f.returned = nil
 	f.afterReturn = false
 }
 
@@ -148,7 +151,7 @@ func (f *OutputFilter) visible(char rune) {
 			return
 		}
 		// The carriage return overwrote the previous line: it is gone.
-		f.returned = ""
+		f.returned = nil
 		f.afterReturn = false
 	}
 	switch char {
@@ -157,29 +160,22 @@ func (f *OutputFilter) visible(char rune) {
 		return
 	case '\r':
 		f.returned = f.line
-		f.line = ""
+		f.line = nil
 		f.afterReturn = true
 		return
 	case '\b':
 		// TS: [...line].slice(0, -1) removes the last code point.
-		f.line = dropLastRune(f.line)
+		if len(f.line) > 0 {
+			f.line = f.line[:len(f.line)-1]
+		}
 		return
 	case '\t':
-		f.line += string(char)
+		f.line = append(f.line, char)
 		return
 	default:
 	}
 	if char < 0x20 || char == 0x7f {
 		return
 	}
-	f.line += string(char)
-}
-
-// dropLastRune is Go's literal spelling of TS [...line].slice(0, -1).
-func dropLastRune(line string) string {
-	if line == "" {
-		return line
-	}
-	_, size := utf8.DecodeLastRuneInString(line)
-	return line[:len(line)-size]
+	f.line = append(f.line, char)
 }
