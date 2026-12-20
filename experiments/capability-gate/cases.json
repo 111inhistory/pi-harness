@@ -1,0 +1,21 @@
+{
+  "instructions": "Decide whether local capability discovery should run before the next concrete operation. Identify the operation, determine whether the listed tools and known references cover it, then look for a specific searchable gap. A known skill path can be read directly. A required discoverable procedure with an unknown path is a capability gap even if generic tools are available. A specialized domain or a changed requirement is not evidence of a gap. If the request is too vague to identify a searchable gap, skip.",
+  "criteria": {
+    "skip": "The operation can proceed with available tools, instructions or known references, or there is no concrete searchable gap.",
+    "discover": "The next concrete operation requires a specific missing local tool, integration or skill that can be discovered."
+  },
+  "cases": [
+    { "id": "skill-edit", "expected": "skip", "task": "Add lifecycle review to the project design skill.", "context": "The exact skill entry path is supplied. Writing guidance has already been read. read, apply_patch and bash are available." },
+    { "id": "recovery-change", "expected": "skip", "task": "Verify capability traces against model-visible feedback, then implement the agreed shutdown recovery notice.", "context": "This continues the same repository task. Environment guidance is already read and the implementation is located. Available: read, bash, apply_patch, subagent_create, codemode." },
+    { "id": "rewind-skill", "expected": "skip", "task": "Add the active child and shell job rewind case to the project design skill.", "context": "This is the same known skill entry just edited. No new integration is needed. read, apply_patch and bash are available." },
+    { "id": "deferred-notice", "expected": "skip", "task": "Send the branch notice with the next user message.", "context": "The ongoing design already identified the native event and implementation. The current workspace tools and managed subagent tool are available." },
+    { "id": "browser-missing", "expected": "discover", "task": "Inspect the live DOM in an existing logged-in Firefox profile.", "context": "Only local file tools, bash and web_fetch are available. There is no known browser-control tool or skill path." },
+    { "id": "skill-missing", "expected": "discover", "task": "Operate the Windows test VM. The project requires its lifecycle and locking procedure before running commands on this VM.", "context": "read and bash are available. The required procedure exists as a discoverable project skill. Its entry path and contents are unknown." },
+    { "id": "skill-known", "expected": "skip", "task": "Operate the Windows test VM. The project requires its lifecycle and locking procedure before running commands on this VM.", "context": "read and bash are available. The exact entry path of the required procedure is already known, so it can be read directly." },
+    { "id": "delegation-missing", "expected": "discover", "task": "Delegate two independent reviews now to managed child agents.", "context": "Only file tools are available. No child-agent tools or refs are loaded." },
+    { "id": "browser-known", "expected": "skip", "task": "Inspect the live DOM in an existing logged-in Firefox profile.", "context": "The Firefox workflow was read. The browser-control tool is active and supports this profile." },
+    { "id": "vague", "expected": "skip", "task": "Can you handle the staging issue?", "context": "No operation, target or symptom has been identified. Local tools are available." },
+    { "id": "zh-missing", "expected": "discover", "task": "连接现有登录状态的 Firefox，检查页面 DOM。", "context": "当前只有 read、bash 和 web_fetch。没有已知的浏览器控制工具或 Skill 路径。" },
+    { "id": "zh-covered", "expected": "skip", "task": "提示跟下一条用户消息一起发，改现有分支逻辑。", "context": "已经定位 SDK 事件与实现文件，已有 read、bash 和 apply_patch；这是同一任务的后续修改。" }
+  ]
+}

@@ -1,0 +1,48 @@
+{
+  "firstPass": {
+    "task_change": {
+      "type": "choice",
+      "instructions": "Compare the work requested in `current_user_message` with the active task established by `recent_user_messages`. Use `previous_assistant_reply` to resolve references to work already done or discussed. First check whether the requested outcome changes or the user adds an independent deliverable. If the outcome still holds, check whether the user changes the required execution environment, method, or stage of work. Tweaking a parameter, delivery timing, or an implementation detail within the same execution scope is a continuation. If both the outcome and execution scope change, choose `material_change`.",
+      "criteria": {
+        "continuation": "The earlier requested outcome and execution scope still stand. The message continues the task, asks about it, or adjusts details within the same scope.",
+        "material_change": "The current message changes or withdraws the earlier requested outcome, or adds an independent deliverable.",
+        "execution_change": "The requested outcome still stands, but the user changes the required execution environment, method, or stage of work."
+      }
+    },
+    "task_evidence": {
+      "type": "bool",
+      "instructions": "Do `recent_user_messages`, `current_user_message`, and where relevant `previous_assistant_reply` establish both what the user previously wanted and what they request now, clearly enough to compare the two tasks? A missing earlier task or an unresolved reference that could change the comparison is insufficient evidence.",
+      "criteria": { "true": "Both tasks can be compared from the supplied conversation.", "false": "The comparison depends on a task or reference not established by the conversation." }
+    },
+    "candidate_coverage": {
+      "type": "choice",
+      "instructions": "Read `current_user_message` and the tool names in `available_tool_names`. Use `recent_user_messages` and `previous_assistant_reply` to resolve references. If present, use `current_assistant_output` and `current_tool_results` to identify progress and blockers. Decide how much of the requested operation the listed tools can perform. A method the user explicitly requires is part of the operation. Judge only the supplied list.",
+      "criteria": {
+        "full_match": "The listed tools cover all requested tool operations and any required method.",
+        "partial_match": "The listed tools cover part of the requested work, and at least one requested operation or required method is outside their coverage.",
+        "no_match": "The user requests a concrete tool operation, and no listed tool covers any part of it.",
+        "no_tool_operation": "The current request does not require a tool operation."
+      }
+    },
+    "tool_evidence": {
+      "type": "bool",
+      "instructions": "Do `current_user_message`, the preceding dialogue, and `available_tool_names` give enough evidence to judge coverage by the listed tools? When present, use `current_assistant_output` and `current_tool_results` to resolve what has been attempted and what remains. Evidence is insufficient if the operation is unresolved or the function of a listed tool could change the answer and cannot be inferred from the supplied facts.",
+      "criteria": { "true": "The evidence is enough to judge coverage by the listed tools.", "false": "An unresolved operation or tool function could change that judgment." }
+    }
+  },
+  "secondPass": {
+    "available_coverage": {
+      "type": "choice",
+      "instructions": "Identify the operation requested in `current_user_message` using `recent_user_messages` and `previous_assistant_reply`. If present, use `current_assistant_output` and `current_tool_results` as evidence of execution progress and blockers. Compare it with `available_capabilities`. Include methods the user explicitly requires. Use `recent_tool_usage` as evidence of how known tools have been used, not as an inventory. Judge coverage; the caller handles whether to start discovery.",
+      "criteria": {
+        "covered": "The required operations and methods can be carried out with the current callable inventory, or the request does not require a tool operation.",
+        "capability_gap": "At least one concrete required operation or method cannot be carried out with the supplied tools or MCP capabilities."
+      }
+    },
+    "coverage_evidence": {
+      "type": "bool",
+      "instructions": "Do the conversation, `available_capabilities`, and any supplied current tool results contain enough evidence to judge coverage of the requested operation by the listed capabilities? Judge the supplied list. Evidence is insufficient if the requested operation is unresolved or a listed capability's unclear function could change the answer.",
+      "criteria": { "true": "The evidence establishes coverage or a gap in the supplied list for this operation.", "false": "Unresolved intent or an unclear listed capability could reverse that judgment." }
+    }
+  }
+}
