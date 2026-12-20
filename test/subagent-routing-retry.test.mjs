@@ -61,7 +61,7 @@ function createRegistry(responses) {
       return provider === GEMINI.provider && id === GEMINI.id ? GEMINI : undefined;
     },
     async classify(model, context, options) {
-      calls.push({ model, context, options });
+      calls.push({ model, context, options, startedAt: performance.now() });
       const response = responses[calls.length - 1];
       if (typeof response === "function") return response({ model, context, options, index: calls.length });
       if (response instanceof Error) throw response;
@@ -144,9 +144,9 @@ test("retries a network failure and a recoverable 5xx once each, with bounded ex
   await flush();
   assert.equal(registry.calls.length, 1);
 
-  await sleep(50);
-  assert.equal(registry.calls.length, 1, "the first retry waits the configured base delay");
   await waitForCalls(registry, 2, "the first retry");
+  assert.ok(registry.calls[1].startedAt - registry.calls[0].startedAt >= 70,
+    "the first retry waits close to the configured base delay");
   const secondAt = performance.now();
   await waitForCalls(registry, 3, "the second retry");
   const thirdAt = performance.now();
