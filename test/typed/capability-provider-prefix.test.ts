@@ -29,7 +29,7 @@ import test from 'node:test';
 import {
   fauxProvider, getCurrentTools, InMemoryCredentialStore, type AssistantMessage, type Message,
 } from '@earendil-works/pi-ai';
-import { collapseSystemMessages, normalizeContext, resolveTranscript } from '@earendil-works/pi-ai/utils/transcript';
+import { collapseSystemMessages, getCurrentSystemMessage, normalizeContext, resolveTranscript } from '@earendil-works/pi-ai/utils/transcript';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import {
@@ -229,7 +229,8 @@ test('enabling a tool appends to the request and never rewrites the head', { tim
   assert.deepEqual(afterTools, [...beforeTools, TOOL], 'the declaration is appended, existing order kept');
 
   // 3) No capability memory is injected: the declaration supplies the interface.
-  assert.doesNotMatch(JSON.stringify(after), /<capabilities>/, 'a user enablement adds no prompt section');
+  assert.equal(getCurrentSystemMessage(after)?.sections?.capabilities, undefined,
+    'a user enablement adds no capability memory section');
 
   // 4) The projection contributes nothing to the provider request, in either mode.
   assert.deepEqual(wire(projected(after, branch), false), wire(after, false),
@@ -276,5 +277,6 @@ test('a measured limitation: a tool with a prompt snippet patches Pi\'s prompt s
   // Even here the capability projection adds nothing to that folded head.
   assert.deepEqual(wire(projected(after, branch), false), wire(after, false),
     'capability memory is not the cause of the folded head change');
-  assert.doesNotMatch(JSON.stringify(wire(after, false)), /<capabilities>/);
+  assert.equal(getCurrentSystemMessage(wire(after, false))?.sections?.capabilities, undefined,
+    'the collapsed provider request contains no capability memory section');
 });

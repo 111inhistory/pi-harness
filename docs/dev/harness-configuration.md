@@ -152,9 +152,11 @@ maxTriggers = 1
 resetOnCompaction = true
 ```
 
-Preset 在 `[presets.<name>.hooks.<rule-id>]` 下使用同一规则结构。`before_agent_start` 可匹配用户输入 `prompt`；`tool_result` 可匹配 `tool`、`nested`、`input.<path>`、`result.isError`、`result.truncated`、`result.errorKind`、`result.output` 和 `result.outputChars`。两类均可匹配 `model.provider`、`model.id`、`preset` 及 `turn.modelCalls`、`turn.toolCalls`、`turn.nestedToolCalls`、`turn.toolErrors`。比较不做隐式类型转换；未知值在 `when` 中保持未知，只有布尔真触发。辅助函数包括 `contains`、`exists`、`regex`、`inWorkspace`、`shellStandalone` 和 `shellHasCommand`。Shell 匹配只识别可确认的 POSIX 简单命令，不能当作权限检查。`regex` 使用线性匹配，模式最多 256 字符且不支持 `{…}` 重复语法；只开放 `i`、`m` 两个 flags。
+Preset 在 `[presets.<name>.hooks.<rule-id>]` 下使用同一规则结构。`before_agent_start` 可匹配用户输入 `prompt`；`tool_result` 可匹配 `tool`、`nested`、`input.<path>`、`result.isError`、`result.truncated`、`result.errorKind`、`result.output` 和 `result.outputChars`。两类均可匹配 `model.provider`、`model.id`、`preset` 及 `turn.modelCalls`、`turn.toolCalls`、`turn.nestedToolCalls`、`turn.toolErrors`。比较不做隐式类型转换；未知值在 `when` 中保持未知，只有布尔真触发。辅助函数包括 `contains`、`exists`、`regex`、`inWorkspace`、`shellStandalone` 和 `shellHasCommand`。`regex` 使用线性匹配，模式最多 256 字符且不支持 `{…}` 重复语法；只开放 `i`、`m` 两个 flags。
 
-- `injectHint` 接受 `text` 与可选 `display`，默认隐藏；嵌套工具命中的提示合并到顶层已执行工具结果边界。
+Shell 谓词只匹配可确认的 POSIX 简单命令。`shellStandalone` 分别检查由 `&&`、`||`、`;` 或换行分隔的命令，跳过管道成员。`shellHasCommand` 也匹配管道成员。以 `head` 为例，`cd repo && head file` 匹配两个谓词，`git diff | head` 只匹配 `shellHasCommand`。简单变量参数（如 `"${file}"`）和文件描述符重定向（如 `2>&1`）不影响独立命令的匹配。谓词检查命令文本，无法确认条件分支是否执行；不能用于权限检查。
+
+- `injectHint` 接受 `text` 与可选 `display`。默认在界面显示提示；设为 `false` 时只将提示交给模型。嵌套工具命中的提示合并到顶层已执行工具结果边界。
 - `injectSection` 只用于独立的 `before_agent_start` 规则，接受 `text`，不与 `repeat`、其他动作或完整自定义提示词共用。
 - `activate` 以 `targets` 指定工具名、`mcp://server` 或 `namespace://name`；由 Capability 验证权限。
 - `discoverCapability` 可带短 `hint`，由 Capability 后台执行；轮结束后仍可向原分支静默提交，切分支则取消。
@@ -186,9 +188,7 @@ implementation = [{ type = "injectHint", text = "Check the public contract befor
 - 分类规则不支持 `injectSection`。分类后的 `injectHint` 仅在同轮后续已执行的顶层工具结果边界投递，不主动唤醒模型；轮结束时丢弃待投递提示。`activate` 与 `discoverCapability` 可在原轮结束后向仍有效的分支静默提交。分类、候选切换、动作执行与等待提示投递共享同一个单调时限。
 - 分类默认仅发送结构化事实。`include` 可显式加入 `prompt`（仅启动事件）、`result`（仅工具结果）、`recentInputs`、`recentTools`、`recentToolPreviews`、`toolDirectory`。`recentInputs` 只含最近一次压缩后的用户输入与 peer 投递，最多三条；`recentTools` 最多六条轻量记录，另开 `recentToolPreviews` 才会附带少量允许的搜索参数文本。工具目录只有名称与简短描述。上下文 JSON 上限为 16 KiB（UTF-8），截断带 `clipped`。显式加入正文后，文本可能包含敏感信息，并可能发送给多个配置的分类供应商。
 
-### 会话统计
-
-Main 的 `/hooks stats` 显示当前会话的规则匹配、动作受理、跳过及失败计数，以及工具类别、已知截断、分类器尝试、耗时和 token 用量。它只保留配置的 Hook ID、固定类别和计数；归入 `Other Hook IDs` 的规则不单独保留 ID。统计随会话加载重置，保留在内存中，无需配置。
+### 分支静音
 
 会话空闲时，用 `/hooks mute ID` 静音当前分支上的规则。用 `/hooks unmute ID` 取消该 ID 的静音，用 `/hooks reset` 清除当前分支上的全部静音。三者都记录分支增量。取消静音不会启用被 TOML 的 `enabled = false` 禁用的规则。刷新后的新规则从下一轮开始匹配；删除、修改或静音规则会立即撤销该规则尚未提交的动作。已经交给 SDK 的消息保留。
 

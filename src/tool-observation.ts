@@ -2,7 +2,7 @@
  * Neutral tool observation fact source for live SDK `tool_result` events and
  * persisted session branch recovery.
  *
- * Carries no Hook or Stats policy. Live nested executions are observed directly
+ * Carries no Hook policy. Live nested executions are observed directly
  * from the SDK's authoritative `tool_result` events (never re-emitted from
  * Codemode's `details.calls`), and every observation is deduplicated by call ID.
  */

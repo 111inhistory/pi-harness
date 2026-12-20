@@ -16,8 +16,8 @@
 | `config-storage.ts`、`config-lifecycle.ts` | 顶层配置文件路径解析、版本校验、按会话／工作目录／信任状态隔离的配置槽缓存与 `/config reload` 叶子刷新 | 业务配置语义、子任务状态或 UI 提示 |
 | `harness-config.ts` | `harness.json` 外部配置读取、全局／项目作用域校验、合成与根配置快照 | 路由角色、Pi 原生设置、运行中 Job 变更 |
 | `classifier-client.ts` | `classifier.models` 有序候选调用、结构化回答解析与单次尝试记账，供 Fresh 路由与 Hook 分类共用 | 角色策略、Hook 动作执行或凭据存储 |
-| `tool-observation.ts` | 中性的顶层／嵌套工具执行观察事实源（状态、截断、错误类型），供 Hooks 与统计消费 | 权限裁定、消息注入或工具声明 |
-| `hooks/*` | `hooks.toml` 与 Preset Hook 三层合并、`when` 表达式求值、repeat 记账、后台分类调度、会话统计、分支静音与只读检查接口 | 工具注册与权限决定、模型轮次控制 |
+| `tool-observation.ts` | 为 Hooks 提取顶层和嵌套工具的执行状态、截断和错误类型 | 权限裁定、消息注入或工具声明 |
+| `hooks/*` | `hooks.toml` 与 Preset Hook 三层合并、`when` 表达式求值、repeat 记账、后台分类调度、分支静音与只读检查接口 | 工具注册与权限决定、模型轮次控制 |
 | `runtime.ts` | Actor 拓扑（持久目标、共享批次上下文、启动名册）、逻辑地址与选择器展开、Job 状态机、三个父节点直接子节点名额（批次／全部子节点／Inherited 子集）、`interrupt`／`stop` 语义、续跑准入、中断恢复、终态事件、精简列表投影与单一 Budget 监控（监控 lifetime 与 active hard 截止时间，`startActive` 时重置，`stop`/`finalize`/`end` 时清理） | SDK Session、Socket、原生文件解析 |
 | `native-runner.ts` | Session 执行句柄生命周期、输入准入、在途 steer 协调、原生输入缓冲与排空、本地就绪（local readiness）判定、资源清理、原生事件观察与实时阶段、`interrupt` 的原生中止与续跑、收尾前的单次 `msg_write` 自提醒 | 裁定 Job 状态、决定空闲唤醒、写根终态 |
 | `actor-sessions.ts` | Actor 角色／模型身份记录、原生 manager 引用与已记录锚点、身份补丁 | Job 状态和停止排序 |
@@ -192,6 +192,14 @@ Preset 快照建立当前基线并提供有期限的显式减项黑名单；切�
 
 发现记录按当前分支保存，不重复存储参数 schema；请求投影依据当前声明提供接口。严格工具 allowlist 可能拒绝不匹配的 MCP 成员。当前先写记录、再激活的顺序会让未激活成员残留在规范记忆中，后续投影可能再次展示它们。这是与成功获得能力才应累积的要求不一致的已知缺陷，详见[已知问题](known-issues.md#严格工具-allowlist-下的激活记忆不一致)。
 
+## 模型用量归属
+
+Capability 内部检索结束时，Harness 将本次检索新增的用量按模型写入调用会话。Subagent Job 结束时，根服务将该 Job 的新增用量写入 Main。每个嵌套 Job 都直接向 Main 记账一次。继承历史中的用量已由原会话记录，Harness 只读取本次运行边界之后的原生记录。
+
+`kind` 标注来源：Capability 检索为 `capability`，Subagent Job 为 `subagent` 并以 `note` 记录 Actor id。子会话内没有模型身份的工具结果、压缩与分支摘要用量并入 Pi 自身成本分组使用的 `Tools/summaries`，使 Main 的总量覆盖整棵 Actor 树。
+
+Pi 用 `usage` 条目更新会话统计；这些条目不进入模型上下文。已失去原分支写入资格的运行不向新分支记账。Codemode 自身的用量随工具结果记录。Subagent 路由分类的用量本次不计入 Main。
+
 ## Harness RPC 独立接口
 
 端点仅持有一个客户端连接引用。多余的连接在请求分派前即被关闭。所有权持续到 socket 实际关闭为止（包括 FIN 之后仍有处理中请求或待写出响应的情况）；端点退役时会强制关闭该连接。重连会创建新的订阅，而不会转移旧的观察者。
@@ -214,7 +222,19 @@ Preset 快照建立当前基线并提供有期限的显式减项黑名单；切�
 
 `config-lifecycle.ts` 持有按会话、工作目录与项目信任状态隔离的配置缓存槽与代次取消信号；切换工作目录或信任状态会清空旧缓存并中止在途加载。`/config reload` 顺序刷新已安装的叶子配置槽（`hooks.toml` 与 `shell.approval.ruleFiles`）；单槽刷新失败时保留同作用域内的既有有效快照。
 
-`hooks/extension.ts` 在 Main 会话中装配三层 Hook 合并（全局 `hooks.toml`、分支 Preset Hook 快照、受信项目 `.pi/hooks.toml`），经 `tool-observation.ts` 观察顶层与嵌套工具结果，通过窄内部接口调用 Capability 的激活与后台发现，并共用 `classifier-client.ts` 运行后台分类。分支静音记录与统计快照分别由 `hooks/override.ts`、`hooks/stats.ts` 与 `hooks/inspection.ts` 提供给 `/hooks` 命令与 RPC 查询。
+`hooks/extension.ts` 在 Main 会话中装配三层 Hook 合并（全局 `hooks.toml`、分支 Preset Hook 快照、受信项目 `.pi/hooks.toml`），经 `tool-observation.ts` 观察顶层与嵌套工具结果，通过窄内部接口调用 Capability 的激活与后台发现，并共用 `classifier-client.ts` 运行后台分类。`hooks/override.ts` 管理分支静音记录，`hooks/inspection.ts` 提供 RPC 查询。
+
+## 会话诊断
+
+对持久化会话，`src/diagnostics.ts` 将诊断写入 Pi Agent 目录的 `stats/<session-id>.jsonl`。Pi 为每个 fork 分配新的会话 ID。新 fork 的诊断写入对应的新文件。会话内用 tree 切换节点时共享同一文件。
+
+诊断文件名使用原会话 JSONL 的 `session` 头部 `id`。文件每行保存一个 `{ id, type, data }` 对象。行内 `id` 引用原会话 JSONL 的触发条目。同一条目触发多次执行时，多条诊断可以共用 `id`。各来源定义自己的 `data`，并在执行结束时追加一次。Harness 在触发时捕获目标文件；已绑定条目的后台执行切换会话后仍写回原文件。写入失败不影响原操作，也不自动重试。
+
+- `capability.discovery` 保存触发原因、按执行顺序排列的查询与引用、step 反馈及最终结果。每步保留 `feedback`（工具返回的内容块）和 `result`（完整检索详情）。终止发现的 step 仍有工具返回，但 SDK 不再发起下一次模型请求。模型直接调用时，`id` 指向包含工具调用的 assistant 条目。Hook 触发时，Capability 沿用触发条目的 `id`，并独立写入一条发现记录。
+- `hook.<name>.<hash>` 保存已匹配规则的决策和动作结果。`hash` 是规则内容 SHA-256 的前 8 个十六进制字符。Hook 引用启动轮次的消息条目或外层工具结果条目。后台发现受理后，Hook 记录受理结果。
+- Codemode 的脚本参数和嵌套执行详情保存在原会话 JSONL 中。
+
+诊断文件包含 query 原文。清理会话时可同时删除对应的诊断文件。进程在执行结束前退出，或 Pi 未生成触发条目时，诊断文件可能缺少当次记录。
 
 ## 代码与未迁移边界
 

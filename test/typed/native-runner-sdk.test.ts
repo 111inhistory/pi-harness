@@ -25,6 +25,7 @@ import {
   type AssistantMessage,
   type Model,
   type TranscriptContext,
+  type Usage,
 } from "@earendil-works/pi-ai";
 import {
   ModelRuntime,
@@ -34,6 +35,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { DEFAULT_HARNESS_CONFIG } from "../../src/harness-config.ts";
+import type { ModelUsageRecord } from "../../src/model-usage.ts";
 import { JobBudget } from "../../src/subagent/job-budget.ts";
 import { openSessionExecution } from "../../src/session/execution.ts";
 import { NativeJobRunner } from "../../src/subagent/native-runner.ts";
@@ -73,6 +75,8 @@ interface Harness {
   readonly routingCalls: () => number;
   readonly interruptionAborted: () => boolean;
   readonly cleanups: () => number;
+  readonly usageRecords: Array<{ readonly agentId: string; readonly usage: readonly ModelUsageRecord[] }>;
+  readonly setMayPersist: (value: boolean) => void;
   readonly respond: (responses: Array<(context: TranscriptContext, options?: { signal?: AbortSignal }) => AssistantMessage | Promise<AssistantMessage>>) => void;
   close(): Promise<void>;
 }
@@ -209,8 +213,10 @@ async function harness(options: { codemodeOnlyWrite?: boolean } = {}): Promise<H
   } });
 
   const events: RecordedEvent[] = [];
+  const rootGuards = { storageError: null as Error | null, canStartJob: true, mayPersist: true };
+  const usageRecords: Harness['usageRecords'] = [];
   const runner = new NativeJobRunner({
-    root: { storageError: null, canStartJob: true, mayPersist: true },
+    root: rootGuards,
     config: { harness: DEFAULT_HARNESS_CONFIG },
     actors,
     sessions,
@@ -226,6 +232,7 @@ async function harness(options: { codemodeOnlyWrite?: boolean } = {}): Promise<H
       };
     } },
     tools: { catalog: () => [{ name: "msg_write" }, { name: "slow_tool" }, { name: "noop" }, { name: "nested_writer" }] },
+    usage: { record: (agentId, usage) => { usageRecords.push({ agentId, usage }); } },
     work: { hasPending: () => false },
   });
 
@@ -234,6 +241,8 @@ async function harness(options: { codemodeOnlyWrite?: boolean } = {}): Promise<H
     routingCalls: () => routingCalls,
     interruptionAborted: () => interruptionAborted,
     cleanups: () => cleanupCount,
+    usageRecords,
+    setMayPersist: (value) => { rootGuards.mayPersist = value; },
     respond: (responses) => faux.setResponses(responses),
     close: async () => {
       await executionRef.current?.dispose().catch(() => {});
@@ -615,6 +624,74 @@ test("interrupt returns while a held model run and its successor are both pendin
   } finally {
     releaseHeld();
     releaseNotice();
+    await h.close();
+  }
+});
+
+/** A fixed-shape usage the scripted model reports verbatim. */
+function modelUsage(input: number, output: number): Usage {
+  return {
+    input, output, cacheRead: 0, cacheWrite: 0, totalTokens: input + output,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+}
+
+test("a Job attributes only its own model usage to the creator", async () => {
+  const h = await harness();
+  try {
+    // A parent turn before the Job's start boundary: the parent session already
+    // reports that cost, so the Job must not claim it again.
+    h.manager.appendMessage({
+      role: "assistant", api: h.model.api, provider: "parent-provider", model: "parent-model",
+      content: [{ type: "text", text: "parent answer" }], stopReason: "stop", timestamp: Date.now(),
+      usage: modelUsage(400, 100),
+    });
+    h.respond([
+      () => fauxAssistantMessage([fauxToolCall("msg_write", { to: ADDRESS, content: "job progress" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("done")]),
+    ]);
+    const handle = h.runner.start(request(h, {
+      // A nested run inside the child session (a Capability retrieval) records
+      // its own cost on that session; the Job carries it to the creator once.
+      recordStart: () => {
+        h.manager.appendUsage("capability", "cap-provider", "cap-model", modelUsage(1, 1));
+      },
+    }));
+    const outcome = await handle.done;
+    assert.equal(outcome.status, "completed");
+    assert.equal(h.usageRecords.length, 1, "one Job reports its usage once");
+    assert.equal(h.usageRecords[0]!.agentId, AGENT);
+    // The Job's own assistant messages, read back through its reported history
+    // start, are the only model calls it may claim.
+    const branch = h.manager.getBranch();
+    const start = branch.findIndex((entry) => entry.id === outcome.history?.startEntryId);
+    assert.notEqual(start, -1);
+    const ownTokens = branch.slice(start + 1).reduce((sum, entry) =>
+      sum + (entry.type === "message" && entry.message.role === "assistant" ? entry.message.usage.totalTokens : 0), 0);
+    assert.ok(ownTokens > 0);
+    assert.deepEqual(
+      h.usageRecords[0]!.usage.map((record) => `${record.provider}/${record.model}=${record.usage.totalTokens}`)
+        .sort(),
+      [`${h.model.provider}/${h.model.id}=${ownTokens}`, "cap-provider/cap-model=2"].sort(),
+      "the child's own model calls plus its attributed retrieval cost, never the pre-boundary parent turn",
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("a root that no longer owns its context records no Job usage", async () => {
+  const h = await harness();
+  try {
+    h.respond([
+      () => fauxAssistantMessage([fauxToolCall("msg_write", { to: ADDRESS, content: "job progress" })], { stopReason: "toolUse" }),
+      () => fauxAssistantMessage([fauxText("ANSWER")]),
+    ]);
+    h.setMayPersist(false);
+    const outcome = await h.runner.start(request(h)).done;
+    assert.equal(outcome.status, "completed", "accounting never decides the Job");
+    assert.deepEqual(h.usageRecords, [], "a retired root writes no usage into a session it no longer owns");
+  } finally {
     await h.close();
   }
 });

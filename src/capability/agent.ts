@@ -83,6 +83,19 @@ export interface CapabilityStepFeedback {
   endReason: CapabilityEndReason | null;
   error?: string;
 }
+/**
+ * One `capability_step` submission as the model sent it, plus the step result.
+ * Collected only when a diagnostic consumer is attached; it is not part of the
+ * discovery result or the branch record.
+ */
+export interface CapabilityDiagnosticStep {
+  readonly queries: readonly string[];
+  readonly refs: readonly string[];
+  readonly finish: boolean;
+  /** Exact `capability_step` content blocks the retrieval model received; `details` stay diagnostic. */
+  readonly feedback: AgentToolResult<CapabilityStepDetails>['content'];
+  readonly result: CapabilityStepDetails;
+}
 export type CapabilityStepTool = ToolDefinition<typeof CAPABILITY_STEP_PARAMETERS, CapabilityStepDetails>;
 export type CapabilityBudget = ReturnType<typeof createJobBudget>;
 export interface CapabilityRunSession {
@@ -118,6 +131,7 @@ interface Run {
   noSelectionCount: number;
   end: { reason: CapabilityEndReason; message: string } | null;
   session: CapabilityRunSession | null;
+  onStep: ((step: CapabilityDiagnosticStep) => void) | undefined;
 }
 
 export function capabilityCoverage(run?: { completedSearches: number }): CapabilitySearchCoverage {
@@ -222,24 +236,30 @@ function stepTool(run: Run): CapabilityStepTool {
     name: CAPABILITY_STEP_TOOL_NAME, label: stepLabel, description: stepDescription,
     parameters: CAPABILITY_STEP_PARAMETERS, executionMode: 'sequential',
     async execute(_id, params, signal) {
-      if (run.end !== null) return feedback(run, emptySelection(), noSearches(), 'This discovery run has ended.');
+      // Record the submission as the model sent it, before trimming or defaults.
+      const step = (outcome: AgentToolResult<CapabilityStepDetails>): AgentToolResult<CapabilityStepDetails> => {
+        run.onStep?.({ queries: [...(params.queries ?? [])], refs: [...(params.refs ?? [])], finish: params.finish === true,
+          feedback: outcome.content, result: outcome.details });
+        return outcome;
+      };
+      if (run.end !== null) return step(feedback(run, emptySelection(), noSearches(), 'This discovery run has ended.'));
       if (run.signal?.aborted || signal?.aborted) {
         stop(run, 'cancelled', 'Capability discovery was cancelled.');
-        return feedback(run, emptySelection(), noSearches(), run.end!.message);
+        return step(feedback(run, emptySelection(), noSearches(), run.end!.message));
       }
       const queries = (params.queries ?? []).map(query => query.trim());
       const refs = [...new Set((params.refs ?? []).map(ref => ref.trim()).filter(Boolean))];
       const finish = params.finish === true;
       const selection = emptySelection();
       if ((finish && queries.length > 0) || queries.some(query => query === '')) {
-        return rejectedStep(run, selection, 'Queries must contain text and must be omitted or empty when finishing.');
+        return step(rejectedStep(run, selection, 'Queries must contain text and must be omitted or empty when finishing.'));
       }
       selection.rejected = refs.filter(ref => !run.hits.has(ref));
       if (selection.rejected.length > 0) {
-        return rejectedStep(run, selection, `Unknown refs: ${selection.rejected.join(', ')}. This submission was not accepted.`);
+        return step(rejectedStep(run, selection, `Unknown refs: ${selection.rejected.join(', ')}. This submission was not accepted.`));
       }
       if (finish && refs.length === 0 && run.selected.size === 0 && run.completedSearches === 0) {
-        return rejectedStep(run, selection, 'An empty finish requires a completed local search.');
+        return step(rejectedStep(run, selection, 'An empty finish requires a completed local search.'));
       }
       for (const ref of refs) {
         if (run.selected.has(ref)) selection.alreadySelected.push(ref);
@@ -249,9 +269,9 @@ function stepTool(run: Run): CapabilityStepTool {
       // An explicit valid finish keeps the existing normal empty-submission semantics.
       if (finish) {
         stop(run, 'finished', 'Capability discovery finished.');
-        return feedback(run, selection);
+        return step(feedback(run, selection));
       }
-      if (reachedLimit(run) || queries.length === 0) return feedback(run, selection);
+      if (reachedLimit(run) || queries.length === 0) return step(feedback(run, selection));
       const searchSignal = signal ?? run.signal;
       const outcomes = await Promise.allSettled(queries.map(query => Promise.resolve().then(() => run.broker.search({ query, src: 'local', cwd: run.cwd,
         ...(searchSignal === undefined ? {} : { signal: searchSignal }) }))));
@@ -276,7 +296,7 @@ function stepTool(run: Run): CapabilityStepTool {
       // Completed queries still count as searched when another query cancels the batch.
       if (run.signal?.aborted || signal?.aborted) stop(run, 'cancelled', 'Capability discovery was cancelled.');
       const error = searches.details.every(search => search.status === 'failed') ? 'All queries in this batch failed.' : undefined;
-      return feedback(run, selection, searches, error);
+      return step(feedback(run, selection, searches, error));
     },
   };
 }
@@ -311,13 +331,15 @@ export function createCapabilityDiscovery(deps: CapabilityDiscoveryDependencies)
   if (typeof deps?.broker?.search !== 'function') throw new TypeError('createCapabilityDiscovery requires a broker with search().');
   if (typeof deps.openSession !== 'function') throw new TypeError('createCapabilityDiscovery requires an openSession().');
   return {
-    async discover({ cwd = process.cwd(), signal, seed }: {
+    async discover({ cwd = process.cwd(), signal, seed, onStep }: {
       cwd?: string | undefined; signal?: AbortSignal | undefined; seed?: string | undefined;
+      /** Diagnostic step sink; steps are never part of the discovery result. */
+      onStep?: ((step: CapabilityDiagnosticStep) => void) | undefined;
     } = {}): Promise<CapabilityDiscoveryResult> {
       const budgetProfile = deps.budget ?? DEFAULT_HARNESS_CONFIG.capability.budget;
       const noSelectionLimit = deps.noSelectionLimit ?? DEFAULT_HARNESS_CONFIG.capability.noSelectionLimit;
       const run: Run = { broker: deps.broker, cwd, signal, noSelectionLimit, hits: new Map(), selected: new Set(), warnings: [], emptyQueries: [],
-        completedSearches: 0, noSelectionCount: 0, end: null, session: null };
+        completedSearches: 0, noSelectionCount: 0, end: null, session: null, onStep };
       if (signal?.aborted) return { ...capabilityFailureResult('Capability discovery was cancelled before startup.'), endReason: 'cancelled' };
       const budget = createJobBudget({ profile: budgetProfile });
       let stopWatch: (() => void) | null = null;

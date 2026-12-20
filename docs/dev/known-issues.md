@@ -14,6 +14,18 @@ Capability 按实际激活集筛选公开结果，返回失败或部分成功。
 
 这项缺陷尚未修复，也不是 `harness.json` 中的可选策略。修复需要明确 SDK 激活资格或调整记录协议；当前没有激活探针、回滚或补偿状态机。
 
+### 异步 Shell 超长单行输出使 monitor 长时间占用 CPU
+
+`go/internal/asyncshell/output.go` 的 `OutputFilter` 在 `visible` 中按字符执行 `f.line += string(char)`（`output.go:168` 的 tab 分支同样）。Go 字符串不可变，长度为 L 的单行需要复制约 L²/2 字节；命令输出包含数 MB 的单行（例如 `rg` 命中压缩 JSON 文件中的一行）时，monitor 会在 `go/internal/asyncshell/tmux.go` 的 `pump()` 内持续占用 CPU，直到遇到换行才把文本写入 `output.log`。
+
+在线观察到的两个 bash Job（输出各含 3 条约 1.5 MB 的单行）在子进程退出后分别耗时 361.6 s 与 784.7 s 才完成 finalize：`exit.json` 在子进程退出后立即落盘，而 `output.log`、`state.json` 与 `closed` 直到过滤结束才写出，期间 monitor 进程持续消耗 CPU。两条 Job 的耗时比值（2.17）与最大单行平方拷贝量比值（2.37）吻合；同机其余 259 个 Job 的最大单行均不超过 118 KB，最大单行 117,682 B 的 Job 耗时 3.2 s。以 1.54 MB 单行本地复现时，单个 Job 耗时 214.2 s。
+
+影响与恢复：
+
+- monitor 主循环的取消与超时检查在 `pump()` 返回后才执行，因此 `cancel.requested` 与超时都会被推迟到过滤结束；Job 最终记录为 `cancelled` 或 `timed_out` 且 `exitCode` 为 `null`，取消调用可能返回 `(operation outcome unknown) (cleanup outcome unknown; the owner/task fence is retained)`。
+- 前台等待器等待 `closed`，bash 工具调用会阻塞至 monitor 完成；后台交付同样受影响，monitor 必须先完成过滤才能写终态，Job 在过滤期间保持 `running`，只是工具调用不必等待。
+- 恢复方式是等待过滤结束，或在命令侧避免向转录输出超长单行（例如修正 `rg` 的排除规则或截断匹配行）。修复方向是改用 `strings.Builder` 或字节缓冲累积行内容，在换行与 `Flush` 时一次性取字符串；目前尚未修复。
+
 ## 已知环境故障
 
 ### macOS 常规临时目录与实机行为尚未验收
@@ -37,6 +49,22 @@ Capability 按实际激活集筛选公开结果，返回失败或部分成功。
 当前失败断言已补充平台、Node 版本、所选可执行文件、Shell 类型、结果码与解析器诊断信息。超时时间、可用性规则与生产行为未作改动。按用户要求，该路径的进一步复现与主动验证暂缓；失败问题仍待排查。
 
 ## 待处理设计问题
+
+### `capability.lazySchemas` 在 `codemode.mode` 为 `on` 时静默不生效
+
+`capability.lazySchemas` 与工具级 `[lazy]` 修饰符仅在 `codemode` 已激活且生效模式为 `only` 时生效，见 [lazy-schemas.ts](../../src/capability/lazy-schemas.ts) 与 [接口契约](interface-contract.md#工具权限管理)。当 `codemode` 已激活而生效模式为 `on`（默认设置或 Preset 指定的 `on`）时，延迟 schema 配置保持非活跃状态，运行时不发出提示。
+
+在此状态下，匹配 `capability.lazySchemas` 的大型 MCP 服务器或工具组一旦被激活，其全部成员的参数与返回值 schema 会直接写入原生工具声明，造成请求上下文显著膨胀并触发提示词缓存未命中。即使当前会话已可通过 Codemode 的 `describeTool` 查询接口并执行这些工具，用户仍须将全局 `codemode.mode` 切到 `only` 才能隐藏特定工具组的 schema。
+
+当前规避方式是在需要延迟 schema 的会话或 Preset 中启用 `codemode.mode = "only"`，或在不使用时通过黑名单限制对应大型工具组。后续需决定是否允许在 `codemode` 可用且模式为 `on` 时按配置独立隐藏命中组的原生声明，以及在配置因模式不匹配而失效时如何明确提示。
+
+### 分类器模型切换需要按调用场景验收
+
+不同分类器模型可以给出相同选项，但输出不同的概率。共享客户端能校验响应格式，不能保证分数在模型间可直接比较。对使用阈值的调用方，切换主模型或回退到另一模型可能改变最终动作。使用选项排序的调用方也需要验证选项是否稳定。此边界适用于 Hook 分类、Subagent 路由和后续新增的分类器调用。
+
+[Capability 准入实验](../../experiments/capability-gate/README.md)的合成冒烟用例中，JEV 与 Gemini Decision 1 在一个缺少子 Agent 工具的样本上都选了 `discover`，概率分别为 0.95 与约 0.63。共用 0.8 阈值会使 Gemini 在该样本漏触发。实际场景的误触发率和漏触发率需用历史会话回放评估。
+
+模型选择还需考虑使用量、费用和延迟。Gemini Decision 1 经 Magpie 使用 AI Studio 时，费用取决于实际用量和账户额度。更换模型、调整回退顺序或引入阈值时，应对每个受影响的调用场景重放代表样本，检查最终动作、误判和耗时。各场景的跨模型评测与阈值校准尚未建立。
 
 ### Preset 指引的模型可见命名
 
@@ -72,6 +100,7 @@ Pi 1.6.0 在移除已从目标分支历史恢复的活跃工具时，会清空�
 | Capability 远端审批 | 内部搜索只使用本地来源；没有远端审批界面，也不搜索、安装或自动加载远端候选 |
 | 仅提供资源的 MCP 服务器发现 | 没有工具的 MCP 服务器不作为独立发现项 |
 | 静态命令策略 Worker Thread 执行 | 静态命令策略当前按每次调用拉起子进程执行，每次都会冷启动并重新编译 WASM；后续可考虑在常驻 Worker Thread 中缓存已编译的 WASM 模块，在避免重复冷启动开销的同时保留超时强杀与主线程隔离 |
+| 异步 Shell 运行中主动通知（`pi-job notify`） | 当前异步 Shell 仅在 Job 终态自动通知；后续可考虑支持 `pi-job notify '<message>'`，仅在受管 Shell 工具拉起的子进程树内通过继承环境生效，允许任务在结束前主动汇报里程碑或就绪状态，并需配套代次与终态归属校验、单条长度上限与频控，避免孤儿进程在切分支或退役后误唤醒或刷屏 |
 | Work | 保留在 `experiments/work/`，不由主线扩展加载；交付形态未确定 |
 
 ## 待验收场景
@@ -87,6 +116,7 @@ Pi 1.6.0 在移除已从目标分支历史恢复的活跃工具时，会清空�
 - **模型 Preset**：`/preset`、`--preset` 的模型切换、thinking、工具修饰符基于稳定基线、instructions 段落投影、分支指令快照恢复、`codemode.mode` 生效覆盖已有离线单测与离线 SDK 冒烟；真实 TUI 下的 `/preset` 选择器与 `--preset` 命令交互、真实提供方的模型切换与在线缓存仍未验收。
 - **异步 Shell**：Linux tmux 与原生 Windows psmux 已通过真实 SDK 的离线回归，Windows 覆盖 Bash／PowerShell 入口、Main／Subagent 回调和取消清理。真实提供方多轮运行、长时压力与 Windows 进程查询不可用的故障注入仍未验收。Windows 全量测试中的 Bash 用例曾留下一次 `connect ENOENT` 注册拒绝记录，其管道可用性原因尚未证明。
   - **近期生命周期修复的验证范围**：本地在 Linux 验证进程组清理、取消与超时、`/fork` 时退役，以及 Escape 后保留后台完成通知并重开。[Actions 47169426915](https://github.com/111inhistory/pi-harness/actions/runs/47169426915) 的 Linux、macOS 和 Windows 门禁通过。PTY 进程组退出检查及对应回归只适用于 POSIX 后端。Windows 实机仍需验收本次修改后的 Job Object、psmux／ConPTY、取消终态、分叉清理和会话恢复。
+  - **终端丢失**：Pi 1.8.0 检测到终端丢失后运行会话清理，最多等待 5 秒。这个期限可能短于 Job 取消所需时间。Windows 实机仍需验收这一退出路径，以及重开会话时清理结果未知的 Job 提示。
 - **平台与用户边界**：当前 Linux、原生 Windows 与 macOS CI（短目录 `/private/tmp`）的完整离线门禁均已通过；Linux 与 Windows 的跳过项及基线版本见[审计记录](reviews/rpc-permission-audit.md)。常规 macOS 临时目录、macOS 实机、多用户切换与管道权限隔离仍待验收。
 
 现有在线样本只证明记录中的具体场景，不替代当前调用链的完整验收。

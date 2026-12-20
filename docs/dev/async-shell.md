@@ -42,6 +42,8 @@ Main 忙时，Pi 把后台 Job 的完成通知写到当前工具批次之后。�
 
 Windows 非 PTY 后端使用 Job Object：先确认运行器已经加入，再启动命令；停止时确认 Job 内进程全部退出。系统禁止加入 Job Object 时启动失败，不退回到无管控执行。依赖 stdin 传入命令的 Shell（如旧版 WSL Bash）保留原生前台传输方式，但不能启动受管 Job。未安装 Go 后端或宿主不可用时，普通调用仍可使用 SDK 前台执行；显式后台或 PTY 请求则报错。
 
+Git Bash 可能在解析 argv 时截断长命令或多行命令。Pi 1.8.0 为 Windows 上的非 WSL Bash 选择环境变量传输时，受管 Job 用 `PI_BASH_COMMAND` 传递命令。Bash 启动器在执行前删除该变量，命令派生的进程不会继承。审批与 Job 展示继续使用原始命令。
+
 ### 独立 CLI
 
 ```sh

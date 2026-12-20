@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,6 +7,7 @@ import { fauxProvider, getCurrentSystemMessage, InMemoryCredentialStore, type As
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type AgentSession } from '@earendil-works/pi-coding-agent';
 import harnessExtension from '../../extensions/harness.ts';
+import { diagnosticSource } from '../../src/diagnostics.ts';
 import shellPreflightExtension from '../../src/shell-approval/extension.ts';
 import capabilityExtension from '../../src/capability/extension.ts';
 import { installHookSurface } from '../../src/hooks/extension.ts';
@@ -36,14 +37,14 @@ actions = [{ type = 'injectHint', text = 'GLOBAL_SHOULD_NOT_APPEAR' }]
 
 [hooks.nested-result]
 on = 'tool_result'
-when = '''tool == 'command_probe' && nested && contains(input.command, 'read fixture') && turn.modelCalls >= 1'''
-actions = [{ type = 'injectHint', text = '${NESTED}' }]
+when = '''tool == 'bash' && nested && shellStandalone(input.command, ['head']) && turn.modelCalls >= 1'''
+actions = [{ type = 'injectHint', text = '${NESTED}', display = false }]
 [hooks.nested-result.repeat]
 maxTriggers = 1
 
 [hooks.nested-duplicate]
 on = 'tool_result'
-when = '''tool == 'command_probe' && nested'''
+when = '''tool == 'bash' && nested && shellHasCommand(input.command, ['head'])'''
 actions = [{ type = 'injectHint', text = '${NESTED}', display = true }]
 [hooks.nested-duplicate.repeat]
 maxTriggers = 1
@@ -96,7 +97,7 @@ test('Main Hook delivers coalesced nested hints in the next native request and r
       stream.end();
       return stream;
     };
-    const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } }, { projectTrusted: true });
+    const settingsManager = SettingsManager.inMemory({ shellPath: 'bash', compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } }, { projectTrusted: true });
     let probes = 0;
     let beforeOuterResult: (() => Promise<void>) | undefined;
     let cancelNavigation = false;
@@ -104,14 +105,15 @@ test('Main Hook delivers coalesced nested hints in the next native request and r
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
       extensionFactories: [{ name: 'shell-fixture', factory: shellPreflightExtension }, { name: 'hooks-fixture', factory(pi) {
         installHookSurface(pi, capabilityExtension(pi));
-        pi.registerTool({ name: 'command_probe', label: 'Probe', description: 'Record a mock command', defaultActive: true,
+        pi.registerTool({ name: 'bash', label: 'Probe', description: 'Record a mock command', defaultActive: true,
           parameters: { type: 'object', properties: { command: { type: 'string' } }, required: ['command'] } as never,
           async execute() { probes += 1; return { content: [{ type: 'text', text: 'recorded' }], details: {} }; },
         });
         pi.registerTool({ name: 'wrapper', label: 'Wrapper', description: 'Run nested commands', defaultActive: true,
           parameters: { type: 'object', properties: {} } as never,
           async execute(_id, _params, _signal, _update, ctx) {
-            for (let i = 0; i < 2; i++) await ctx.executeTool('command_probe', { command: 'read fixture' });
+            await ctx.executeTool('bash', { command: 'git diff | head -n 5' });
+            await ctx.executeTool('bash', { command: 'cd project && head -n 5 "${file}" 2>&1' });
             await beforeOuterResult?.();
             return { content: [{ type: 'text', text: 'wrapped' }], details: {} };
           },
@@ -121,7 +123,7 @@ test('Main Hook delivers coalesced nested hints in the next native request and r
       } }],
     });
     await resourceLoader.reload();
-    const sessionManager = SessionManager.inMemory(cwd);
+    const sessionManager = SessionManager.create(cwd, path.join(cwd, 'sessions'));
     appendPresetState({ appendEntry: (kind, data) => sessionManager.appendCustomEntry(kind, data) }, {
       version: PRESET_STATE_VERSION,
       snapshot: buildPresetSnapshot({ name: 'hooked', instructions: null, hooks: normalizeHookRules({
@@ -146,7 +148,7 @@ test('Main Hook delivers coalesced nested hints in the next native request and r
     await writeFile(hookFile, 'version = 1\n[bad');
     await session.prompt('/config reload');
     assert.ok(notices.some(message => message.startsWith('hooks.toml: failed (previous snapshot retained).')));
-    session.setActiveToolsByName(['wrapper', 'command_probe']);
+    session.setActiveToolsByName(['wrapper', 'bash']);
     await session.prompt('Turn one');
     assert.equal(requests.length, 2);
     assert.match(requests[0]!.text, new RegExp(START));
@@ -157,8 +159,32 @@ test('Main Hook delivers coalesced nested hints in the next native request and r
     const branch = session.sessionManager.getBranch();
     const firstUser = branch.find(e => e.type === 'message' && e.message.role === 'user');
     assert.ok(firstUser);
+    const firstResult = branch.find(e => e.type === 'message' && e.message.role === 'toolResult' && e.message.toolName === 'wrapper');
+    assert.ok(firstResult);
+    const sessionFile = sessionManager.getSessionFile();
+    assert.ok(sessionFile);
+    const diagnostics = path.join(agentDir, 'stats', `${sessionManager.getSessionId()}.jsonl`);
+    const records = (await readFile(diagnostics, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
+    const persisted = SessionManager.open(sessionFile);
+    assert.equal(records.length, 4, 'coalesced nested matches write one decision per rule');
+    const start = records.filter(record => record.type.startsWith('hook.start.'));
+    assert.equal(start.length, 1);
+    assert.match(start[0].type, /^hook\.start\.[a-f0-9]{8}$/);
+    assert.equal(start[0].id, firstUser.id);
+    const nested = records.filter(record => record.type.startsWith('hook.nested-'));
+    assert.equal(nested.length, 2);
+    for (const record of nested) {
+      assert.equal(record.id, firstResult.id);
+      assert.ok(persisted.getEntry(record.id));
+      assert.match(record.data.toolCallId, /^wrapper-1\/\d+$/);
+    }
+    assert.notEqual(nested[0].data.toolCallId, nested[1].data.toolCallId,
+      'only shellHasCommand matches the pipeline; shellStandalone matches the next call');
     const hints = branch.filter(e => e.type === 'custom_message' && e.customType === HOOK_HINT_MESSAGE);
     assert.equal(hints.length, 2, 'two nested results share one outer hint');
+    const openingHint = hints[0];
+    assert.equal(openingHint?.type, 'custom_message');
+    assert.equal(openingHint.display, true, 'omitting display shows the opening hint');
     const nestedHint = hints.at(-1);
     assert.equal(nestedHint?.type, 'custom_message');
     assert.equal(nestedHint.content, NESTED);
@@ -210,6 +236,22 @@ test('Main Hook delivers coalesced nested hints in the next native request and r
     assert.deepEqual([...restoreHookOverrides(session.sessionManager.getBranch())], ['nested-result']);
     await session.prompt('/hooks reset');
     assert.equal(restoreHookOverrides(session.sessionManager.getBranch()).size, 0);
+    const original = diagnosticSource({ sessionManager });
+    assert.ok(original);
+    original.bind(firstUser.id);
+    const forkFile = sessionManager.createBranchedSession(firstUser.id);
+    assert.ok(forkFile);
+    const fork = diagnosticSource({ sessionManager });
+    assert.ok(fork);
+    fork.bind(firstUser.id);
+    const beforeLateWrite = await readFile(diagnostics, 'utf8');
+    original.write('fixture.late', { session: 'original' });
+    fork.write('fixture.late', { session: 'fork' });
+    assert.equal(await readFile(diagnostics, 'utf8'), beforeLateWrite
+      + `${JSON.stringify({ id: firstUser.id, type: 'fixture.late', data: { session: 'original' } })}\n`);
+    const forkDiagnostics = path.join(agentDir, 'stats', `${sessionManager.getSessionId()}.jsonl`);
+    assert.equal(await readFile(forkDiagnostics, 'utf8'),
+      `${JSON.stringify({ id: firstUser.id, type: 'fixture.late', data: { session: 'fork' } })}\n`);
     assert.deepEqual(errors, []);
   } finally {
     try {

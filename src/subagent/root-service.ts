@@ -40,6 +40,7 @@ import { NativeJobRunner } from './native-runner.ts';
 import { NativeDeliveryRouter } from './native-delivery.ts';
 import type { DeliveryCustomMessage } from './delivery.ts';
 import { createNativeSessionFactory } from './native-session.ts';
+import type { ModelUsageRecord } from '../model-usage.ts';
 import { installSessionSurface, type SubagentSurfaceCreateOptions } from './surface.ts';
 import type { ManagedWriteHost, ResolvedTarget } from './managed-send.ts';
 import type { NativeLiveSnapshot, NativeRouteResult, NativeRoutingPort, NativeSessionEvent } from './native-types.ts';
@@ -230,6 +231,7 @@ export class RootService implements ManagedWriteHost {
       models: { inherited: (model) => capturedModel(model, this.#registry) },
       routing: { route: (input) => this.#route(input) },
       tools: { catalog: () => options.api.getAllTools() },
+      usage: { record: (agentId, usage) => this.#recordUsage(agentId, usage) },
       work: {
         hasPending: (agentId) => this.runtime.hasActiveChildren(agentId) || this.shell.hasPending(agentId),
         recoveryNotice: (agentId, manager) => this.recoveryNotice(agentId, manager),
@@ -790,6 +792,19 @@ export class RootService implements ManagedWriteHost {
 
   #mayPersist(): boolean {
     return (this.#phase === 'open' || this.#phase === 'quiescing') && this.#failure === null && this.#options.ownsContext();
+  }
+  /**
+   * One root owns the whole Actor tree, so every Job's model calls are recorded
+   * once on this root's session — never on an intermediate Actor's session. A
+   * retired root no longer owns that context and writes nothing.
+   */
+  #recordUsage(agentId: string, usage: readonly ModelUsageRecord[]): void {
+    if (!this.#mayPersist()) return;
+    for (const record of usage) {
+      this.#options.api.appendUsage({
+        kind: 'subagent', provider: record.provider, model: record.model, usage: record.usage, note: agentId,
+      });
+    }
   }
   #append(kind: string, data: object): void {
     if (!this.#mayPersist()) {

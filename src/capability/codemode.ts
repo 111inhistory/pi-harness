@@ -5,6 +5,7 @@ import { DEFAULT_MAX_LINES, createCodemodeExtension, type ExtensionAPI, type Ext
 import { CodemodeSandbox, parseCodemodeSource, renderToolSample, type CodemodeErrorKind, type CodemodeTool, type CodemodeJsonSchema, toCodemodeIdentifier } from '@earendil-works/pi-codemode';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
+import { combineModelUsage } from '../model-usage.ts';
 import { DEFAULT_HARNESS_CONFIG, type HarnessConfigProvider } from '../harness-config.ts';
 import { promptString } from '../prompt-text.ts';
 import { planNoSchema } from './lazy-schemas.ts';
@@ -42,14 +43,6 @@ export interface CodemodeToolDetails {
   readonly truncated: boolean;
   readonly fullOutputPath?: string;
   readonly error?: CodemodeScriptErrorDetail;
-}
-
-/**
- * A fixed-shape usage snapshot. Accumulation mutates its numeric fields, so the
- * accumulator owns this copy instead of the producer's result object.
- */
-function ownUsage(value: Usage): Usage {
-  return { ...value, cost: { ...value.cost } };
 }
 
 const STORE = 'codemode-store';
@@ -168,10 +161,12 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
         await admit();
         try {
           if (signal.aborted) throw new DOMException('Codemode model call was aborted.', 'AbortError');
+          const sessionId = ctx.sessionManager.getSessionId();
+          const requestOptions = { signal, ...(sessionId ? { sessionId } : {}) };
           if (type === 'classifier') {
             const model = registry.getModelOfType('classifier', provider, id);
             if (!model) throw new Error('Classifier is not in the model catalog.');
-            const result = await registry.classify(model, context as ClassifierContext, { signal });
+            const result = await registry.classify(model, context as ClassifierContext, requestOptions);
             addUsage(result.usage);
             return result;
           }
@@ -194,7 +189,7 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
             }
           }
           const result = await registry.generateImages(model, context as ImagesContext, {
-            signal,
+            ...requestOptions,
             ...imageOptions,
           });
           addUsage(result.usage);
@@ -373,9 +368,7 @@ export function installCapabilityCodemode(
           let usage: Usage | undefined;
           const addUsage = (next: Usage | undefined) => {
             if (!next) return;
-            if (!usage) { usage = ownUsage(next); return; }
-            for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens'] as const) usage[key] += next[key];
-            for (const key of ['input', 'output', 'cacheRead', 'cacheWrite', 'total'] as const) usage.cost[key] += next.cost[key];
+            usage = combineModelUsage(usage, next);
           };
           const deadline = parsed.options.timeoutMs === undefined ? Infinity : started + parsed.options.timeoutMs;
           let reservation: (() => void) | undefined = await reserveWorker(signal, Math.min(deadline, started + 60000));
@@ -471,7 +464,7 @@ export function installCapabilityCodemode(
               } satisfies CodemodeToolDetails,
               // The published result takes its own fixed-shape snapshot: a model
               // call that settles after the script cannot keep adding into it.
-              ...(usage ? { usage: ownUsage(usage) } : {}),
+              ...(usage ? { usage } : {}),
               ...(result.ok ? {} : { isError: true }),
             };
           } finally {

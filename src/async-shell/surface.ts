@@ -1,7 +1,7 @@
 import {
   createBashToolDefinition, createPowerShellToolDefinition, getAgentDir, SettingsManager,
   getPowerShellConfig, getShellConfig, createLocalBashOperations, createLocalPowerShellOperations,
-  type BashToolDetails, type ExtensionAPI, type ExtensionContext,
+  SHELL_COMMAND_ENV_VAR, type BashToolDetails, type ExtensionAPI, type ExtensionContext,
 } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { accessSync, constants } from 'node:fs';
@@ -166,6 +166,14 @@ export function installAsyncShellSurface(
               // The SDK adds this fixed output-encoding bootstrap in its local
               // PowerShell operations, not in the user command/policy input.
               const text = powershell ? `try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n${effective}` : effective;
+              // Windows bash builds parse their own command line with the Cygwin
+              // runtime, which truncates or splits long and multi-line commands, so
+              // the SDK resolves those shells to the env transport. Deliver the
+              // command in the Job environment there: the shell's runner drops the
+              // variable before it evaluates the command, so child processes of the
+              // command do not inherit it.
+              const commandInEnv = shell.commandTransport === 'env';
+              const launchEnv = commandInEnv ? { ...env, [SHELL_COMMAND_ENV_VAR]: text } : env;
               startedAt = performance.now();
               let previewTimer: ReturnType<typeof setTimeout> | undefined;
               let previewEnded = false;
@@ -193,8 +201,8 @@ export function installAsyncShellSurface(
                   ...(pty ? [] : ['--pipe']),
                   ...(waitMs === undefined ? ['--foreground'] : ['--wait', String(waitMs)]),
                   ...(timeoutMs === undefined ? [] : ['--timeout', String(Math.ceil(timeoutMs))]),
-                  '--', shell.shell, ...shell.args, text,
-                ], cwd, env, signal, startPreview, { shell: shell.shell, command,
+                  '--', shell.shell, ...shell.args, ...(commandInEnv ? [] : [text]),
+                ], cwd, launchEnv, signal, startPreview, { shell: shell.shell, command,
                   entryId: toolCallEntryId(context.sessionManager, id) });
               } finally {
                 previewEnded = true;

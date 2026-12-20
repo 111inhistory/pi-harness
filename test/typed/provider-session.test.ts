@@ -247,13 +247,9 @@ test('Responses effort uses the exact API, effective level, and resolved OpenAI 
   assert.equal(effortPolicy({ ...customGateway, compat: {} }, { thinkingLevel: 'low' }), 'none');
 });
 
-test('only openai-responses and enabled Anthropic have native effort encoders', () => {
+test('Azure Responses and Chat Completions have no effort encoder; Anthropic needs enabled thinking', () => {
   assert.equal(effortPolicy({
     api: 'azure-openai-responses',
-    compat: { supportsMidConvoEffort: true },
-  }, { thinkingLevel: 'high' }), 'none');
-  assert.equal(effortPolicy({
-    api: 'openai-codex-responses',
     compat: { supportsMidConvoEffort: true },
   }, { thinkingLevel: 'high' }), 'none');
   assert.equal(effortPolicy({
@@ -269,4 +265,17 @@ test('only openai-responses and enabled Anthropic have native effort encoders', 
   assert.equal(effortPolicy(anthropic, { thinkingLevel: 'high' }), 'anthropic-effort-markers');
   assert.equal(effortPolicy(anthropic, { thinkingLevel: 'off' }), 'none');
   assert.equal(effortPolicy({ ...anthropic, compat: {} }, { thinkingLevel: 'high' }), 'none');
+});
+
+test('Codex effort updates use the opt-in and effective level, independent of request auth', () => {
+  const codex = {
+    api: 'openai-codex-responses', provider: 'openai-codex', reasoning: true,
+    compat: { supportsMidConvoEffort: true },
+  };
+  assert.equal(effortPolicy(codex), 'unverified');
+  assert.equal(effortPolicy(codex, { thinkingLevel: 'high' }), 'responses-configuration-update');
+  assert.equal(effortPolicy(codex, { thinkingLevel: 'off' }), 'responses-configuration-update');
+  assert.equal(effortPolicy({ ...codex, reasoning: false }, { thinkingLevel: 'off' }), 'none');
+  assert.equal(effortPolicy({ ...codex, thinkingLevelMap: { off: null } }, { thinkingLevel: 'off' }), 'none');
+  assert.equal(effortPolicy({ ...codex, compat: {} }, { thinkingLevel: 'high' }), 'none');
 });

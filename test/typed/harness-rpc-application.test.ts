@@ -366,11 +366,8 @@ second = [{ type = 'injectHint', text = 'SECOND_FIXTURE_HINT' }]
         actionTypes: ["injectHint"], hasRepeat: false, observeOnly: false, muted: false, active: true },
     ], warnings: [{ scope: "global", id: "classified", code: "classifier_unconfigured" }],
   });
-  const stats = asRecord(await client.request("hooks.stats"));
-  assert.equal(validateMethodResult("hooks.stats", stats).ok, true);
-  assert.deepEqual(stats?.["rules"], []);
-  assert.deepEqual(asArray(stats?.["tools"]).map(row => asRecord(row)?.["category"]), ["shell", "file", "search", "codemode", "mcp", "other"]);
-  assert.equal(session.sessionManager.getLeafId(), leaf, "cold inspection and stats append nothing and do not wake the model");
+  await assert.rejects(client.request("hooks.stats"), (error: unknown) => error instanceof RpcFailure && error.code === "method_not_found");
+  assert.equal(session.sessionManager.getLeafId(), leaf, "cold inspection appends nothing and does not wake the model");
 
   await writeFile(project, "version = 2\n");
   await configLifecycleFor(api).refreshLeaves(session.extensionRunner.createContext());
@@ -630,9 +627,7 @@ function presetEntries(session: AgentSession): JsonObject[] {
 
 test("preset RPC apply/clear records the same branch state and tool selection as the session", { timeout: 20000 }, async (t) => {
   const fixture = await startApplication(t);
-  for (const method of ["hooks.current", "hooks.stats"]) {
-    await assert.rejects(fixture.client.request(method), (error: unknown) => error instanceof RpcFailure && error.code === "unavailable");
-  }
+  await assert.rejects(fixture.client.request("hooks.current"), (error: unknown) => error instanceof RpcFailure && error.code === "unavailable");
   const catalog = asRecord(await fixture.client.request("presets.catalog"));
   assert.ok(catalog);
   const presets = asArray(catalog["presets"]).map(asRecord);

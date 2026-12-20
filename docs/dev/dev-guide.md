@@ -87,7 +87,7 @@ npm run bench:inherited -- --calls 1000 --children 3 --mode rpc --repeats 1 --ou
 
 - 新增或调整 `harness.json` 字段：在 `src/harness-config.ts` 更新类型、`DEFAULT_HARNESS_CONFIG`、`GLOBAL_ONLY_FIELDS`（若仅限全局）与合并校验；同步更新 `config/harness.json` 与[Harness 参数配置](harness-configuration.md)。
 - 新增或修改 Harness RPC 方法：依次更新 `src/harness-rpc/contract.ts`、`src/harness-rpc/schema.ts`、对应 `src/harness-rpc/ports/*.ts` 与 `router.ts`；补齐 `schemas/fixtures/harness-rpc/` 夹具后运行 `npm run schema:rpc` 更新 `schemas/SHA256SUMS`，并同步[Harness RPC 线协议](harness-rpc-wire-spec.md)与[Harness RPC Schema](harness-rpc-schema.md)。
-- 新增 Hook 条件、动作或统计项：更新 `src/hooks/{config,when,extension,inspection,stats}.ts`，若涉及工具观察事实则检查 `src/tool-observation.ts`；在[Harness 参数配置](harness-configuration.md#hooks)与[接口契约](interface-contract.md#hooks-与配置刷新)同步行为。
+- 新增 Hook 条件或动作：更新 `src/hooks/{config,when,extension,inspection}.ts`，若涉及工具观察事实则检查 `src/tool-observation.ts`；在[Harness 参数配置](harness-configuration.md#hooks)与[接口契约](interface-contract.md#hooks-与配置刷新)同步行为。
 - 修改面向模型的提示词文本：编辑 `prompts/*.json` 并通过 `src/prompt-text.ts` 读取，同步[提示词资产](../../prompts/README.md)中的字段表，避免在业务代码中硬编码副本。
 - 新增格式升级迁移：保持生产模块只读当前规范格式，在 `scripts/` 新增显式离线脚本（默认 dry-run，`--apply` 才写入并生成恢复备份）并在 `package.json` 登记 `migrate:*` 命令。
 - 新增或重命名行为测试：在 `test/contracts.json` 关联对应的设计文档章节或缺陷证据，避免全量审计出现孤立测试。

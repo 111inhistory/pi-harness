@@ -59,10 +59,12 @@ import { harnessConfigFor, type HarnessConfig } from "../harness-config.ts";
 import {
   capabilityFailureResult,
   createCapabilityDiscovery,
+  type CapabilityDiagnosticStep,
   type CapabilityDiscoveryResult,
 } from "./agent.ts";
 import { promptString, promptStrings } from "../prompt-text.ts";
 
+import type { ModelUsageRecord } from '../model-usage.ts';
 import { captureInheritedContext } from "../inherited-context.ts";
 import { discoverSessionSkills } from "./skills.ts";
 import { capabilityPublicResult } from "./result.ts";
@@ -106,6 +108,7 @@ import {
 import { openInternalSession } from "./session.ts";
 import { CapabilityManager } from "./manager.ts";
 import { lazySchemasActive, matchesLazySchemaRef, parseLazySchemaRefs, planNoSchema } from "./lazy-schemas.ts";
+import { toolCallDiagnosticWriter, type DiagnosticWriter } from "../diagnostics.ts";
 
 const toolsPrompt = readToolsPrompt();
 const CAPABILITY_RULES_SECTION = 'capability-rules';
@@ -138,6 +141,25 @@ interface Activation {
   readonly active: ReadonlySet<string>;
 }
 
+type DiscoveryInvocation = { readonly toolCallId: string }
+  | { readonly seed: string; readonly deadline?: number; readonly canPublish?: () => boolean;
+      readonly diagnostic?: { readonly name: string; readonly write: DiagnosticWriter } };
+
+interface DiscoveryOutcome {
+  readonly result: CapabilityDiscoveryResult;
+  readonly previouslyActive: Set<string>;
+  readonly activation: Activation | undefined;
+  readonly published: boolean;
+  readonly config?: HarnessConfig | undefined;
+}
+
+/** One trace destination per discovery, resolved before asynchronous work begins. */
+interface DiscoveryTrace {
+  readonly write: DiagnosticWriter;
+  readonly trigger: { readonly kind: 'tool_call' } | { readonly kind: 'hook'; readonly name: string };
+  readonly toolCallId?: string;
+}
+
 type DiscoveryRecordWriter = Parameters<typeof appendDiscoveryRecord>[0];
 
 export interface CapabilityHookPort {
@@ -156,6 +178,8 @@ export interface CapabilityHookPort {
     /** A monotonic deadline, using the same performance clock as the caller. */
     readonly deadline?: number;
     readonly canPublish?: () => boolean;
+    /** Hook-owned trace destination; absent when Hook diagnostics are unavailable. */
+    readonly diagnostic?: { readonly name: string; readonly write: DiagnosticWriter };
   }): { readonly accepted: true; readonly done: Promise<'published' | 'empty' | 'failed' | 'cancelled'> }
     | { readonly accepted: false; readonly reason: 'suppressed' | 'cancelled' };
 }
@@ -477,12 +501,13 @@ export default function capabilityExtension(
     }
   });
 
-  const runDiscovery = async (
+  const discoverCapabilities = async (
     ctx: ExtensionContext,
     signal: AbortSignal,
     expectedEpoch: number,
-    invocation: { readonly toolCallId: string } | { readonly seed: string; readonly deadline?: number; readonly canPublish?: () => boolean },
-  ) => {
+    invocation: DiscoveryInvocation,
+    onStep: ((step: CapabilityDiagnosticStep) => void) | undefined,
+  ): Promise<DiscoveryOutcome> => {
     const deadline = 'deadline' in invocation ? invocation.deadline : undefined;
     const isCurrent = (): boolean => !closed && branchEpoch === expectedEpoch && !signal.aborted
       && (deadline === undefined || performance.now() < deadline);
@@ -500,14 +525,21 @@ export default function capabilityExtension(
       const lazyNames = lazyGroupMemberNames(pi, config, branch());
       const snapshot = captureInheritedContext(pi, ctx, toolCallId);
       const runService = { agentDir, projectTrusted: ctx.isProjectTrusted() };
+      // The retrieval session's model calls belong to this branch's totals. A
+      // replaced branch is a different session root, so a late retrieval never
+      // writes its cost there.
+      const recordUsage = (usage: readonly ModelUsageRecord[]): void => {
+        if (closed || branchEpoch !== expectedEpoch) return;
+        for (const record of usage) pi.appendUsage({ kind: 'capability', ...record });
+      };
       const engine = createCapabilityDiscovery({
         broker: createCapabilityBroker(createProviders(pi, runService, branch), config.capability.search),
-        openSession: (request) => openInternalSession(pi, runService, { cwd, modelRegistry, sessionManager }, request, snapshot, lazyNames),
+        openSession: (request) => openInternalSession(pi, runService, { cwd, modelRegistry, sessionManager }, request, snapshot, lazyNames, recordUsage),
         budget: config.capability.budget,
         noSelectionLimit: config.capability.noSelectionLimit,
       });
       const seed = 'seed' in invocation ? invocation.seed : undefined;
-      result = await engine.discover({ cwd, signal, seed });
+      result = await engine.discover({ cwd, signal, seed, ...(onStep === undefined ? {} : { onStep }) });
       if (!isCurrent()) return { result: cancelledBeforePublication(result), previouslyActive, activation, published };
       const currentBranch = branch();
       const access = createToolAccessView(pi, currentBranch);
@@ -552,6 +584,22 @@ export default function capabilityExtension(
     return { result, previouslyActive, activation, published, config };
   };
 
+  /** Settle one discovery, then append its single diagnostic trace line. */
+  const runDiscovery = async (
+    ctx: ExtensionContext,
+    signal: AbortSignal,
+    expectedEpoch: number,
+    invocation: DiscoveryInvocation,
+  ): Promise<DiscoveryOutcome> => {
+    const triggeredAt = new Date().toISOString();
+    const trace = discoveryTrace(ctx, invocation);
+    const steps: CapabilityDiagnosticStep[] = [];
+    const outcome = await discoverCapabilities(ctx, signal, expectedEpoch, invocation,
+      trace === undefined ? undefined : (step) => { steps.push(step); });
+    if (trace !== undefined) writeDiscoveryTrace(trace, triggeredAt, steps, outcome);
+    return outcome;
+  };
+
   const port: CapabilityHookPort = {
     branchEpoch: () => branchEpoch,
     snapshot(ctx) {
@@ -582,7 +630,8 @@ export default function capabilityExtension(
         const { result, published } = await manager.run([controller.signal, request.signal], signal =>
           runDiscovery(ctx, signal, request.branchEpoch, { seed: clipped.text,
             ...(request.deadline === undefined ? {} : { deadline: request.deadline }),
-            ...(request.canPublish === undefined ? {} : { canPublish: request.canPublish }) }));
+            ...(request.canPublish === undefined ? {} : { canPublish: request.canPublish }),
+            ...(request.diagnostic === undefined ? {} : { diagnostic: request.diagnostic }) }));
         if (result.endReason === 'cancelled') return 'cancelled';
         if (result.status === 'failed') return 'failed';
         return published ? 'published' : 'empty';
@@ -638,6 +687,32 @@ export default function capabilityExtension(
     },
   });
   return port;
+}
+
+/** Trace destination for one discovery; absent when no writer can be resolved. */
+function discoveryTrace(ctx: ExtensionContext, invocation: DiscoveryInvocation): DiscoveryTrace | undefined {
+  if ('toolCallId' in invocation) {
+    const write = toolCallDiagnosticWriter(ctx, invocation.toolCallId);
+    return write === undefined ? undefined : { write, trigger: { kind: 'tool_call' }, toolCallId: invocation.toolCallId };
+  }
+  const diagnostic = invocation.diagnostic;
+  return diagnostic === undefined ? undefined : { write: diagnostic.write, trigger: { kind: 'hook', name: diagnostic.name } };
+}
+
+/** One `capability.discovery` line per settled run, including its publication outcome. */
+function writeDiscoveryTrace(
+  trace: DiscoveryTrace,
+  triggeredAt: string,
+  steps: readonly CapabilityDiagnosticStep[],
+  outcome: DiscoveryOutcome,
+): void {
+  trace.write('capability.discovery', {
+    triggeredAt,
+    trigger: trace.trigger,
+    ...(trace.toolCallId === undefined ? {} : { toolCallId: trace.toolCallId }),
+    steps,
+    result: { ...outcome.result, published: outcome.published },
+  });
 }
 
 function backgroundDiscoveryDelta(

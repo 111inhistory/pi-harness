@@ -17,6 +17,7 @@ import type { Agent } from '@earendil-works/pi-agent-core';
 import type { Api, ImageContent, Model, TextContent } from "@earendil-works/pi-ai";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 
+import type { ModelUsageRecord } from '../model-usage.ts';
 import type { RoutedPreset } from './routing.ts';
 import type { CapabilityToolCatalog } from "../capability/scope.ts";
 import type { HarnessConfig } from "../harness-config.ts";
@@ -144,6 +145,21 @@ export interface NativeRoutingPort {
 export interface NativeToolDescriptor {
   readonly name: string;
   readonly sourceInfo?: { readonly source?: string | undefined } | undefined;
+}
+
+/**
+ * Attribution of a Job's own model usage to the session that started it.
+ *
+ * The child session is the only record of the calls it made, so a Job reports
+ * them here instead of leaving them out of the creator's cost totals.
+ */
+export interface NativeUsagePort {
+  /**
+   * Record `agentId`'s grouped child-session usage on the creator's session.
+   * Best effort: the creator's write fence decides whether it is stored, and a
+   * refusal never decides the Job.
+   */
+  record(agentId: string, usage: readonly ModelUsageRecord[]): void;
 }
 
 /** The parent session's tool catalog (transplantability of inherited tools). */
@@ -380,6 +396,7 @@ export interface NativeJobRunnerDeps {
   readonly models: NativeModelResolver;
   readonly routing: NativeRoutingPort;
   readonly tools: NativeToolCatalogProvider;
+  readonly usage: NativeUsagePort;
   /** Direct children and external shell tasks owned by the current execution. */
   readonly work: {
     hasPending(agentId: string): boolean;

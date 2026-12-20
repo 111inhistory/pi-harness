@@ -50,7 +50,19 @@ test('Shell predicates distinguish standalone verbs, literal text, and pipeline 
   const any = 'shellHasCommand(input.command, ["head", "sed"])';
   const evaluate = (source: string, command: string) => result(source, { shell: 'posix', input: { command } });
   assert.equal(evaluate(standalone, 'LANG="C" /usr/bin/head -n 5 < input.txt'), 'true');
+  for (const command of [
+    'cd project && head -n 5 "${file}"',
+    'head -n 5 file 2>&1 || printf "failed"',
+    'git diff | head -n 50; sed -n \'1,3p\' file',
+    'git diff | head -n 50\nhead file',
+  ]) assert.equal(evaluate(standalone, command), 'true', command);
   assert.equal(evaluate(standalone, 'git diff | head -n 50'), 'false');
+  assert.equal(evaluate(standalone, 'cd project && head -n 50 file | sort; printf done'), 'false');
+  assert.equal(evaluate(any, 'cd project && head -n 50 file | sort; printf done'), 'true');
+  assert.equal(evaluate(standalone, 'git diff |\n  head -n 50'), 'false');
+  assert.equal(evaluate(standalone, '"${verb}" file || printf failed'), 'unknown');
+  assert.equal(evaluate(standalone, 'head "$(choose_path)"'), 'unknown');
+  assert.equal(evaluate(standalone, 'if true; then head file; fi'), 'unknown');
   assert.equal(evaluate(any, 'git diff | head -n 50'), 'true');
   assert.equal(evaluate(standalone, 'head -n 3 | > capture'), 'false');
   assert.equal(evaluate(any, 'echo "head | sed"'), 'false');

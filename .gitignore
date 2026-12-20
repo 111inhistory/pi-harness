@@ -12,6 +12,7 @@ coverage/
 *.log
 .DS_Store
 .pi/
+/.agent/
 
 # Private routing inputs and outputs that contain original conversation text.
 /experiments/jev-routing/original_cases.json

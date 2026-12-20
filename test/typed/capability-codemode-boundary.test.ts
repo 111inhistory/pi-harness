@@ -218,20 +218,24 @@ test('Codemode owns accumulated model usage without mutating the producer', { ti
   // The injected registry owns this object; accumulation must not add into it.
   const producerUsage = {
     input: 2, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 3,
-    cost: { input: 0.002, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.003 },
+    reasoning: 1,
+    cost: { input: 0.002, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.003, totalFromProvider: true },
   };
   let classifications = 0;
   const modelRegistry = {
     getModelsOfType: (type: string) => type === 'classifier' ? [classifier] : [],
     getModelOfType: (type: string) => type === 'classifier' ? classifier : undefined,
-    classify: async () => {
+    classify: async (_model: unknown, _input: unknown, options: { sessionId: string }) => {
+      assert.equal(options.sessionId, 'fixture-session');
       classifications += 1;
       return { ...classifier, answers: { ready: { type: 'bool', probability: 1 } }, stopReason: 'stop',
-        timestamp: Date.now(), usage: producerUsage };
+        timestamp: Date.now(), usage: classifications === 1 ? producerUsage : {
+          ...producerUsage, reasoning: undefined, imageOutput: 1, cost: { ...producerUsage.cost, totalFromProvider: false },
+        } };
     },
   };
   const ctx = {
-    tools: [], sessionManager: { getBranch: () => [] }, modelRegistry,
+    tools: [], sessionManager: { getBranch: () => [], getSessionId: () => 'fixture-session' }, modelRegistry,
   } as unknown as ExtensionToolContext;
   const question = "{ state: {}, questions: { ready: { type: 'bool', instructions: 'Ready?', criteria: { true: 'yes', false: 'no' } } } }";
   const result = await definitions.get('codemode')!.execute('usage', { code: `
@@ -243,6 +247,9 @@ test('Codemode owns accumulated model usage without mutating the producer', { ti
   assert.equal(result.usage?.input, 4);
   assert.equal(result.usage?.totalTokens, 6);
   assert.equal(result.usage?.cost.total, 0.006);
+  assert.equal(result.usage?.cost.totalFromProvider, false);
+  assert.equal(result.usage?.reasoning, 1);
+  assert.equal(result.usage?.imageOutput, 1);
   assert.equal(producerUsage.input, 2, 'accumulation must not mutate the registry usage object');
   assert.equal(producerUsage.cost.total, 0.003);
 });
@@ -251,13 +258,13 @@ test('Codemode forwards image controls and rejects caller-supplied transport opt
   const { pi, definitions } = registrationFixture();
   installCapabilityCodemode(pi, () => () => true, () => () => true);
   const image = { provider: 'fake-provider', id: 'fake-image' };
-  const requests: { aspectRatio: string | undefined; size: string | undefined }[] = [];
+  const requests: { aspectRatio: string | undefined; size: string | undefined; sessionId: string | undefined }[] = [];
   const ctx = {
-    tools: [], sessionManager: { getBranch: () => [] },
+    tools: [], sessionManager: { getBranch: () => [], getSessionId: () => 'fixture-session' },
     modelRegistry: {
       getModelOfType: () => image,
-      async generateImages(_model: unknown, _context: unknown, options: { aspectRatio?: string; size?: string }) {
-        requests.push({ aspectRatio: options.aspectRatio, size: options.size });
+      async generateImages(_model: unknown, _context: unknown, options: { aspectRatio?: string; size?: string; sessionId?: string }) {
+        requests.push({ aspectRatio: options.aspectRatio, size: options.size, sessionId: options.sessionId });
         return { content: [], stopReason: 'stop' };
       },
     },
@@ -273,7 +280,7 @@ test('Codemode forwards image controls and rejects caller-supplied transport opt
     }
     throw new Error('Transport options were accepted');` }, undefined, undefined, ctx);
   assert.deepEqual(returnedValue(result), { rejected: true });
-  assert.deepEqual(requests, [{ aspectRatio: '16:9', size: '2K' }]);
+  assert.deepEqual(requests, [{ aspectRatio: '16:9', size: '2K', sessionId: 'fixture-session' }]);
 });
 
 const BIG_PARAMETER_GUIDANCE = `BIG_PARAMETER_GUIDANCE ${'describe the query in detail. '.repeat(40)}`;

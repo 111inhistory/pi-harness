@@ -7,7 +7,7 @@
  * compat; no provider is contacted and no wire format is reimplemented here.
  */
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -32,6 +32,7 @@ import { activateToolTargets } from '../../src/capability/tool-access.ts';
 import { providerSessionPolicy } from '../../src/provider-session.ts';
 import { appendPresetState, buildPresetSnapshot, PRESET_STATE_VERSION } from '../../src/preset/state.ts';
 import { CAPABILITY_DISCOVERY_RECORD } from '../../src/capability/discovery-record.ts';
+import { installHookSurface } from '../../src/hooks/extension.ts';
 import { waitFor } from '../../test-support/async.ts';
 
 type ToolResult = Extract<Message, { role: 'toolResult' }>;
@@ -58,6 +59,10 @@ interface Scenario {
   readonly manualExecutions: number;
   readonly capabilityResult: ToolResult;
   readonly discoveryRecordCount: number;
+  readonly traceText: string;
+  readonly capabilityEntryId: string;
+
+  readonly usageEntries: Array<{ readonly kind: string; readonly provider: string; readonly model: string; readonly totalTokens: number }>;
   readonly errors: unknown[];
 }
 
@@ -83,6 +88,12 @@ function assistant(
 
 function call(model: Model<Api>, id: string, name: string, arguments_: JsonObject): AssistantMessage {
   return assistant(model, [{ type: 'toolCall', id, name, arguments: arguments_ }], 'toolUse');
+}
+
+/** Usage the Capability retrieval attributed to this session's totals. */
+function capabilityUsage(session: AgentSession): Array<{ totalTokens: number }> {
+  return session.sessionManager.getEntries().flatMap(entry =>
+    entry.type === 'usage' && entry.kind === 'capability' ? [{ totalTokens: entry.usage.totalTokens }] : []);
 }
 
 function latestResult(messages: readonly AgentMessage[], name: string): ToolResult {
@@ -227,7 +238,7 @@ async function runScenario(api: 'openai-responses' | 'anthropic-messages', activ
     await resourceLoader.reload();
     assert.deepEqual(resourceLoader.getExtensions().errors, []);
 
-    const sessionManager = SessionManager.inMemory(cwd);
+    const sessionManager = SessionManager.create(cwd, path.join(cwd, 'sessions'));
     appendPresetState({
       appendEntry: (customType, data) => sessionManager.appendCustomEntry(customType, data),
     }, {
@@ -247,6 +258,14 @@ async function runScenario(api: 'openai-responses' | 'anthropic-messages', activ
     assert.deepEqual(activation.activated, ['manual_parent']);
     await session.prompt('Find reusable capabilities for this task.');
 
+    const capabilityEntry = session.sessionManager.getBranch().find((entry) =>
+      entry.type === 'message' && entry.message.role === 'assistant'
+      && entry.message.content.some((block) => block.type === 'toolCall' && block.id === 'parent-capability'));
+    assert.ok(capabilityEntry, 'the parent capability tool call is persisted in its assistant entry');
+    const sessionFile = session.sessionManager.getSessionFile();
+    assert.ok(sessionFile, 'the SDK session persists to disk, so diagnostics have a destination');
+    const traceText = await readFile(path.join(agentDir, 'stats', `${session.sessionManager.getSessionId()}.jsonl`), 'utf8');
+
     return {
       parentRequests,
       retrievalRequests,
@@ -258,6 +277,12 @@ async function runScenario(api: 'openai-responses' | 'anthropic-messages', activ
       discoveryRecordCount: session.sessionManager.getBranch().filter(
         entry => entry.type === 'custom' && entry.customType === CAPABILITY_DISCOVERY_RECORD,
       ).length,
+      traceText,
+      capabilityEntryId: capabilityEntry.id,
+
+      usageEntries: session.sessionManager.getEntries().flatMap(entry => entry.type === 'usage'
+        ? [{ kind: entry.kind, provider: entry.provider, model: entry.model, totalTokens: entry.usage.totalTokens }]
+        : []),
       errors,
     };
   } finally {
@@ -319,6 +344,59 @@ for (const api of ['openai-responses', 'anthropic-messages'] as const) {
     assert.equal(details?.status, 'ok');
     assert.equal(details?.endReason, 'finished');
 
+    // On-disk trace: one `capability.discovery` line keyed by the entry that
+    // owns the outer tool call, with the raw steps and the settled result.
+    const traceLines = scenario.traceText.trimEnd().split('\n');
+    assert.equal(traceLines.length, 1, 'one diagnostic line per settled discovery');
+    const trace = JSON.parse(traceLines[0]!) as { id: string; type: string; data: Record<string, unknown> };
+    assert.equal(trace.id, scenario.capabilityEntryId, 'the trace is keyed by the entry owning the outer capability tool call');
+    assert.equal(trace.type, 'capability.discovery');
+    assert.equal(typeof trace.data['triggeredAt'], 'string');
+    assert.ok(!Number.isNaN(Date.parse(String(trace.data['triggeredAt']))), 'triggeredAt is an ISO timestamp');
+    assert.deepEqual(trace.data['trigger'], { kind: 'tool_call' });
+    assert.equal(trace.data['toolCallId'], 'parent-capability');
+    interface TracedStep {
+      queries: string[]; refs: string[]; finish: boolean; feedback: ToolResult['content'];
+      result: { selection: { accepted: string[] }; searches: Array<{ query: string }> };
+    }
+    const tracedSteps = trace.data['steps'] as TracedStep[];
+    assert.equal(tracedSteps.length, 2, 'every capability_step submission is traced in call order');
+    assert.deepEqual([tracedSteps[0]!.queries, tracedSteps[0]!.refs, tracedSteps[0]!.finish], [['fixture_slides'], [], false]);
+    assert.deepEqual(tracedSteps[0]!.result.searches.map((search) => search.query), ['fixture_slides']);
+    assert.deepEqual([tracedSteps[1]!.queries, tracedSteps[1]!.refs, tracedSteps[1]!.finish], [[], ['tool://fixture_slides'], true]);
+    assert.deepEqual(tracedSteps[1]!.result.selection.accepted, ['tool://fixture_slides']);
+    // The diagnostic keeps the exact result blocks the internal agent returned,
+    // read back from the request the real retrieval model actually received;
+    // the typed details above stay diagnostic-only and are not model input.
+    const modelFeedback = (toolCallId: string): ToolResult['content'] | undefined => {
+      const message = scenario.retrievalRequests
+        .flatMap((request) => request.messages)
+        .find((candidate): candidate is ToolResult => candidate.role === 'toolResult' && candidate.toolCallId === toolCallId);
+      return message?.content;
+    };
+    assert.deepEqual(tracedSteps[0]!.feedback, modelFeedback('retrieval-search'),
+      'the traced search feedback is exactly the capability_step content the retrieval model received');
+    // The accepted finish terminates the internal run, so its result is never
+    // sent back; the diagnostic still retains the blocks that would have been.
+    assert.equal(modelFeedback('retrieval-finish'), undefined,
+      'a terminating capability_step result never reaches a later retrieval request');
+    assert.match(textOf({ content: tracedSteps[1]!.feedback }), /"endReason":"finished"/);
+    const tracedResult = trace.data['result'] as { status?: string; endReason?: string; published?: boolean };
+    assert.equal(tracedResult.status, 'ok');
+    assert.equal(tracedResult.endReason, 'finished');
+    assert.equal(tracedResult.published, true);
+
+    // The retrieval session is the only record of its own model calls; they are
+    // attributed to this branch once, and the inherited parent turns (already
+    // reported here) are not counted a second time.
+    assert.deepEqual(scenario.usageEntries, [{
+      kind: 'capability',
+      provider: 'faux',
+      model: 'capability-session-fixture',
+      // Every retrieval reply reports 1 input + 1 output token.
+      totalTokens: 2 * scenario.retrievalRequests.length,
+    }]);
+
     assert.deepEqual(providerSessionPolicy({
       api,
       compat: api === 'openai-responses'
@@ -361,7 +439,9 @@ for (const api of ['openai-responses', 'anthropic-messages'] as const) {
 }
 
 
-async function runCapabilityLifecycleCase(mode: 'navigate' | 'shutdown' | 'cancel' | 'background' | 'background-navigate' | 'background-revoke'): Promise<void> {
+async function runCapabilityLifecycleCase(
+  mode: 'navigate' | 'shutdown' | 'cancel' | 'abort' | 'background' | 'background-navigate' | 'background-revoke',
+): Promise<void> {
   const cwd = await mkdtemp(path.join(tmpdir(), 'pi-capability-lifecycle-'));
   const agentDir = path.join(cwd, 'agent');
   await mkdir(agentDir, { recursive: true });
@@ -492,6 +572,13 @@ async function runCapabilityLifecycleCase(mode: 'navigate' | 'shutdown' | 'cance
       assert.equal(session.sessionManager.getBranch().filter(entry =>
         entry.type === 'custom' && entry.customType === CAPABILITY_DISCOVERY_RECORD).length, mode === 'background' ? 1 : 0);
       assert.equal(parentCalls, mode === 'background' ? 1 : 0, 'publication does not wake Main');
+      if (mode === 'background-navigate') {
+        assert.deepEqual(capabilityUsage(session), [],
+          'a background retrieval that lost its branch records no cost on the new one');
+      } else {
+        assert.deepEqual(capabilityUsage(session), [{ totalTokens: 2 * retrievalCalls }],
+          'a background retrieval attributes its cost to the branch it served');
+      }
       return;
     }
     SessionManager.inMemory = (...args: Parameters<typeof originalInMemory>): SessionManager => {
@@ -499,11 +586,14 @@ async function runCapabilityLifecycleCase(mode: 'navigate' | 'shutdown' | 'cance
       childManagers.push(manager);
       return manager;
     };
-    const pending = tool.execute('lifecycle-capability', {}, undefined, undefined, context);
+    const caller = new AbortController();
+    const pending = tool.execute('lifecycle-capability', {}, mode === 'abort' ? caller.signal : undefined, undefined, context);
     await waitFor(() => retrievalCalls >= 2, { label: 'held retrieval model' });
     assert.equal(childManagers.length, 1, 'the real retrieval created one independent SessionManager (actual constructor identity)');
     const child = childManagers[0]!;
-    if (mode === 'navigate') {
+    if (mode === 'abort') {
+      caller.abort();
+    } else if (mode === 'navigate') {
       await session.navigateTree(anchor);
     } else if (mode === 'cancel') {
       const navigation = await session.navigateTree(anchor);
@@ -521,6 +611,15 @@ async function runCapabilityLifecycleCase(mode: 'navigate' | 'shutdown' | 'cance
     assert.equal(session.sessionManager.getBranch().filter((entry) =>
       entry.type === 'custom' && entry.customType === CAPABILITY_DISCOVERY_RECORD).length, 0,
     'the invalidated retrieval must not publish a discovery record on the new branch');
+    if (mode === 'abort') {
+      // Cancelling a run does not move the branch, so the model calls it already
+      // paid for still belong to this session's totals.
+      assert.deepEqual(capabilityUsage(session), [{ totalTokens: 2 * retrievalCalls }],
+        'a cancelled retrieval attributes the model calls it already spent');
+      return;
+    }
+    assert.deepEqual(capabilityUsage(session), [],
+      'a replaced or invalidated branch receives no cost from the abandoned retrieval');
 
     const parentBranch = session.sessionManager.getBranch().map((entry) => entry.id);
     child.appendMessage({ role: 'user', content: 'child-only append', timestamp: Date.now() + 2 });
@@ -552,6 +651,8 @@ async function runCapabilityLifecycleCase(mode: 'navigate' | 'shutdown' | 'cance
         'a successful or cancelled tree transition invalidates but does not dispose the Capability manager');
       assert.equal(session.sessionManager.getBranch().filter((entry) =>
         entry.type === 'custom' && entry.customType === CAPABILITY_DISCOVERY_RECORD).length, 1);
+      assert.deepEqual(capabilityUsage(session), [{ totalTokens: 2 * retrievalCalls }],
+        'the fresh retrieval attributes its own cost to the current branch');
     }
     if (mode !== 'shutdown') await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
   } finally {
@@ -574,6 +675,10 @@ test('SDK tree navigation vs shutdown: invalidate keeps retrieval usable; dispos
 test('cancelled SDK tree navigation uses invalidation, not disposal, and allows a fresh retrieval', { timeout: 30_000 }, async () => {
   await runCapabilityLifecycleCase('cancel');
 });
+
+test('caller cancellation keeps the retrieval cost it already spent', { timeout: 30_000 }, async () => {
+  await runCapabilityLifecycleCase('abort');
+});
 test('explicit Capability does not publish a tool activated after search', async () => {
   const scenario = await runScenario('openai-responses', true);
   assert.equal(scenario.capabilityResult.isError, false);
@@ -592,4 +697,133 @@ test('background Capability loses write authority when Main navigates to another
 
 test('background Capability checks final publication authority after its held retrieval', async () => {
   await runCapabilityLifecycleCase('background-revoke');
+});
+
+/**
+ * A Hook owns the diagnostic source and binds it to its trigger entry; the
+ * background Capability run only receives that writer. The trace must land on
+ * disk once, keyed by the Hook trigger, and name the Hook as its trigger.
+ */
+async function runBackgroundDiagnosticCase(): Promise<void> {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-capability-diagnostic-'));
+  const agentDir = path.join(cwd, 'agent');
+  await mkdir(agentDir, { recursive: true });
+  await writeFile(path.join(agentDir, 'hooks.toml'), `version = 1
+[hooks.fixture-hook]
+on = 'before_agent_start'
+actions = [{ type = 'discoverCapability' }]
+`);
+  const previousAgentDir = process.env['PI_CODING_AGENT_DIR'];
+  const previousSocketDir = process.env['PI_SUBAGENT_SOCKET_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  process.env['PI_SUBAGENT_SOCKET_DIR'] = path.join(cwd, 'uds');
+  let session: AgentSession | undefined;
+  try {
+    const faux = fauxProvider({ models: [{ id: 'capability-diagnostic-fixture', reasoning: true }] });
+    const runtime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
+    });
+    runtime.registerNativeProvider(faux.provider);
+    runtime.getAuth = async () => ({ auth: { apiKey: 'offline-fixture' }, env: {} });
+    runtime.hasConfiguredAuth = () => true;
+    const model = {
+      ...faux.models[0]!, api: 'openai-responses',
+      compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
+    } as Model<Api>;
+
+    let retrievalCalls = 0;
+    runtime.streamSimple = (_requestModel, context) => {
+      const stream = new AssistantMessageEventStream();
+      if (!toolNames(context.messages).includes(CAPABILITY_STEP_TOOL_NAME)) {
+        const reply = assistant(model, [{ type: 'text', text: 'parent done' }], 'stop');
+        stream.push({ type: 'done', reason: 'stop', message: reply });
+        stream.end();
+        return stream;
+      }
+      retrievalCalls += 1;
+      const reply = retrievalCalls === 1
+        ? call(model, 'diagnostic-search', CAPABILITY_STEP_TOOL_NAME, { queries: ['fixture_slides'] })
+        : call(model, 'diagnostic-finish', CAPABILITY_STEP_TOOL_NAME, { refs: ['tool://fixture_slides'], finish: true });
+      stream.push({ type: 'done', reason: reply.stopReason as 'toolUse' | 'stop', message: reply });
+      stream.end();
+      return stream;
+    };
+
+    const settingsManager = SettingsManager.inMemory({
+      packages: [], extensions: [], retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: 'off',
+    });
+    let done: Promise<unknown> | undefined;
+    const loader = new DefaultResourceLoader({
+      cwd, agentDir, settingsManager,
+      noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
+      extensionFactories: [{
+        name: 'capability-diagnostic-tools',
+        factory(pi) {
+          const hookPort = capabilityExtension(pi);
+          installHookSurface(pi, { ...hookPort, discover(ctx, request) {
+            const discovery = hookPort.discover(ctx, request);
+            if (discovery.accepted) done = discovery.done;
+            return discovery;
+          } });
+          pi.registerTool({
+            name: 'fixture_slides', label: 'Fixture slides', description: 'A selectable local fixture capability.',
+            parameters: { type: 'object', properties: {} }, defaultActive: false,
+            async execute() { return { content: [{ type: 'text' as const, text: 'FIXTURE_EXECUTED' }], details: {} }; },
+          });
+        },
+      }],
+    });
+    await loader.reload();
+    assert.deepEqual(loader.getExtensions().errors, []);
+    session = (await createAgentSession({
+      cwd, agentDir, modelRuntime: runtime, model, settingsManager, resourceLoader: loader,
+      sessionManager: SessionManager.create(cwd, path.join(cwd, 'sessions')),
+    })).session;
+    const errors: unknown[] = [];
+    await session.bindExtensions({ onError: (error) => errors.push(error) });
+    assert.deepEqual(errors, []);
+
+    await session.prompt('hook trigger');
+    assert.ok(done, 'the Hook discovery request is accepted');
+    assert.equal(await done, 'published');
+    assert.deepEqual(errors, []);
+    assert.equal(session.getActiveToolNames().includes('fixture_slides'), true);
+
+    const traceLines = (await readFile(path.join(agentDir, 'stats', `${session.sessionManager.getSessionId()}.jsonl`), 'utf8'))
+      .trimEnd().split('\n');
+    assert.equal(traceLines.length, 2, 'the Hook decision and discovery each write one line');
+    const traces = traceLines.map(line => JSON.parse(line) as { id: string; type: string; data: Record<string, unknown> });
+    const hook = traces.find(record => /^hook\.fixture-hook\.[a-f0-9]{8}$/.test(record.type));
+    const trace = traces.find(record => record.type === 'capability.discovery');
+    const trigger = session.sessionManager.getBranch().find(entry => entry.type === 'message' && entry.message.role === 'user');
+    assert.ok(hook && trace && trigger);
+    assert.equal(hook.id, trigger.id);
+    assert.equal(trace.id, trigger.id);
+    assert.deepEqual(hook.data['decisions'], [{ action: 'discoverCapability', outcome: 'accepted' }]);
+    assert.deepEqual(trace.data['trigger'], { kind: 'hook', name: 'fixture-hook' });
+    assert.equal(trace.data['toolCallId'], undefined, 'a Hook run has no manual tool call id');
+    const tracedSteps = trace.data['steps'] as Array<{ queries: string[]; refs: string[]; finish: boolean }>;
+    assert.deepEqual(tracedSteps.map((step) => [step.queries, step.refs, step.finish]), [
+      [['fixture_slides'], [], false],
+      [[], ['tool://fixture_slides'], true],
+    ]);
+    const tracedResult = trace.data['result'] as { status?: string; endReason?: string; published?: boolean };
+    assert.equal(tracedResult.status, 'ok');
+    assert.equal(tracedResult.endReason, 'finished');
+    assert.equal(tracedResult.published, true);
+  } finally {
+    try {
+      await session?.dispose();
+    } finally {
+      if (previousAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+      else process.env['PI_CODING_AGENT_DIR'] = previousAgentDir;
+      if (previousSocketDir === undefined) delete process.env['PI_SUBAGENT_SOCKET_DIR'];
+      else process.env['PI_SUBAGENT_SOCKET_DIR'] = previousSocketDir;
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+}
+
+test('a Hook and its background discovery write separate diagnostics for the same SDK entry', { timeout: 30_000 }, async () => {
+  await runBackgroundDiagnosticCase();
 });

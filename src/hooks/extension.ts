@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import { getAgentDir, SettingsManager, type ExtensionAPI, type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { CapabilityHookPort } from '../capability/extension.ts';
+import type { ToolWriteChange } from '../capability/tool-access.ts';
 import { runClassifier } from '../classifier-client.ts';
 import { harnessConfigFor } from '../harness-config.ts';
 import { configLifecycleFor, createSyncSlotToken } from '../config-lifecycle.ts';
+import { diagnosticSource, type DiagnosticWriter } from '../diagnostics.ts';
 import { PRESET_STATE_COMMITTED, PRESET_STATE_RECORD, restorePresetSnapshot } from '../preset/state.ts';
 import { applySystemPromptSections } from '../request-instructions.ts';
 import { clipText } from '../text-output.ts';
@@ -14,7 +16,6 @@ import { exposeHookInspection, inspectHooks, type HookOverrideResult } from './i
 import { applyHookOverride, HOOK_OVERRIDE_RECORD, restoreHookOverrides, type HookOverride } from './override.ts';
 import { buildHookClassifierSlice, type HookClassifierSubject, type HookClassifierSources, type HookClassifierToolFact } from './projection.ts';
 import { HOOK_HINT_MESSAGE, HOOK_REPEAT_RECORD, readHintReceipts, restoreRepeat, type HookReceipt } from './repeat.ts';
-import { emitHookStat, toolCategory, type HookOutcome, type HookStatsBinding } from './stats.ts';
 import { compileWhen, evaluateWhen, type CompiledWhen, type WhenContext } from './when.ts';
 
 const MAX_HINT_BYTES = 8192;
@@ -30,6 +31,21 @@ interface MatchedRule {
   readonly seed: string;
   readonly classification?: { readonly subject: HookClassifierSubject; readonly sources: HookClassifierSources };
   readonly deferred?: DeferredCommit;
+  readonly diagnostic?: HookDiagnostic;
+}
+interface HookDiagnostic {
+  readonly write: DiagnosticWriter;
+  readonly triggeredAt: string;
+  readonly toolCallId?: string;
+  readonly decisions: Record<string, unknown>[];
+}
+
+function writeHookDiagnostic(hit: MatchedRule, outcome: string): void {
+  const { rule, diagnostic } = hit;
+  diagnostic?.write(`hook.${rule.id}.${rule.key.slice(rule.id.length + 1, rule.id.length + 9)}`, {
+    triggeredAt: diagnostic.triggeredAt, event: rule.rule.on, outcome, decisions: diagnostic.decisions,
+    ...(diagnostic.toolCallId === undefined ? {} : { toolCallId: diagnostic.toolCallId }),
+  });
 }
 interface Hint { readonly text: string; readonly display: boolean }
 interface HintBatch {
@@ -37,7 +53,6 @@ interface HintBatch {
   readonly receipts: readonly HookReceipt[];
   readonly discoveryRuns: readonly Promise<unknown>[];
   readonly acceptedRules: ReadonlySet<string>;
-  readonly hintRules: ReadonlySet<string>;
 }
 
 interface DeferredCommit {
@@ -74,7 +89,8 @@ function recoverTurn(branch: readonly SessionEntry[]): Counters | undefined {
   return turn;
 }
 
-function observationResult(observation: ToolObservation, truncated = observationTruncated(observation)): NonNullable<WhenContext['result']> {
+function observationResult(observation: ToolObservation): NonNullable<WhenContext['result']> {
+  const truncated = observationTruncated(observation);
   let chars = 0;
   let textParts = 0;
   const parts: string[] = [];
@@ -139,7 +155,7 @@ const HOOK_SLOT = createSyncSlotToken({
 });
 
 /** The Main adapter owns rule state; the narrow Capability port owns execution and publication. */
-export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookPort, stats?: HookStatsBinding): void {
+export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookPort): void {
   const configFor = harnessConfigFor(pi);
   const lifecycle = configLifecycleFor(pi);
   const layers = lifecycle.bindSyncSlot(HOOK_SLOT, ({ value }) => {
@@ -149,7 +165,6 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
   let closed = false;
   exposeHookInspection(pi, {
     current: ctx => closed ? undefined : inspectHooks(ctx, () => layers.read(ctx).value, configFor(ctx).classifier.models.length > 0),
-    stats: () => stats?.snapshot(),
     override: changeOverride,
   });
   let eligible = new Map<string, { readonly key: string; readonly token: symbol }>();
@@ -181,6 +196,50 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
     producingModel?: NonNullable<WhenContext['model']>;
   } | undefined;
 
+  type PendingSource = NonNullable<ReturnType<typeof diagnosticSource>>;
+  let diagnosticCursor: string | null = null;
+  let startDiagnostic: { source: PendingSource; customType?: string } | undefined;
+  const resultDiagnostics = new Map<string, PendingSource>();
+
+  function discardDiagnosticSources(): void {
+    startDiagnostic?.source.discard();
+    startDiagnostic = undefined;
+    for (const source of resultDiagnostics.values()) source.discard();
+    resultDiagnostics.clear();
+  }
+
+  function newDiagnosticSource(ctx: ExtensionContext) {
+    if (startDiagnostic === undefined && resultDiagnostics.size === 0) diagnosticCursor = ctx.sessionManager.getLeafId();
+    return diagnosticSource(ctx);
+  }
+
+  function bindDiagnosticSources(ctx: ExtensionContext): void {
+    if (startDiagnostic === undefined && resultDiagnostics.size === 0) return;
+    const manager = ctx.sessionManager;
+    const leaf = manager.getLeafId();
+    let startId: string | undefined;
+    // Pi dispatches message_end before persisting it. At turn_end the original
+    // entries are available, including the outer result of any nested calls.
+    for (let id = leaf; id !== null && id !== diagnosticCursor;) {
+      const entry = manager.getEntry(id);
+      if (entry === undefined) break;
+      if (entry.type === 'message' && entry.message.role === 'toolResult') {
+        resultDiagnostics.get(entry.message.toolCallId)?.bind(id);
+        resultDiagnostics.delete(entry.message.toolCallId);
+      } else if (startDiagnostic !== undefined && (startDiagnostic.customType === undefined
+        ? entry.type === 'message' && entry.message.role === 'user'
+        : entry.type === 'custom_message' && entry.customType === startDiagnostic.customType)) {
+        startId = id;
+      }
+      id = entry.parentId;
+    }
+    diagnosticCursor = leaf;
+    if (startId !== undefined) {
+      startDiagnostic?.source.bind(startId);
+      startDiagnostic = undefined;
+    }
+  }
+
   function updateEligibility(value: ReturnType<typeof readHookLayers>, preset: HookRules, muted: ReadonlySet<string>) {
     const merged = mergeHookLayers(value.global.rules, preset, value.project.rules);
     const next = new Map<string, { readonly key: string; readonly token: symbol }>();
@@ -195,8 +254,8 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
   }
 
   const canCommit = (rule: EffectiveRule): boolean => branchState?.scopeCurrent() === true && eligible.get(rule.id)?.token === rule.token;
-  const recordOutcome = (id: string, outcome: HookOutcome) => emitHookStat(stats?.capture(), { type: 'hook', id, outcome });
   const invalidateBranch = (): void => {
+    discardDiagnosticSources();
     eligible.clear();
     branchState = undefined;
     turnState = undefined;
@@ -234,9 +293,11 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
     else { branchState = undefined; eligible.clear(); }
   }
 
+  pi.on('turn_end', (_event, ctx) => { bindDiagnosticSources(ctx); });
   pi.on('agent_settled', (_event, ctx) => {
+    bindDiagnosticSources(ctx);
+    discardDiagnosticSources();
     if (turnState !== undefined) advanceBranch(ctx, true);
-    for (const id of turnState?.passiveHints.keys() ?? []) recordOutcome(id, 'stale');
     turnState = undefined;
     for (const task of running.values()) if (task.requiresTurn) task.controller.abort();
   });
@@ -267,18 +328,14 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
   }
 
   pi.registerCommand('hooks', {
-    description: 'Inspect Hook statistics or mute Hooks on this branch',
+    description: 'Manage Hook mutes on this branch',
     handler: async (args, ctx) => {
       const [op, id, ...extra] = args.trim().split(/\s+/);
-      if (op === 'stats' && id === undefined) {
-        ctx.ui.notify(stats?.render() ?? 'Hook Stats are unavailable for this session.', 'info');
-        return;
-      }
       let delta: HookOverride;
       if (op === 'reset' && id === undefined) delta = { version: 1, op };
       else if ((op === 'mute' || op === 'unmute') && isHookId(id) && extra.length === 0) delta = { version: 1, op, id };
       else {
-        ctx.ui.notify('Usage: /hooks stats | mute ID | unmute ID | reset', 'info');
+        ctx.ui.notify('Usage: /hooks mute ID | unmute ID | reset', 'info');
         return;
       }
       const result = changeOverride(ctx, delta);
@@ -392,44 +449,33 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
   function runBatch(hits: Iterable<MatchedRule>, ctx: ExtensionContext, canDeliverHint: () => boolean): HintBatch {
     const discoveryRuns: Promise<unknown>[] = [];
     const acceptedRules = new Set<string>();
-    const hintRules = new Set<string>();
-    if (branchState === undefined) return { hints: [], receipts: [], discoveryRuns, acceptedRules, hintRules };
+    if (branchState === undefined) return { hints: [], receipts: [], discoveryRuns, acceptedRules };
     const branch = branchState;
     const turn = turnState;
     const userTurn = branch.userTurn + Number(turn?.awaitingStartUser === true);
     const hints = new Map<string, Hint>();
     const receipts = new Map<string, HookReceipt>();
     let hintBytes = 0;
-    for (const { rule: effective, seed, deferred } of [...hits].sort((a, b) => a.rule.id < b.rule.id ? -1 : a.rule.id > b.rule.id ? 1 : 0)) {
+    for (const hit of [...hits].sort((a, b) => a.rule.id < b.rule.id ? -1 : a.rule.id > b.rule.id ? 1 : 0)) {
+      const { rule: effective, seed, deferred, diagnostic } = hit;
+      const finish = (outcome: string): void => { if (deferred === undefined) writeHookDiagnostic(hit, outcome); };
       const signal = deferred?.signal ?? ctx.signal;
       const epoch = deferred?.branchEpoch ?? capability.branchEpoch();
       const { rule, key } = effective;
       if (rule.classify !== undefined && deferred === undefined) continue;
       if (rule.actions[0]?.type === 'injectSection') continue;
-      if (deferred === undefined) recordOutcome(effective.id, 'matched');
-      if (!canCommit(effective) || epoch !== capability.branchEpoch()) {
-        recordOutcome(effective.id, 'stale');
-        continue;
-      }
-      if (deferred !== undefined && performance.now() >= deferred.deadline) {
-        recordOutcome(effective.id, 'timeout');
-        continue;
-      }
+      if (!canCommit(effective) || epoch !== capability.branchEpoch()) { finish('stale'); continue; }
+      if (deferred !== undefined && performance.now() >= deferred.deadline) continue;
       if (!deferred?.repeatAlreadyAccepted && !branch.repeat.allows(key, userTurn, turn?.pendingHints.get(key))) {
-        recordOutcome(effective.id, 'suppressed');
+        finish('repeat_blocked');
         continue;
       }
       const timeoutMs = Math.min(120_000, configFor(ctx).hooks.timeoutMs, rule.timeoutMs ?? Infinity);
       const deadline = deferred?.deadline ?? performance.now() + timeoutMs;
       let actionAccepted = false;
       let receiptRecorded = false;
-      let failed = false;
       const accept = (kind: 'hint' | 'action'): void => {
-        if (kind === 'hint' && !deferred?.repeatAlreadyAccepted) hintRules.add(effective.id);
-        if (kind === 'action' && !acceptedRules.has(key)) {
-          acceptedRules.add(key);
-          recordOutcome(effective.id, 'committed');
-        }
+        if (kind === 'action') acceptedRules.add(key);
         if (rule.repeat === undefined || deferred?.repeatAlreadyAccepted) return;
         if (receiptRecorded) return;
         const receipt = { key, turn: userTurn };
@@ -445,39 +491,54 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
         receiptRecorded = true;
         receipts.delete(key);
       };
+      let outcome = 'decided';
       for (const action of deferred?.actions ?? rule.actions) {
         if (performance.now() >= deadline || signal?.aborted || branchState !== branch || (deferred === undefined && turnState !== turn)
-          || capability.branchEpoch() !== epoch) break;
+          || capability.branchEpoch() !== epoch) {
+          outcome = performance.now() >= deadline ? 'timeout' : 'cancelled';
+          break;
+        }
+        let decision = 'skipped';
+        let changed: readonly ToolWriteChange[] | undefined;
         try {
           if (action.type === 'injectHint') {
-            if (!canDeliverHint()) continue;
+            if (!canDeliverHint()) { decision = 'no_delivery'; continue; }
             const existing = hints.get(action.text);
             if (existing !== undefined) {
-              if (action.display === true && !existing.display) hints.set(action.text, { ...existing, display: true });
+              if (action.display !== false && !existing.display) hints.set(action.text, { ...existing, display: true });
+              decision = 'coalesced';
               accept('hint');
               continue;
             }
             const size = Buffer.byteLength(action.text, 'utf8') + (hints.size ? 2 : 0);
-            if (hintBytes + size > MAX_HINT_BYTES) continue;
-            hints.set(action.text, { text: action.text, display: action.display === true });
+            if (hintBytes + size > MAX_HINT_BYTES) { decision = 'hint_limit'; continue; }
+            hints.set(action.text, { text: action.text, display: action.display !== false });
             hintBytes += size;
+            decision = 'prepared';
             accept('hint');
           } else if (action.type === 'activate') {
-            const outcome = capability.activate(ctx, { branchEpoch: epoch, targets: action.targets });
-            if (outcome?.changed.length) accept('action');
+            const activation = capability.activate(ctx, { branchEpoch: epoch, targets: action.targets });
+            changed = activation?.changed;
+            if (activation?.changed.length) { decision = 'activated'; accept('action'); }
+            else if (activation !== undefined) decision = 'unchanged';
           } else if (action.type === 'discoverCapability') {
             const remaining = Math.ceil(deadline - performance.now());
             if (remaining > 0) {
-              if (deferred === undefined && (running.size >= MAX_ASYNC_HOOKS || running.has(effective.id))) continue;
+              if (deferred === undefined && (running.size >= MAX_ASYNC_HOOKS || running.has(effective.id))) {
+                decision = 'concurrency_limit';
+                continue;
+              }
               const controller = new AbortController();
               const discovery = capability.discover(ctx, {
                 branchEpoch: epoch, deadline, seed: action.hint === undefined ? seed : `${seed}\n\n${action.hint}`,
+                ...(diagnostic === undefined ? {} : { diagnostic: { name: effective.id, write: diagnostic.write } }),
                 canPublish: () => canCommit(effective),
                 signal: deferred === undefined
                   ? AbortSignal.any([controller.signal, AbortSignal.timeout(remaining)])
                   : AbortSignal.any([controller.signal, AbortSignal.timeout(remaining), deferred.signal]),
               });
-              if (!discovery.accepted) continue;
+              if (!discovery.accepted) { decision = discovery.reason; continue; }
+              decision = 'accepted';
               if (deferred === undefined) running.set(effective.id, { controller, requiresTurn: false });
               const finished = discovery.done.catch(error => {
                 if (capability.branchEpoch() === epoch) ctx.ui.notify(`Hooks: ${effective.id}: ${error instanceof Error ? error.message : String(error)}`, 'error');
@@ -485,23 +546,22 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
               discoveryRuns.push(finished);
               try { accept('action'); }
               catch (error) { controller.abort(); throw error; }
-            }
+            } else decision = 'timeout';
           }
         } catch (error) {
-          failed = true;
-          recordOutcome(effective.id, 'failed');
+          decision = 'failed';
           ctx.ui.notify(`Hooks: ${effective.id}: ${error instanceof Error ? error.message : String(error)}`, 'error');
           if (actionAccepted && !receiptRecorded) {
             receipts.delete(key);
             break;
           }
+        } finally {
+          diagnostic?.decisions.push({ action: action.type, outcome: decision, ...(changed === undefined ? {} : { changed }) });
         }
       }
-      if (!failed && !acceptedRules.has(key) && !hintRules.has(effective.id) && !deferred?.repeatAlreadyAccepted) {
-        recordOutcome(effective.id, (deferred?.actions ?? rule.actions).length === 0 ? 'observed' : 'suppressed');
-      }
+      finish(outcome);
     }
-    return { hints: [...hints.values()], receipts: [...receipts.values()], discoveryRuns, acceptedRules, hintRules };
+    return { hints: [...hints.values()], receipts: [...receipts.values()], discoveryRuns, acceptedRules };
   }
 
   function hintMessage({ hints, receipts }: HintBatch, ctx: ExtensionContext) {
@@ -521,14 +581,11 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
     const { id, key, rule } = hit.rule;
     const classify = rule.classify;
     if (branch === undefined || turn === undefined || classify === undefined || hit.classification === undefined) return;
-    const sink = stats?.capture();
-    const report = (outcome: HookOutcome) => emitHookStat(sink, { type: 'hook', id, outcome });
-    report('matched');
-    if (!canCommit(hit.rule)) { report('stale'); return; }
+    if (!canCommit(hit.rule)) { writeHookDiagnostic(hit, 'stale'); return; }
     if (ctx.signal?.aborted || running.size >= MAX_ASYNC_HOOKS || running.has(id) || turn.passiveHints.has(id)
-        || turn.attempts >= MAX_TURN_ATTEMPTS) { report('suppressed'); return; }
+        || turn.attempts >= MAX_TURN_ATTEMPTS) { writeHookDiagnostic(hit, 'suppressed'); return; }
     const userTurn = branch.userTurn + Number(turn.awaitingStartUser);
-    if (!branch.repeat.allows(key, userTurn, turn.pendingHints.get(key))) { report('suppressed'); return; }
+    if (!branch.repeat.allows(key, userTurn, turn.pendingHints.get(key))) { writeHookDiagnostic(hit, 'repeat_blocked'); return; }
 
     const config = configFor(ctx);
     const duration = Math.min(120_000, config.hooks.timeoutMs, rule.timeoutMs ?? Infinity);
@@ -543,6 +600,12 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
     timeout.unref();
 
     const { subject, sources } = hit.classification;
+    let diagnosticOutcome: string | undefined = 'failed';
+    const finishDiagnostic = (): void => {
+      if (diagnosticOutcome === undefined) return;
+      writeHookDiagnostic(hit, diagnosticOutcome);
+      diagnosticOutcome = undefined;
+    };
     const run = async (): Promise<void> => {
       const state = buildHookClassifierSlice(subject, classify.include, {
         ...sources,
@@ -561,42 +624,44 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
         debitAttempt() {
           if (turnState !== turn || turn.attempts >= MAX_TURN_ATTEMPTS || performance.now() >= deadline) throw ATTEMPT_REFUSED;
           turn.attempts += 1;
-          emitHookStat(sink, { type: 'classifier-start' });
         },
-        ...(sink === undefined ? {} : { onAttempt: attempt => emitHookStat(sink, {
-          type: 'classifier-result', outcome: attempt.outcome, durationMs: attempt.durationMs,
-          ...(attempt.usage === undefined ? {} : { inputTokens: attempt.usage.input, outputTokens: attempt.usage.output }),
-        }) }),
       });
-      if (performance.now() >= deadline) { report('timeout'); return; }
-      if (signal.aborted || capability.branchEpoch() !== branchEpoch) { report('stale'); return; }
-      if (outcome.outcome !== 'answered') { report('failed'); return; }
+      hit.diagnostic?.decisions.push({ classifier: outcome.outcome,
+        ...(outcome.outcome === 'answered' ? { model: outcome.model, answers: outcome.result.answers } : {}) });
+      if (performance.now() >= deadline) { diagnosticOutcome = 'timeout'; return; }
+      if (signal.aborted || capability.branchEpoch() !== branchEpoch) { diagnosticOutcome = 'cancelled'; return; }
+      if (outcome.outcome !== 'answered') { diagnosticOutcome = outcome.outcome; return; }
       const actions = classifiedActions(rule, outcome.result.answers);
-      if (actions === undefined) { report('failed'); return; }
-      if (actions.length === 0) { report('observed'); return; }
-      if (!canCommit(hit.rule) || !bindBranch(ctx, 'commit') || !canCommit(hit.rule)) { report('stale'); return; }
+      if (actions === undefined) { diagnosticOutcome = 'invalid_answer'; return; }
+      if (actions.length === 0) { diagnosticOutcome = 'no_action'; return; }
+      if (!canCommit(hit.rule) || !bindBranch(ctx, 'commit') || !canCommit(hit.rule)) { diagnosticOutcome = 'stale'; return; }
       const next = (actions: readonly HookAction[], repeatAlreadyAccepted = false): MatchedRule => ({
         rule: hit.rule, seed: hit.seed,
         deferred: { actions, deadline, signal, branchEpoch, ...(repeatAlreadyAccepted ? { repeatAlreadyAccepted: true } : {}) },
       });
       const hints = actions.filter(action => action.type === 'injectHint');
       const branchActions = actions.filter(action => action.type === 'activate' || action.type === 'discoverCapability');
-      const commits = branchActions.length > 0 ? runBatch([next(branchActions)], ctx, () => false) : undefined;
+      const commits = branchActions.length > 0 ? runBatch([{
+        ...next(branchActions), ...(hit.diagnostic === undefined ? {} : { diagnostic: hit.diagnostic }),
+      }], ctx, () => false) : undefined;
       if (hints.length > 0 && turnState === turn && turn.compactions === compactions) {
         turn.passiveHints.set(id, next(hints, commits?.acceptedRules.has(key)));
-      } else if (hints.length > 0 && commits === undefined) {
-        report('stale');
+        hit.diagnostic?.decisions.push({ action: 'injectHint', outcome: 'queued', count: hints.length });
+      } else if (hints.length > 0) {
+        hit.diagnostic?.decisions.push({ action: 'injectHint', outcome: 'stale', count: hints.length });
       }
+      diagnosticOutcome = 'decided';
+      finishDiagnostic();
       if (commits !== undefined) await Promise.allSettled(commits.discoveryRuns);
     };
     void run().catch(error => {
-      if (performance.now() >= deadline) report('timeout');
-      else if (signal.aborted || capability.branchEpoch() !== branchEpoch || turnState !== turn) report('stale');
-      else report(error === ATTEMPT_REFUSED ? 'suppressed' : 'failed');
+      diagnosticOutcome = performance.now() >= deadline ? 'timeout' : signal.aborted ? 'cancelled'
+        : error === ATTEMPT_REFUSED ? 'attempt_refused' : 'failed';
       if (error !== ATTEMPT_REFUSED && !signal.aborted && capability.branchEpoch() === branchEpoch) {
         ctx.ui.notify(`Hooks: ${id}: classifier failed.`, 'warning');
       }
     }).finally(() => {
+      finishDiagnostic();
       clearTimeout(timeout);
       running.delete(id);
     });
@@ -604,7 +669,6 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
 
   const acceptHintHandoff = (batch: HintBatch): void => {
     if (turnState === undefined) return;
-    for (const id of batch.hintRules) recordOutcome(id, 'committed');
     for (const receipt of batch.receipts) {
       const pending = turnState.pendingHints.get(receipt.key);
       if (pending === undefined) turnState.pendingHints.set(receipt.key, [receipt]);
@@ -613,26 +677,34 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
   };
 
   pi.on('before_agent_start', (event, ctx) => {
+    const triggeredAt = new Date().toISOString();
     startTurn(ctx, event.messageType);
     const target = event.systemPromptOptions.sections ??= {};
     const sections: Record<string, string> = {};
     let sectionBytes = 0;
     const prompt = event.messageType === 'user' ? event.prompt : undefined;
-    const hits = matches('before_agent_start', prompt === undefined ? {} : { prompt }, ctx, prompt ?? '');
-    if (!event.systemPromptOptions.customPrompt) {
-      for (const { rule } of hits) {
-        const section = rule.rule.actions[0];
-        if (section?.type !== 'injectSection') continue;
-        recordOutcome(rule.id, 'matched');
-        const bytes = Buffer.byteLength(section.text, 'utf8');
-        if (sectionBytes + bytes > MAX_HINT_BYTES) { recordOutcome(rule.id, 'suppressed'); continue; }
-        sections[`hook-${rule.id}`] = section.text;
-        sectionBytes += bytes;
-        recordOutcome(rule.id, 'committed');
-      }
+    let hits = matches('before_agent_start', prompt === undefined ? {} : { prompt }, ctx, prompt ?? '');
+    const source = hits.length === 0 ? undefined : newDiagnosticSource(ctx);
+    if (source !== undefined) {
+      startDiagnostic = { source, ...(event.messageType === 'custom' ? { customType: event.message.customType } : {}) };
+      hits = hits.map(hit => ({ ...hit, diagnostic: { write: source.write, triggeredAt, decisions: [] } }));
+    }
+    for (const hit of hits) {
+      const section = hit.rule.rule.actions[0];
+      if (section?.type !== 'injectSection') continue;
+      const bytes = Buffer.byteLength(section.text, 'utf8');
+      if (event.systemPromptOptions.customPrompt) { writeHookDiagnostic(hit, 'custom_prompt'); continue; }
+      if (sectionBytes + bytes > MAX_HINT_BYTES) { writeHookDiagnostic(hit, 'section_limit'); continue; }
+      sections[`hook-${hit.rule.id}`] = section.text;
+      sectionBytes += bytes;
+      hit.diagnostic?.decisions.push({ action: 'injectSection', outcome: 'applied' });
+      writeHookDiagnostic(hit, 'decided');
     }
     applySystemPromptSections(target, sections, Object.keys(target).filter(key => key.startsWith('hook-')));
-    if (event.messageType !== 'user') return undefined;
+    if (event.messageType !== 'user') {
+      for (const hit of hits) if (hit.rule.rule.actions[0]?.type !== 'injectSection') writeHookDiagnostic(hit, 'custom_trigger');
+      return undefined;
+    }
     for (const hit of hits) startClassification(hit, ctx);
     const batch = runBatch(hits, ctx, () => !ctx.signal?.aborted);
     if (batch.hints.length === 0 || ctx.signal?.aborted) return undefined;
@@ -668,11 +740,6 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
   });
 
   installToolObservation(pi, (observation, _event, ctx) => {
-    const truncated = observationTruncated(observation);
-    if (stats !== undefined && observation.status !== 'cancelled' && observation.status !== 'unfinished') {
-      emitHookStat(stats.capture(), { type: 'tool', category: toolCategory(observation.toolName), failed: observation.isError,
-        nested: observation.isNested, ...(truncated === undefined ? {} : { truncated }) });
-    }
     if (branchState === undefined || turnState === undefined || ctx.signal?.aborted) return;
     const branch = branchState;
     const state = turnState;
@@ -691,12 +758,25 @@ export function installHookSurface(pi: ExtensionAPI, capability: CapabilityHookP
     const preview = typeof pattern === 'string' ? clipText(pattern, { maxBytes: 256, maxLines: 100 }, 'tail') : undefined;
     branch.recentTools.push({ toolName, isNested, status, isError, source,
       ...(preview === undefined ? {} : { inputPreview: preview.text, inputPreviewClipped: preview.truncated }) });
-    for (const match of matches('tool_result', {
-      tool: observation.toolName, nested: observation.isNested, result: observationResult(observation, truncated),
+    const hits = matches('tool_result', {
+      tool: observation.toolName, nested: observation.isNested, result: observationResult(observation),
       ...(observation.input === undefined ? {} : { input: observation.input }),
       ...(branch.bashIsPosix && observation.toolName === 'bash' ? { shell: 'posix' } : {}),
-    }, ctx, observation.toolName, observation)) {
-      if (!inherited.has(match.rule.id)) inherited.set(match.rule.id, match);
+    }, ctx, observation.toolName, observation);
+    if (hits.length > 0) {
+      const triggeredAt = new Date().toISOString();
+      const rootCallId = observation.isNested ? observation.callId.split('/', 1)[0]! : observation.callId;
+      let source = resultDiagnostics.get(rootCallId);
+      if (source === undefined) {
+        source = newDiagnosticSource(ctx);
+        if (source !== undefined) resultDiagnostics.set(rootCallId, source);
+      }
+      for (const match of hits) {
+        if (inherited.has(match.rule.id)) continue;
+        inherited.set(match.rule.id, source === undefined ? match : {
+          ...match, diagnostic: { write: source.write, triggeredAt, toolCallId: observation.callId, decisions: [] },
+        });
+      }
     }
     if (observation.parentCallId !== undefined) {
       if (inherited.size === 0) return;

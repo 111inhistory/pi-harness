@@ -490,7 +490,7 @@ export const NativeSessionEventSchema = Type.Object({
   type: Type.String({ minLength: 1 }),
 }, {
   additionalProperties: true,
-  description: 'Pi AgentSessionEvent from @earendil-works/pi-coding-agent@1.7.0 (dist/core/agent-session.d.ts:49). Except message_update, the native event passes through unchanged; assistant message_update drops the top-level message and assistantMessageEvent.partial, keeps usage, and toolcall_start adds id/toolName when resolvable.',
+  description: 'Pi AgentSessionEvent from @earendil-works/pi-coding-agent@1.8.0 (dist/core/agent-session.d.ts:49). Except message_update, the native event passes through unchanged; assistant message_update drops the top-level message and assistantMessageEvent.partial, keeps usage, and toolcall_start adds id/toolName when resolvable.',
 });
 
 export const HistoryReadResultSchema = Type.Union([
@@ -744,26 +744,6 @@ const hookWarning = Type.Object({
 export const HooksCurrentResultSchema = Type.Object({
   valid: Type.Boolean(), preset: nullable(Type.String()), classifierConfigured: Type.Boolean(),
   rules: Type.Array(hookRuleSummary), disabled: Type.Array(hookId), muted: Type.Array(hookId), warnings: Type.Array(hookWarning),
-}, { additionalProperties: false });
-
-const hookCount = Type.Integer({ minimum: 0 });
-const hookCounters = {
-  matched: hookCount, committed: hookCount, observed: hookCount, suppressed: hookCount,
-  timeout: hookCount, stale: hookCount, failed: hookCount,
-};
-const hookToolStats = Type.Object({
-  category: Type.Union([Type.Literal('shell'), Type.Literal('file'), Type.Literal('search'), Type.Literal('codemode'), Type.Literal('mcp'), Type.Literal('other')]),
-  calls: hookCount, failures: hookCount, nested: hookCount, truncated: hookCount,
-}, { additionalProperties: false });
-export const HooksStatsResultSchema = Type.Object({
-  rules: Type.Array(Type.Object({ id: hookId, ...hookCounters }, { additionalProperties: false }), { maxItems: 64 }),
-  otherHooks: Type.Object(hookCounters, { additionalProperties: false }),
-  tools: Type.Array(hookToolStats, { minItems: 6, maxItems: 6 }),
-  classifier: Type.Object({
-    attempts: hookCount, durationMs: hookCount, inputTokens: Type.Number({ minimum: 0 }), outputTokens: Type.Number({ minimum: 0 }),
-    outcomes: Type.Object({ not_in_catalog: hookCount, answered: hookCount, unavailable: hookCount,
-      transient: hookCount, failed: hookCount, aborted: hookCount }, { additionalProperties: false }),
-  }, { additionalProperties: false }),
 }, { additionalProperties: false });
 
 export const PresetApplyParamsSchema = Type.Object({
@@ -1177,7 +1157,6 @@ export const SHARED_CONTRACT_DEFS = {
   HooksCurrentResult: HooksCurrentResultSchema,
   HookIdParams: hookIdParams,
   HookOverrideResult: hookOverrideResult,
-  HooksStatsResult: HooksStatsResultSchema,
   PresetApplyParams: PresetApplyParamsSchema,
   PresetIssueSeverity: PresetIssueSeveritySchema,
   PresetIssueKind: PresetIssueKindSchema,
@@ -1371,10 +1350,6 @@ export const HARNESS_RPC_CONTRACT = {
   [RPC_METHODS.hooksReset]: defineMethod({
     description: 'Clear all branch Hook mutes while the session is idle.',
     params: 'NoParams', result: 'HookOverrideResult', paramsRequired: false,
-  }),
-  [RPC_METHODS.hooksStats]: defineMethod({
-    description: 'Read bounded in-memory Hook, tool and classifier counters for the active session.',
-    params: 'NoParams', result: 'HooksStatsResult', paramsRequired: false,
   }),
   [RPC_METHODS.presetsApply]: defineMethod({
     description: 'Resolve and apply a named preset as one atomic version, optionally refusing a stale expectedVersion before any write.',

@@ -18,7 +18,8 @@ Pi Host (TUI / print / rpc)
   ├── config-*          harness.json / TOML 版本化存储、配置生命周期与叶子刷新
   ├── capability/       检索会话、MiniSearch Broker、工具集合重放、准入、延迟 schema、压缩淘汰
   ├── subagent/         Actor/Job 状态机、原生子会话、存储 v3、历史视图、路由与消息投递
-  ├── hooks/            when 表达式、repeat、后台分类、统计、分支静音与检查接口
+  ├── hooks/            when 表达式、repeat、后台分类、分支静音与检查接口
+  ├── diagnostics.ts   按会话文件追加诊断记录
   ├── preset/           Preset 解析、应用、版本哈希与分支快照
   ├── ipc/              Unix Socket / Windows Named Pipe 端点归属与 NDJSON 分帧
   ├── harness-rpc/      独立 RPC 端点、Schema 定义源、路由、端口与事件流投影
@@ -40,7 +41,7 @@ Pi Host (TUI / print / rpc)
 | Capability 发现、检索或压缩淘汰 | `src/capability/{agent,broker,extension,prompt,pruning}.ts` | [接口契约](interface-contract.md)、[能力提示词记忆](capability-prompt-memory.md) | `test/typed/capability-broker.test.ts`、`test/typed/capability-history-model.test.ts` |
 | 工具权限（base / dynamic / blacklist / lazySchemas） | `src/capability/{tool-access,tool-access-replay,tool-access-view,admission,lazy-schemas,command}.ts` | [接口契约](interface-contract.md#工具权限管理) | `test/typed/capability-tool-access.test.ts`、`test/typed/capability-command.test.ts` |
 | 模型 Preset 与分支切换 | `src/preset/*`、`extensions/preset.ts` | [接口契约](interface-contract.md#模型-preset)、[Harness 参数配置](harness-configuration.md#模型-preset) | `test/typed/preset-apply.test.ts`、`test/typed/preset-sdk.test.ts` |
-| Hooks（`when`、分类、统计、静音） | `src/hooks/*`、`src/tool-observation.ts`、`src/classifier-client.ts` | [Harness 参数配置](harness-configuration.md#hooks)、[接口契约](interface-contract.md#hooks-与配置刷新) | `test/typed/hooks-when.test.ts`、`test/typed/hooks-sdk.test.ts`、`test/typed/hooks-classifier-sdk.test.ts` |
+| Hooks（`when`、分类、静音） | `src/hooks/*`、`src/tool-observation.ts`、`src/classifier-client.ts` | [Harness 参数配置](harness-configuration.md#hooks)、[接口契约](interface-contract.md#hooks-与配置刷新) | `test/typed/hooks-when.test.ts`、`test/typed/hooks-sdk.test.ts`、`test/typed/hooks-classifier-sdk.test.ts` |
 | Subagent 生命周期、路由与消息 | `src/subagent/{runtime,root-service,native-runner,native-session,routing,delivery,surface}.ts` | [当前架构](architecture.md)、[接口契约](interface-contract.md#subagent) | `test/typed/native-lifecycle-model.test.ts`、`test/typed/parent-coordination-model.test.ts` |
 | Subagent 存储 v3 与历史视图 | `src/subagent/{storage,view}.ts`、`scripts/*subagent-storage*` | [存储 v3](subagent-storage.md) | `test/subagent-storage.test.mjs`、`test/subagent-view.test.mjs` |
 | 本地 IPC 与跨 session 通信 | `src/ipc/*`、`src/subagent/{listeners,session-directory,session-peers}.ts` | [当前架构](architecture.md#消息与回执)、[接口契约](interface-contract.md#跨-session-消息) | `test/typed/ipc-endpoint.test.ts`、`test/typed/cross-session-message.test.ts` |

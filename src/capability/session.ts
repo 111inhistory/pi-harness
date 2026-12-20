@@ -6,6 +6,8 @@ import { openSessionExecution } from '../session/execution.ts';
 import { parentModelRuntime } from '../session/model-runtime.ts';
 import { installModelCallBudget } from '../subagent/pi-job-budget.ts';
 import { installSessionCacheIdentity } from '../session-cache-runtime.ts';
+import type { ModelUsageRecord } from '../model-usage.ts';
+import { usageAfterBoundary } from '../usage-attribution.ts';
 import { capabilityBudgetWarning, type CapabilityOpenSessionRequest, type CapabilityRunSession } from './agent.ts';
 import { providerSessionPolicy } from '../provider-session.ts';
 import { createToolAccessView } from './tool-access-view.ts';
@@ -63,6 +65,7 @@ export async function openInternalSession(
   request: CapabilityOpenSessionRequest,
   snapshot: InheritedSnapshot,
   lazyNames: ReadonlySet<string>,
+  recordUsage: (usage: readonly ModelUsageRecord[]) => void,
 ): Promise<CapabilityRunSession> {
   const cwd = ctx.cwd;
   const settings = internalSettings(pi, service.projectTrusted);
@@ -209,15 +212,35 @@ export async function openInternalSession(
     // when a later step fails and the execution is disposed by this function.
     execution.addCleanup(cleanupBudget);
     // Messages the inherited context already carried never count as this run's
-    // output; only what the run appends from here does.
+    // output; only what the run appends from here does. The captured leaf is the
+    // usage boundary for the same reason.
     const inheritedMessageSet = new Set(session.state?.messages ?? []);
+    const usageBoundary = inheritedEntries.at(-1)?.id ?? null;
+    let usageRecorded = false;
+    /** Attribute this run's model calls once, after its last entry is recorded. */
+    const flushUsage = (): void => {
+      if (usageRecorded) return;
+      usageRecorded = true;
+      try {
+        recordUsage(usageAfterBoundary(session.sessionManager.getBranch(), usageBoundary));
+      } catch { /* The caller's session surface was replaced or closed. */ }
+    };
     return {
       async prompt(text: string): Promise<readonly AgentMessage[]> {
         await execution.prompt(text, { expandPromptTemplates: false });
         return (session.state?.messages ?? []).filter((message) => !inheritedMessageSet.has(message));
       },
       abort: () => execution.abort(),
-      dispose: () => execution.dispose(),
+      async dispose(): Promise<void> {
+        // The retrieval session is the only record of its own model calls, so
+        // they are attributed once it has fully settled. Accounting is best
+        // effort: it never replaces or delays the caller's cleanup.
+        try {
+          await execution.dispose();
+        } finally {
+          flushUsage();
+        }
+      },
     };
   } catch (error) {
     // Creation succeeded, so this function owns the cleanup of the partially

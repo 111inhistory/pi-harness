@@ -85,12 +85,6 @@ export function buildApplicationPort(api: ExtensionAPI, ctx: ExtensionContext, r
       if (result === undefined) throw new RpcRequestError(RPC_ERROR.unavailable, 'Hooks are not available in this session.');
       return result;
     },
-    hooksStats(): MethodResult<'hooks.stats'> {
-      assertSession();
-      const result = hookInspection(api)?.stats();
-      if (result === undefined) throw new RpcRequestError(RPC_ERROR.unavailable, 'Hook statistics are not available in this session.');
-      return result;
-    },
     presetsCatalog(): MethodResult<'presets.catalog'> {
       assertSession();
       const loaded = catalog();

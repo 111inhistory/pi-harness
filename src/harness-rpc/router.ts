@@ -105,7 +105,6 @@ export function createRouter(deps: RouterDeps, main?: MainPort): RpcHandler {
     [RPC_METHODS.hooksMute]: params => application().hooksMute(params),
     [RPC_METHODS.hooksUnmute]: params => application().hooksUnmute(params),
     [RPC_METHODS.hooksReset]: () => application().hooksReset(),
-    [RPC_METHODS.hooksStats]: () => application().hooksStats(),
     [RPC_METHODS.presetsApply]: params => application().presetsApply(params),
     [RPC_METHODS.presetsClear]: () => application().presetsClear(),
     [RPC_METHODS.approvalsList]: () => application().approvalsList(),

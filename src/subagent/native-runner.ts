@@ -30,6 +30,7 @@ import { installModelCallBudget } from "./pi-job-budget.ts";
 import { excludedPresetTools } from '../preset/modifiers.ts';
 import { SHELL_APPROVAL_WAIT } from '../shell-approval/bridge.ts';
 import { resolveSessionCacheKey } from "../session-cache-runtime.ts";
+import { attributedUsage } from "../usage-attribution.ts";
 import { formatAddress, parseAddress, MAIN_ACTOR } from './address.ts';
 import {
   batchContextText, childContext, childPromptBlocks, composeAssignment, continuationControlPrompt,
@@ -424,6 +425,8 @@ export class NativeJobRunner {
     let sessionManager: SessionManager | null = null;
     let boundary: string | null = null;
     let boundaryEstablished = false;
+    /** This Job's own native entries: the transcript and the usage slice. */
+    let jobEntries: SessionEntry[] | null = null;
     let execution: NativeExecution | null = null;
     let unsubscribe: (() => void) | null = null;
     let unsubscribeBudget: (() => void) | null = null;
@@ -787,19 +790,23 @@ export class NativeJobRunner {
       }
 
       if (jobErr !== null) throw jobErr;
+      jobEntries = entriesAfter(manager, boundary);
       return {
         status: live.cancelled ? "cancelled" : "completed",
         result: readFinalText(jobMessages()),
-        transcript: readTranscript(entriesAfter(manager, boundary)),
+        transcript: readTranscript(jobEntries),
         history: { startEntryId: boundary, endEntryId: manager.getLeafId() },
       };
-    })().catch((error: unknown): NativeJobOutcome => ({
-      status: "failed",
-      error,
-      result: sessionManager === null || !boundaryEstablished ? '' : readFinalText(messagesAfter(sessionManager, boundary)),
-      history: sessionManager === null || !boundaryEstablished ? null : { startEntryId: boundary, endEntryId: sessionManager.getLeafId() },
-      transcript: sessionManager === null || !boundaryEstablished ? [] : readTranscript(entriesAfter(sessionManager, boundary)),
-    })).finally(async (): Promise<void> => {
+    })().catch((error: unknown): NativeJobOutcome => {
+      if (sessionManager !== null && boundaryEstablished) jobEntries = entriesAfter(sessionManager, boundary);
+      return {
+        status: "failed",
+        error,
+        result: sessionManager === null || !boundaryEstablished ? '' : readFinalText(messagesAfter(sessionManager, boundary)),
+        history: sessionManager === null || !boundaryEstablished ? null : { startEntryId: boundary, endEntryId: sessionManager.getLeafId() },
+        transcript: jobEntries === null ? [] : readTranscript(jobEntries),
+      };
+    }).finally(async (): Promise<void> => {
       live.closed = true;
       live.listeners.clear();
       live.endEntryId = null;
@@ -807,6 +814,18 @@ export class NativeJobRunner {
       live.latestPartial = null;
       live.toolStarts.clear();
       this.#jobs.delete(request.jobId);
+      // This Job's model calls exist only in its own session, so they are
+      // attributed before that session is disposed. `jobEntries` starts after
+      // the boundary, which excludes the inherited seed: those calls already
+      // belong to the parent's own totals.
+      if (deps.root.mayPersist && jobEntries !== null) {
+        try {
+          const usage = attributedUsage(jobEntries);
+          if (usage.length > 0) deps.usage.record(request.agentId, usage);
+        } catch (error) {
+          deps.notify?.(`Subagent usage attribution failed for ${request.agentId}: ${errorMessage(error)}`, "error");
+        }
+      }
       // A revival reuses the loadout the run actually ended with — capability
       // activation can open tools mid-run — never the pre-run allowlist. The
       // final checkpoint belongs to the context that owns it (`mayPersist`),

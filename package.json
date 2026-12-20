@@ -15,7 +15,8 @@
       "./extensions/capability.ts",
       "./extensions/btw.ts",
       "./extensions/preset.ts"
-    ]
+    ],
+    "skills": ["./skills/configure-harness"]
   },
   "scripts": {
     "license:generate": "npm exec --yes --package=license@1.0.3 -- license MPL-2.0 --raw --name=\"Pi Harness contributors\" --email=\"\" > LICENSE",
@@ -42,20 +43,20 @@
     "bench:inherited": "node scripts/inherited-creation-bench.mjs"
   },
   "dependencies": {
-    "@earendil-works/pi-codemode": "1.7.0",
+    "@earendil-works/pi-codemode": "1.8.0",
     "minisearch": "7.2.0",
     "re2js": "2.10.0",
     "smol-toml": "1.9.1"
   },
   "peerDependencies": {
-    "@earendil-works/pi-agent-core": ">=1.7.0 <1.8.0",
-    "@earendil-works/pi-ai": ">=1.7.0 <1.8.0",
-    "@earendil-works/pi-coding-agent": ">=1.7.0 <1.8.0"
+    "@earendil-works/pi-agent-core": ">=1.8.0 <1.9.0",
+    "@earendil-works/pi-ai": ">=1.8.0 <1.9.0",
+    "@earendil-works/pi-coding-agent": ">=1.8.0 <1.9.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
     "@types/node": "22.19.19",
     "esbuild": "0.25.12",
     "fast-check": "4.10.2",

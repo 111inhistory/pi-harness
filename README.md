@@ -21,7 +21,7 @@
 
 ## 开始使用
 
-需要 Node.js 22.19.0 或更新版本（启用 Shell 自动审查可选包需 Node.js 24+），当前适配 Pi 1.7.0。跨会话协作支持 Linux 与原生 Windows；异步 Shell PTY 后端在 POSIX 使用 tmux，在 Windows 使用 psmux。
+需要 Node.js 22.19.0 或更新版本（启用 Shell 自动审查可选包需 Node.js 24+），当前适配 Pi 1.8.0。跨会话协作支持 Linux 与原生 Windows；异步 Shell PTY 后端在 POSIX 使用 tmux，在 Windows 使用 psmux。
 
 ### 安装与启动
 
@@ -92,7 +92,6 @@ Fresh 子任务需要 `subagent-routing.toml`（version 4）与全局 `harness.j
 | 命令 | 用途 |
 | --- | --- |
 | `/preset`、`/preset <名称>`、`/preset clear`、`--preset <名称>` | 选择、应用或停止管理模型 Preset |
-| `/hooks stats` | 查看当前会话的 Hook、工具与分类器统计 |
 | `/hooks mute\|unmute <id>`、`/hooks reset` | 在当前分支静音、取消静音或重置 Hook 覆盖 |
 | `/config reload` | 刷新已安装的 `hooks.toml` 与 Shell 规则文件 |
 | `/permissions ask\|auto\|yolo` | 查看或切换当前分支的 Shell 审批模式（需加载 `shell-preflight.ts`） |

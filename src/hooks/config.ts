@@ -13,7 +13,7 @@ export interface HookRepeat {
 }
 
 export type HookAction =
-  | { readonly type: 'injectHint'; readonly text: string; readonly display?: true }
+  | { readonly type: 'injectHint'; readonly text: string; readonly display?: boolean }
   | { readonly type: 'injectSection'; readonly text: string }
   | { readonly type: 'activate'; readonly targets: readonly string[] }
   | { readonly type: 'discoverCapability'; readonly hint?: string };
@@ -77,7 +77,7 @@ function action(value: unknown, where: string): HookAction {
     case 'injectHint':
       fields(raw, ['type', 'text', 'display'], where);
       if (raw.display !== undefined && typeof raw.display !== 'boolean') throw new Error(`${where}.display must be boolean`);
-      return { type: 'injectHint', text: boundedText(raw.text, 4000, `${where}.text`), ...(raw.display ? { display: true } : {}) };
+      return { type: 'injectHint', text: boundedText(raw.text, 4000, `${where}.text`), ...(raw.display === undefined ? {} : { display: raw.display }) };
     case 'injectSection':
       fields(raw, ['type', 'text'], where);
       return { type: 'injectSection', text: boundedText(raw.text, 4000, `${where}.text`) };

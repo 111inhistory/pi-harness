@@ -36,7 +36,6 @@
       "tests": [
         "test/typed/hooks-sdk.test.ts",
         "test/typed/hooks-classifier-sdk.test.ts",
-        "test/typed/hooks-stats.test.ts",
         "test/typed/hooks-classify.test.ts",
         "test/typed/hooks-projection.test.ts",
         "test/typed/hooks-when.test.ts",
@@ -560,6 +559,7 @@
         "test/typed/async-shell-cli.test.ts",
         "test/typed/async-shell-cli-ambient.test.ts",
         "test/typed/async-shell-id.test.ts",
+        "test/typed/async-shell-transport.test.ts",
         "test/typed/shell-clipped-replay-sdk.test.ts"
       ]
     },
@@ -969,6 +969,19 @@
       ]
     },
     {
+      "id": "async-shell.resume-evidence",
+      "kind": "design",
+      "docs": [
+        {
+          "path": "docs/dev/async-shell.md",
+          "heading": "### 会话恢复证据"
+        }
+      ],
+      "tests": [
+        "test/typed/async-shell-recovery.test.ts"
+      ]
+    },
+    {
       "id": "async-shell.rpc-observation",
       "kind": "design",
       "docs": [
@@ -1051,6 +1064,21 @@
       ],
       "tests": [
         "test/typed/root-service-propagation.test.ts"
+      ]
+    },
+    {
+      "id": "usage.attribution",
+      "kind": "design",
+      "docs": [
+        {
+          "path": "docs/dev/architecture.md",
+          "heading": "## 模型用量归属"
+        }
+      ],
+      "tests": [
+        "test/typed/usage-attribution.test.ts",
+        "test/typed/capability-session-sdk.test.ts",
+        "test/typed/native-runner-sdk.test.ts"
       ]
     }
   ],

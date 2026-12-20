@@ -1,5 +1,5 @@
 /**
- * Exact provider-transport classification shared by Capability and Subagent.
+ * Exact provider-transport classification shared by Capability and /btw.
  *
  * Provider encoding stays in Pi. This module only reports which native
  * transcript features the concrete model/API declares, and for request-scoped
@@ -64,8 +64,8 @@ export interface ProviderSessionPolicy {
    */
   readonly toolSameNameUpdates: boolean;
   /**
-   * Native encoder for an effective non-off effort change, or `none` when the
-   * exact API/compat path has no encoder. See {@link ProviderMidConversationEffort}.
+   * Native encoder for the effective effort, or `none` when the exact API and
+   * request do not use one. See {@link ProviderMidConversationEffort}.
    */
   readonly midConversationEffort: ProviderMidConversationEffort;
 }
@@ -81,6 +81,7 @@ const ANTHROPIC_APIS: ReadonlySet<string> = new Set(['anthropic-messages']);
 const COMPLETIONS_APIS: ReadonlySet<string> = new Set(['openai-completions']);
 
 const OPENAI_RESPONSES_API = 'openai-responses';
+const CODEX_RESPONSES_API = 'openai-codex-responses';
 const OFFICIAL_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 
 type UnknownRecord = Record<string, unknown>;
@@ -157,6 +158,25 @@ function anthropicEffort(
   return 'anthropic-effort-markers';
 }
 
+function codexResponsesEffort(
+  model: UnknownRecord,
+  request: ProviderRequestFacts | undefined,
+  compat: UnknownRecord,
+): ProviderMidConversationEffort {
+  if (compat['supportsMidConvoEffort'] !== true) return 'none';
+  const thinkingLevel = request?.thinkingLevel;
+  if (thinkingLevel === undefined) return 'unverified';
+  // Unlike public OpenAI Responses, Codex has no auth exclusion and retains its
+  // initial request effort as the baseline for configuration_update items.
+  if (thinkingLevel !== 'off') return 'responses-configuration-update';
+  // Pi sends off as effort "none" for reasoning models unless the catalog maps
+  // it to null, which omits the reasoning field.
+  const levelMap = model['thinkingLevelMap'];
+  if (isRecord(levelMap) && levelMap['off'] === null) return 'none';
+  if (typeof model['reasoning'] !== 'boolean') return 'unverified';
+  return model['reasoning'] ? 'responses-configuration-update' : 'none';
+}
+
 interface ToolPlacement {
   readonly toolAdditions: boolean;
   readonly toolSameNameUpdates: boolean;
@@ -219,11 +239,13 @@ export function providerSessionPolicy(
   const tools = toolPlacement(transport, compat, midConversationSystemMessages);
 
   let midConversationEffort: ProviderMidConversationEffort = 'none';
-  if (transport === 'responses' && isRecord(model) && model['api'] === OPENAI_RESPONSES_API) {
-    // Azure and Codex Responses use the same converter for tools, but the
-    // installed adapters do not encode supportsMidConvoEffort. Do not infer an
-    // effort encoder from the shared transport family.
-    midConversationEffort = openAIResponsesEffort(model, request, compat);
+  if (transport === 'responses' && isRecord(model)) {
+    // Azure shares the Responses tool converter but has no effort encoder.
+    if (model['api'] === OPENAI_RESPONSES_API) {
+      midConversationEffort = openAIResponsesEffort(model, request, compat);
+    } else if (model['api'] === CODEX_RESPONSES_API) {
+      midConversationEffort = codexResponsesEffort(model, request, compat);
+    }
   } else if (transport === 'anthropic') {
     midConversationEffort = anthropicEffort(request, compat);
   }

@@ -29,7 +29,7 @@ Pi Harness 是基于 Pi SDK 构建的 Coding Agent Harness 扩展，核心目标
 ### 4. 模型 Preset 与 Hooks
 
 - `presets.toml` 预定义模型、思考强度、工具修饰符、模型专属指引与 Codemode 模式，通过 `/preset` 或 `--preset` 作用于当前 Main 会话，并由 Fresh 路由复用。
-- `hooks.toml` 与 Preset Hook 在 `before_agent_start` 和 `tool_result` 边界按 `when` 规则或后台分类器触发提示、工具激活与后台发现，提供 `/hooks` 统计／静音与 `/config reload` 叶子配置刷新。
+- `hooks.toml` 与 Preset Hook 在 `before_agent_start` 和 `tool_result` 边界按 `when` 规则或后台分类器触发提示、工具激活与后台发现，提供 `/hooks` 分支静音与 `/config reload` 配置刷新。
 
 ### 5. 独立问答、异步 Shell 与命令审批
 

@@ -30,13 +30,6 @@
       "conformance": ["payload"]
     },
     {
-      "path": "valid/hooks-stats-result.json",
-      "kind": "frame",
-      "schema": "HooksStatsResult",
-      "valid": true,
-      "conformance": ["payload"]
-    },
-    {
       "path": "invalid/hooks-warning-with-raw-detail.json",
       "kind": "frame",
       "schema": "HooksCurrentResult",

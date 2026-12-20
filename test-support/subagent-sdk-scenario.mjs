@@ -93,6 +93,25 @@ try {
     assert.ok(child, "the depth-2 child is registered");
     await settled(child.id);
     assert.equal(leafResult, true);
+    // One root owns the whole Actor tree, so both Jobs count their own child
+    // session on Main exactly once; the intermediate child never receives a
+    // subtotal of its own.
+    const usageEntries = sessionManager.getEntries().filter((entry) => entry.type === "usage");
+    assert.deepEqual(
+      usageEntries.map((entry) => [entry.kind, entry.note]).sort(),
+      [["subagent", parent.id], ["subagent", child.id]].sort(),
+      "each Job attributes its own model usage to Main once",
+    );
+    for (const entry of usageEntries) {
+      assert.equal(entry.provider, model.provider);
+      assert.equal(entry.model, model.id);
+      assert.ok(entry.usage.totalTokens > 0, "the child model calls report their tokens");
+    }
+    assert.equal(
+      sessionManager.getEntries().some((entry) => entry.type === "usage" && entry.kind === "subagent" && entry.note === "main"),
+      false,
+      "Main's own turns are not attributed as a subagent",
+    );
   } else if (scenario === "namespace" || scenario === "namespace-reverse") {
     await runNamespaceScenario(fixture);
   } else if (scenario === "surface") {

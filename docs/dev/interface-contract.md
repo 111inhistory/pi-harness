@@ -167,6 +167,8 @@ Main 与普通 Subagent 在成功 compaction 后，若 `capability.pruneOnCompac
 
 每次 step 先接受此前结果中的 refs，再并行执行下一批本地查询。Broker 按成员排除当前会话已激活且可用的工具。命名空间或 MCP 组只包含剩余成员；没有剩余成员的组不参与搜索。每条查询使用统一的召回、排序、候选数量和正文读取限制。工具本身串行执行，批次内部的查询使用 `Promise.allSettled`，单条查询失败不取消其他查询。
 
+Capability 自动发现以 Namespace 或 MCP 服务器为选择单位。成员命中使其所属组成为候选；即使精确命中一个成员，或组内只剩一个合格成员，也只提供组引用。选择该组后交付当前仍合格的成员。用户仍可通过 `/capability activate` 按精确工具名手动启用单个成员。
+
 refs 去空白并去重；未知 ref 使本次提交整体拒绝，但不清除此前已接受的选择。选择仅在本次内部会话累积，不提前写入 Main 的分支记忆或激活工具。
 
 模型正文的搜索候选只包含 ref、名称、短描述、类型和必要的 Skill 路径或工具数量。完整成员及共同指引保留在 details 和宿主候选集中，不按 JSON 字符截断。一次发现中首次命中返回候选正文，后续命中只返回 `repeatedRefs`；批次内重复查询也遵守此规则。之前出现的 ref 仍可选择，重复命中不计为没有匹配。新一次发现重新读取目录。
@@ -272,7 +274,6 @@ Main 会话支持通过 `hooks.toml` 与 Preset 内嵌 `hooks` 在 `before_agent
 
 | 子命令 | 行为 |
 | --- | --- |
-| `/hooks stats` | 显示当前会话的规则匹配、动作受理、跳过、失败、工具类别与分类器统计 |
 | `/hooks mute <id>` | 在当前分支静音指定 Hook ID，并立即撤销该规则尚未提交的动作 |
 | `/hooks unmute <id>` | 取消当前分支对该 ID 的静音（不解除 TOML 中的 `enabled = false`） |
 | `/hooks reset` | 清除当前分支上的全部静音覆盖 |
@@ -517,7 +518,6 @@ Harness RPC 是现有领域操作的远程适配层。会话宿主拥有组合�
 | `main.*` | SDK 状态、输入准入、中断、压缩、导航、reload、新建、切换、fork 和观察；preflight 区分 handled、queued、started，不等待整次运行完成 |
 | `presets.catalog/current/apply/clear` | 共享 Preset 配置、分支快照及应用／清除结果，保持稀疏选择语义 |
 | `hooks.current` | 当前有效 Hook 结构、禁用规则、分支静音及脱敏配置诊断 |
-| `hooks.stats` | 当前会话的 Hook、工具和分类器计数快照 |
 | `hooks.mute/unmute/reset` | 写入当前分支的 Hook 静音增量 |
 | `approvals.list/get/respond/subscribe` | 真实审批队列和首次有效决定，保持超时、取消、无消费者时拒绝及退役释放 |
 | `approvals.mode.get/set` | 读取 Shell 审批模式，或为当前分支固定后续请求使用的模式 |
@@ -546,10 +546,9 @@ Harness RPC 是现有领域操作的远程适配层。会话宿主拥有组合�
 
 ### Hook 查询
 
-`hooks.current` 与 `hooks.stats` 都不接收参数。当前会话未安装 Hook 查询时返回 `unavailable`。两者不写分支、不唤醒模型、不发 UI 通知。
+`hooks.current` 无参数。未安装 Hooks 时返回 `unavailable`。查询不写分支，也不唤醒模型。
 
 - `hooks.current` 读取当前分支的 Preset 与静音记录，复用 Hook 文件快照。首次查询可加载文件。规则按 ID 排序，`active` 表示可参与执行，`muted` 表示分支静音。`disabled` 列出合并后被文件或 Preset 禁用的 ID；`muted` 包含已无规则定义的历史 ID。文件层无效时返回 `valid: false`，`rules` 和 `disabled` 为空；刷新失败而旧快照仍有效时继续返回旧快照。`warnings` 只含层级、可用的规则 ID 和诊断码。响应不含配置路径、规则表达式、动作正文或分类问题。
-- `hooks.stats` 返回当前会话的计数快照：按 ID 排序的最多 64 条规则、其余规则的合计、固定六类工具和分类器计数。分类耗时按毫秒取整。会话切换后从新会话读取，查询不清零。
 
 ### Hook 静音
 
