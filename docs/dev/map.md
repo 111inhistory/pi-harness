@@ -51,6 +51,7 @@ Pi Host (TUI / print / rpc)
 | Shell 语法预检查与权限审批 | `src/shell-preflight.ts`、`src/shell-approval/*`、`vendor/codex-command-policy/` | [Shell 权限审批](shell-permissions.md) | `test/typed/shell-approval-sdk.test.ts`、`test/shell-preflight.test.mjs` |
 | `/btw` 问答与终端 TUI 组件 | `src/btw/*`、`src/tui/*`、`src/result-rendering.ts` | [接口契约](interface-contract.md#btw-独立问答) | `test/typed/btw-panel.test.ts`、`test/typed/tui-picker-input.test.ts` |
 | 面向模型的提示词正文 | `prompts/*.json`、`src/prompt-text.ts` | [提示词资产](../../prompts/README.md) | `test/typed/prompt-text.test.ts`、`test/typed/tool-prompts.test.ts` |
+| 内部接口与耦合治理 | 各领域 port、`src/session/*`、`src/subagent/*`、`src/capability/*` | [内部接口稳定性规范](internal-interface-guidelines.md)、[当前架构](architecture.md) | 依受影响领域选择定向测试 |
 
 ## 仓库目录速览
 

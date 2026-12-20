@@ -17,6 +17,7 @@
 | 文档 | 阅读目的 |
 | --- | --- |
 | [当前架构](architecture.md) | 模块所有权、生命周期、资源归属与写入边界 |
+| [内部接口稳定性规范](internal-interface-guidelines.md) | 内部 port、SDK 边界、生命周期语义与耦合治理 reminder |
 | [接口契约](interface-contract.md) | Capability、工具权限、Preset、Hooks、`/btw`、Subagent、IPC 与 RPC 的公开行为 |
 | [Harness 参数配置](harness-configuration.md) | 全局与受信项目配置、版本化、Budget、Hooks、检索与 Preset 定义 |
 | [Harness RPC 线协议](harness-rpc-wire-spec.md) | 语言无关的传输、信封、方法、订阅交接与夹具规范 |

@@ -17,6 +17,7 @@
   - 项目目标与范围：[docs/dev/00-scope.md](docs/dev/00-scope.md)
   - 公开接口与行为契约：[docs/dev/interface-contract.md](docs/dev/interface-contract.md)
   - 模块所有权与运行时边界：[docs/dev/architecture.md](docs/dev/architecture.md)
+  - 内部接口稳定性与耦合治理：[docs/dev/internal-interface-guidelines.md](docs/dev/internal-interface-guidelines.md)
   - 配置与传输：[docs/dev/harness-configuration.md](docs/dev/harness-configuration.md)、[docs/dev/provider-transports.md](docs/dev/provider-transports.md)
   - 异步 Shell 与权限：[docs/dev/async-shell.md](docs/dev/async-shell.md)、[docs/dev/shell-permissions.md](docs/dev/shell-permissions.md)
   - 会话存储 v3 与分支恢复：[docs/dev/subagent-storage.md](docs/dev/subagent-storage.md)、[docs/dev/capability-prompt-memory.md](docs/dev/capability-prompt-memory.md)
@@ -46,6 +47,7 @@
   - 面对边缘追问或审查意见时，不机械顺从、不为应付极端巧合而叠床架屋（审美是启动复核的信号，但不能作为删除已证必要正确性约束的理由）。
   - 当识别出某处属于弱边界、继续加保护会让架构、状态机、接口或 Prompt 变拧巴时，**先停下添加机制，向用户简列：① 触发条件；② 用户可见失败/残留状态及影响范围；③ 恢复办法；④ 增加保护的代价与推荐取舍**，由用户拍板后再修改；未获确认前不私自放宽契约或把部分失败包装成成功。
 - **开发流程与代码注释**：编写生产代码前，先审阅受影响的架构与实际调用方，明确相关职责是保留、合并、删除、替换还是新增，再确定核心算法、数据所有权、开销与可达边界条件。按[开发工作流](docs/dev/development-workflow.md)执行，说明篇幅随改动规模调整，无需动辄另写报告。非显而易见的设计原因与所有权边界须用英文注释说明，并随实现更新或删除过时保证。注释规范见[代码注释指南](docs/dev/writing-guide.md#代码注释)；不要求为每个符号都写注释，也不得仅因旧注释或旧测试的描述而保留无用机制。
+- **内部接口稳定性**：新增或调整跨模块 port 前，按[内部接口稳定性规范](docs/dev/internal-interface-guidelines.md)核对所有权、SDK 泄漏、代次／取消／结果未知语义、第二套状态机和反向依赖。优先使用窄的领域动作接口；不要把完整 `ExtensionContext`、`ExtensionAPI`、`SessionManager` 或 SDK 私有结构扩散给新调用方，也不要为了形式隔离机械复制不可变历史事实。
 - **Prompt 资产改动原则**：
   - Prompt 是系统契约的一部分，严禁混入内部实现细节噪音（底层函数名、中间变量、特定实验反馈要求）；修改已打磨的提示词遵循最小改动原则，使用明确的技术动词与行为原语，杜绝空洞说教与反向诱导。
 
