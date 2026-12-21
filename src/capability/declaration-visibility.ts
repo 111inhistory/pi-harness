@@ -12,6 +12,7 @@
 
 interface LoadoutReader {
   readonly declared: () => ReadonlySet<string> | readonly string[];
+  readonly shadowed?: () => ReadonlySet<string>;
   /** Project an explicit lazy selection before the caller writes its branch record. */
   readonly preview?: (branch: readonly unknown[], selected: readonly string[]) => ReadonlySet<string>;
 }
@@ -35,9 +36,9 @@ const readers = new WeakMap<object, LoadoutReader>();
 
 /** Publish the live declaration reader owned by the native loadout. */
 export function setIndependentDeclarations(
-  host: object, declared: LoadoutReader['declared'], preview?: LoadoutReader['preview'],
+  host: object, declared: LoadoutReader['declared'], projection?: Pick<LoadoutReader, 'preview' | 'shadowed'>,
 ): void {
-  readers.set(host, { declared, ...(preview === undefined ? {} : { preview }) });
+  readers.set(host, { declared, ...projection });
   // Another extension reads through its own API object; the bus is the only
   // shared object between them.
   (host as VisibilityHost).events?.on(CHANNEL, (data) => {
@@ -62,6 +63,10 @@ export function independentDeclarations(host: object): ReadonlySet<string> | nul
   const value = loadoutReader(host)?.declared();
   if (value === undefined) return null;
   return value instanceof Set ? value : new Set(value);
+}
+
+export function shadowedCodemodeTools(host: object): ReadonlySet<string> | undefined {
+  return loadoutReader(host)?.shadowed?.();
 }
 
 export function previewCodemodeSelection(

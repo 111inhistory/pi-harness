@@ -58,7 +58,7 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 - `sections.codemode`、`ALL_TOOLS`、`api(...)`、`describe(name)` 和沙箱执行按相同规则筛选资源。未激活的扩展工具不进入 Codemode 目录。预置模块与扩展工具同名时，只有模块能在 Codemode 中使用；工具的原生声明和直接调用资格另行判定。
 - Harness 在 MCP 工具注册时保留原始工具名。判定调用面时按原名依次匹配 `toolExposure` 中显式配置的精确项、按配置顺序排列的通配符、服务器默认值；不从规范化或哈希后的名称反推。`constructor`、`toString` 等名称与其他工具名遵守相同规则，配置对象的继承属性不算精确项。
 - `codemode` 映射为 `codemode-only`（仅可从活跃 Codemode 嵌套调用，顶层直接调用在 `tool_call` 边界被拒绝）；`deferred` 与未带 Harness 元数据的第三方扩展工具映射为 `both`（既可直接调用也可从 Codemode 调用）；`model-only` 映射为 `direct-only`（禁止从 Codemode 嵌套调用）；`hidden` 两端均禁止。
-- `codemode.mode === "only"` 为执行策略：当 Codemode 激活时，纳入 Codemode 投影的普通 `direct` 工具的 `surface.direct` 置为 `false`（顶层直接调用被拒绝，仅通过 Codemode 脚本调用），未被投影的 `direct-only` 工具和 `capability` 保持直接可调用。
+- Codemode 激活且模式为 `only` 时，进入 Codemode 目录的普通 `direct` 工具只允许从脚本调用。如果工具名、命名空间或别名冲突使工具无法进入目录，原有直接调用权限和独立声明保留，仍受当前启用集合、黑名单与作用域约束。冲突不会给 `codemode-only` 工具新增直接入口。`direct-only` 工具和 `capability` 保持直接可调用。
 - 顶层调用（`parentToolCallId === undefined`）与嵌套调用通过宿主维护的活跃 Codemode 调用标识严格区分；其他工具发起的嵌套调用不能获得 `codemode-only` 权限。
 - MCP 工具经 Capability 选中并激活后才可执行（或由活跃 Codemode 脚本调用已加载 pending MCP 容器下刚就绪且未受黑名单／作用域限制的成员）。原生 MCP 连接、认证和调用管线仍由 Pi 提供。
 - MCP 服务器在后台连接，首个请求不为未选中的服务器等待：所有 MCP 工具注册为非激活，每个会话只在首个请求判定一次；仅当分支已声明、尚未注册的 MCP 工具存在时，才沿用 Pi 对 `direct` 服务器的启动等待，跳过判定后不在后续请求重新触发该等待。`/mcp` 管理器、连接恢复和实际工具调用的等待不变。
@@ -73,7 +73,7 @@ Codemode 脚本使用静态字符串字面量同步调用 `importModule(id)`，�
 
 模块只提供代码。模块中的 `tools.*` 和 `models.*` 沿用当前会话权限，`sleep(ms)` 受取消信号、截止时间和会话代次约束。跨调用需要保留的配置或可恢复状态使用分支级 `store()`／`load()`，仅在脚本成功且代次仍有效时写入。
 
-启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，命中组或 `tool://<exact-name>` 单工具的参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
+启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，对命中组或 `tool://<exact-name>` 且进入 Codemode 目录的工具，将参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
 
 先调用 Capability 选好工具，再运行 Codemode 脚本。脚本运行期间激活的普通工具从下一次调用起可用。对启动时已准入的 pending namespace，按名称查询或调用会在当前取消信号、截止时间和会话代次内等待就绪。就绪后，无论成员在脚本启动前还是启动后注册，当前脚本都只能访问该 namespace 中通过准入的成员，报错也只列出这些成员。
 

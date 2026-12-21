@@ -172,11 +172,11 @@ Inherited 与检索会话保留独立本地 Session ID，Responses 请求仅替�
 
 精确工具、命名空间、MCP 引用和 Skill 入口路径独立查找，不参与 BM25 排序。工具按成员建索引，按完整命名空间或 MCP 组返回，组分数取成员最高分；候选上限按组计数。Skill 先按名称和描述召回，默认最多打开 6 个候选文件，将每篇正文的前 60,000 字符加入索引后用同一检索库重排；候选与正文上限由 `capability.search.limits` 配置，详见[Harness 参数配置](harness-configuration.md#capability)。不扫描整个 Skill 目录的正文。字符截断限制索引文本，不是文件读取的字节上限。
 
-Harness 用 `result-rendering.ts` 为没有专用结果渲染器的工具提供统一折叠，包括 Capability、Subagent 控制工具和动态 MCP 工具；已有专用渲染器保持不变。折叠按 10 个终端视觉行计数，不让单行长 JSON 绕过限制；通过原生展开键查看全部已交付内容。全屏模式下，工具结果复用 SDK 的左键切换，Subagent 的 `agent-delivery` 通知通过 `MouseRegion` 支持同样的展开／收起。通知按消息保存显示状态，重绘不重置，展开键切换时以全局状态为准；滚轮和拖动继续交给原生界面。标题保留发送者、状态和轮次。GUI 只展示模型可见的 `content`，不展示完整 `details`；渲染不改写模型输入或历史记录。接口已由原生声明或当前启用的 Codemode 查询入口提供时，模型正文只返回资源引用、名称、数量和接口入口，不重复整组参数；两种入口都不存在时保留调用所需接口。是否已声明依据 Harness Codemode `prepareLoadout` 返回的逐工具隐藏列表判断，不按全局 `codemode.mode` 推断。再次选中已激活工具时，正文省略重复接口。部分交付通过有界的 `partialReason` 说明原因，完整诊断保留在 details 中。
+Harness 用 `result-rendering.ts` 为没有专用结果渲染器的工具提供统一折叠，包括 Capability、Subagent 控制工具和动态 MCP 工具；已有专用渲染器保持不变。折叠按 10 个终端视觉行计数，不让单行长 JSON 绕过限制；通过原生展开键查看全部已交付内容。全屏模式下，工具结果复用 SDK 的左键切换，Subagent 的 `agent-delivery` 通知通过 `MouseRegion` 支持同样的展开／收起。通知按消息保存显示状态，重绘不重置，展开键切换时以全局状态为准；滚轮和拖动继续交给原生界面。标题保留发送者、状态和轮次。GUI 只展示模型可见的 `content`，不展示完整 `details`；渲染不改写模型输入或历史记录。接口已由原生声明或当前启用的 Codemode 查询入口提供时，模型正文只返回资源引用、名称、数量和接口入口，不重复整组参数；两种入口都不存在时保留调用所需接口。独立声明与 Harness Codemode 的 `prepareLoadout` 共用逐工具调用面和 schema 判定。再次选中已激活工具时，正文省略重复接口。部分交付通过有界的 `partialReason` 说明原因，完整诊断保留在 details 中。
 
 `src/capability/codemode.ts` 注册 Codemode，使用 `@earendil-works/pi-codemode` 的沙盒、解析和声明渲染能力。`codemode-renderer.ts` 负责 TUI 展示。`native-discovery.ts` 在 MCP 注册时保留原始工具名，`tool-surface.ts` 以原名匹配配置，区分 Pi 统一标为 `deferred` 的两种调用面。会话内的扩展通过事件总线共享这份记录。
 
-`codemode-catalog.ts` 统一判定资源准入与[名称优先级](interface-contract.md#原生发现入口与-codemode)。提示词和沙箱分别按当前状态构建目录。脚本启动时确定普通工具集合，沙箱的 `ALL_TOOLS` 和 `tools` 使用这份快照。已准入的 pending namespace 就绪后，按名称查询、执行和错误提示只补入该 namespace 中获准的新成员，不重新加载其他工具。
+`codemode-catalog.ts` 统一判定资源准入与[名称优先级](interface-contract.md#原生发现入口与-codemode)。`prepareLoadout` 按 Pi 本次传入的启用集合判定冲突；钩子内读取的活动列表可能仍属上一次加载。宿主只保留冲突工具名供顶层调用和声明查询复用，执行时另查实时权限。提示词和沙箱分别按当前状态构建目录。脚本启动时确定普通工具集合，沙箱的 `ALL_TOOLS` 和 `tools` 使用这份快照。已准入的 pending namespace 就绪后，按名称查询、执行和错误提示只补入该 namespace 中获准的新成员，不重新加载其他工具。
 
 受控模块加载（`src/capability/module-loader.ts`、`src/capability/module-runtime.ts`）在进入沙盒前解析静态字符串字面量的 `importModule(...)` 依赖图、校验路径与大小／深度／循环限制，并在沙盒内同步返回缓存的 `module.exports` 对象；模块只提供代码，不授予额外工具权限。`sleep(ms)` 绑定当前执行取消信号、deadline 与代次围栏。顶层调用与活跃 Codemode 嵌套调用通过宿主维护的活跃 `toolCallId` 集合严格区分：非 Codemode 嵌套调用不能获得 `codemode-only` 权限，模型侧 `<capabilities>` 与发现结果不再暴露原始 Pi `exposure` 枚举。
 

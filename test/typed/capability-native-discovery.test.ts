@@ -16,6 +16,9 @@ import capabilityExtension from '../../src/capability/extension.ts';
 import { CAPABILITY_STEP_TOOL_NAME } from '../../src/capability/contracts.ts';
 import type { CapabilityStepFeedback } from '../../src/capability/agent.ts';
 import { installCapabilityMcp } from '../../src/capability/native-discovery.ts';
+import { appendCodemodeMode } from '../../src/capability/codemode-mode.ts';
+import { independentDeclarations } from '../../src/capability/declaration-visibility.ts';
+import { queryToolAccess } from '../../src/capability/tool-access-view.ts';
 import { setCapabilityParent } from '../../src/capability/scope.ts';
 import { waitFor } from '../../test-support/async.ts';
 
@@ -323,6 +326,9 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
       '/** Agent shared module. */',
       'module.exports = { source: "agent", value() { return "AGENT_MODULE_OK"; } };',
     ].join('\n'));
+    for (const name of ['direct_mod', 'script_mod']) {
+      await writeFile(path.join(agentDir, 'codemode-modules', name + '.js'), `module.exports = "${name}";`);
+    }
     const runtime = await ModelRuntime.create({ authPath: path.join(cwd, 'auth.json'), modelsPath: null, refreshOnCreate: false });
     const model = runtime.getModel('openai-codex', 'gpt-6.1-sol');
     assert.ok(model);
@@ -334,14 +340,31 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
       usage: { input: 1, output: 1, totalTokens: 2, cacheRead: 0, cacheWrite: 0,
         cost: { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0 } },
     } as AssistantMessage);
+    const mcpTool = 'mcp__docs__inspect';
+    const attempts = ['direct_mod', mcpTool, 'projected_direct', 'script_mod'];
+    let only = false;
     let step = 0;
     runtime.streamSimple = (_model, context) => {
       if (++step === 1) {
         directory = getCurrentSystemMessage(context.messages)?.sections?.['codemode'] ?? '';
         declared = getCurrentTools(context.messages);
       }
-      const message = step === 1
-        ? response([{ type: 'toolCall', id: 'call-catalog', name: 'codemode', arguments: { code: `
+      let message: AssistantMessage;
+      if (only && step === 1) {
+        message = response(attempts.map(name => ({
+          type: 'toolCall', id: 'direct-' + name, name, arguments: {},
+        })), 'toolUse');
+      } else if (only && step === 2) {
+        message = response([{ type: 'toolCall', id: 'only-catalog', name: 'codemode', arguments: { code: `
+          const listed = ALL_TOOLS.map(t => t.name);
+          for (const name of ['direct_mod', 'script_mod', 'mcp__docs__inspect']) {
+            if (listed.includes(name) || name in tools) throw Error('sandbox exposed ' + name);
+          }
+          if ((await describe('docs')).name !== 'reports') throw Error('wrong namespace owner');
+          return [importModule('direct_mod'), importModule('script_mod'), await tools.projected_direct({})];
+        ` } }], 'toolUse');
+      } else if (step === 1) {
+        message = response([{ type: 'toolCall', id: 'call-catalog', name: 'codemode', arguments: { code: `
             const listed = ALL_TOOLS.map((tool) => tool.name);
             if (!listed.includes('active_deferred')) throw Error('active peer missing');
             for (const name of ['shared_mod', 'inactive_codemode', 'inactive_deferred']) {
@@ -353,8 +376,8 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
             try { await tools.shared_mod({}); } catch { blocked = true; }
             if (!blocked) throw Error('shadowed tool was callable');
             return [importModule('shared_mod').value(), await tools.active_deferred({})];
-          ` } }], 'toolUse')
-        : response([{ type: 'text', text: 'Done' }], 'stop');
+          ` } }], 'toolUse');
+      } else message = response([{ type: 'text', text: 'Done' }], 'stop');
       const stream = new AssistantMessageEventStream();
       stream.push({ type: 'done', reason: message.stopReason as 'stop' | 'toolUse', message });
       stream.end();
@@ -371,11 +394,12 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
         capabilityExtension(api);
         const register = (
           name: string,
-          exposure: 'codemode' | 'deferred',
+          exposure: 'direct' | 'codemode' | 'deferred',
           description: string,
           outputSchema: Record<string, unknown>,
+          namespace?: { name: string; aliases: string[] },
         ) => api.registerTool({
-          name, label: name, description, exposure, defaultActive: false,
+          name, label: name, description, exposure, defaultActive: false, namespace,
           outputSchema, parameters: { type: 'object', properties: {} },
           execute: async () => {
             extensionCalls.push(name);
@@ -386,6 +410,29 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
         register('active_deferred', 'deferred', 'Active deferred tool', { type: 'object', properties: { ok: { type: 'boolean' } } });
         register('inactive_codemode', 'codemode', 'Inactive codemode tool', { type: 'string' });
         register('inactive_deferred', 'deferred', 'Inactive deferred tool', { type: 'string' });
+        register('direct_mod', 'direct', 'Shadowed by a module', { type: 'string' });
+        register('script_mod', 'codemode', 'Script only', { type: 'string' });
+        register('projected_direct', 'direct', 'Projected direct tool', { type: 'string' });
+        register('alias_owner', 'codemode', 'Own the docs alias', { type: 'string' }, { name: 'reports', aliases: ['docs'] });
+        installCapabilityMcp(api, {
+          loadConfig: () => ({ errors: [], autoEnableCodemode: false, servers: [
+            { name: 'docs', source: 'test', config: { command: 'unused', exposure: 'direct' } },
+          ] }),
+          createTransport: () => offlineMcpTransport(message => {
+            if (message.method === 'initialize') return {
+              protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'docs', version: '1' },
+            };
+            if (message.method === 'tools/list') return { tools: [
+              { name: 'inspect', description: 'Inspect', inputSchema: { type: 'object', properties: {} } },
+            ] };
+            if (message.method === 'tools/call') {
+              extensionCalls.push(mcpTool);
+              return { content: [{ type: 'text', text: 'MCP_OK' }] };
+            }
+            return {};
+          }),
+          logPath: path.join(cwd, 'mcp.log'),
+        });
       },
     };
     const resourceLoader = new DefaultResourceLoader({
@@ -408,7 +455,6 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
     const text = result.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
     assert.match(text, /\["AGENT_MODULE_OK","ACTIVE_DEFERRED_OK"\]/);
     assert.deepEqual(extensionCalls, ['active_deferred'], 'the shadowed extension tool never executes');
-    assert.deepEqual(extensionCalls, ['active_deferred'], 'the shadowed extension tool never executes');
 
     assert.match(directory, /active_deferred/, 'active deferred extension remains in the Codemode directory');
     assert.doesNotMatch(directory, /shared_mod/, 'shadowed extension tool is absent from the Codemode directory');
@@ -421,6 +467,42 @@ test('real SDK Codemode catalog applies module priority to prompts, declarations
     assert.ok(nativeActive, 'active deferred tool is declared natively');
     assert.match(nativeActive.description ?? '', /Codemode: `tools\.active_deferred\(args\)`/,
       'native description advertises the callable Codemode tool');
+
+    only = true;
+    step = 0;
+    extensionCalls.length = 0;
+    appendCodemodeMode(pi, 'only');
+    await waitFor(() => pi!.getAllTools().some(tool => tool.name === mcpTool));
+    await session.prompt('/capability activate ' + [...attempts, 'alias_owner'].join(' '));
+    await session.prompt('Check direct and sandbox calls after switching to only mode');
+    const names = new Set(declared.map(tool => tool.name));
+    assert.ok(names.has('direct_mod') && names.has(mcpTool));
+    assert.ok(!names.has('projected_direct') && !names.has('script_mod'));
+    assert.doesNotMatch(directory, /direct_mod|script_mod|mcp__docs__inspect/);
+    assert.match(directory, /projected_direct/);
+    const results = session.messages.filter(m => m.role === 'toolResult');
+    for (const name of attempts) {
+      const call = results.find(m => m.toolCallId === 'direct-' + name);
+      assert.ok(call);
+      assert.equal(call.isError, name === 'projected_direct' || name === 'script_mod', name);
+    }
+    const nested = results.find(m => m.toolCallId === 'only-catalog');
+    assert.ok(nested);
+    assert.equal(nested.isError, false, JSON.stringify(nested.content));
+    assert.match(nested.content.map(part => part.type === 'text' ? part.text : '').join(''),
+      /\["direct_mod","script_mod","EXTENSION_CALLED"\]/);
+    assert.deepEqual(extensionCalls.sort(), ['direct_mod', mcpTool, 'projected_direct']);
+
+    const active = pi.getActiveTools();
+    const listing = queryToolAccess(pi, session.sessionManager.getBranch()).entries;
+    assert.equal(listing.find(entry => entry.name === 'script_mod')?.usable, false,
+      'the shadowed script-only tool has neither route');
+    assert.equal(listing.find(entry => entry.name === mcpTool)?.usable, true,
+      'the shadowed direct MCP tool retains a route');
+    pi.setActiveTools(active.filter(name => name !== 'alias_owner'));
+    assert.equal(independentDeclarations(pi)?.has(mcpTool), false, 'the MCP tool now wins its script route');
+    pi.setActiveTools(active);
+    assert.equal(independentDeclarations(pi)?.has(mcpTool), true, 'the alias owner takes it back');
     assert.deepEqual(errors, []);
   } finally {
     session?.dispose();

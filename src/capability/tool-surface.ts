@@ -50,6 +50,7 @@ export interface EffectiveToolSurfaceOptions {
   readonly codemodeActive: boolean;
   readonly codemodeMode?: string | undefined;
   readonly schemaWithheld?: boolean | undefined;
+  readonly shadowed?: boolean;
 }
 
 /**
@@ -456,6 +457,9 @@ export function resolveEffectiveToolSurface(
   options: EffectiveToolSurfaceOptions,
 ): ToolSurface {
   const base = resolveBaseToolSurface(tool, options.ledger);
+  // A catalog collision removes only the script route. It never grants a
+  // native route to a script-only tool or withholds a surviving declaration.
+  if (options.shadowed) return { ...base, codemode: false };
   const schema: ToolSchemaProjection = options.schemaWithheld && base.codemode ? 'on-demand' : 'inline';
   if (options.codemodeActive && options.codemodeMode === 'only'
     && base.direct && base.codemode && base.discovery === 'native'

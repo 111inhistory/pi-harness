@@ -215,7 +215,7 @@ export default function capabilityExtension(
     invalidateBranch();
     manager.dispose();
   });
-  const { declaredTools, isActiveCodemodeCall } = installNativeDiscoveryBoundary(pi, configFor);
+  const { declaredTools, shadowedTools, isActiveCodemodeCall } = installNativeDiscoveryBoundary(pi, configFor);
   /**
    * Publish the configured blacklist on this surface as the `startup` source.
    * The root sets it once per session; a child surface reads the root's policy
@@ -291,11 +291,10 @@ export default function capabilityExtension(
       refs: configFor(ctx).capability.lazySchemas,
       selection: { mode: (name) => access.schemaMode(name) },
       tools: catalog.tools,
+      shadowed: shadowedTools(),
       codemodeUsable: active.includes('codemode') && catalog.names.has('codemode'),
     });
-    // Withheld declarations are not native declarations: dropping them here is
-    // what lets the canonical namespace guide render exactly once.
-    const declared = new Set([...declaredTools()].filter((name) => !plan.withheld.has(name)));
+    const declared = declaredTools();
     const nativeRulesRendered = !lastCustomPrompt;
     const guidance: ToolGuidance[] = [
       ...registeredToolGuidance(catalog.tools, [], callable, declared, access.loadedContainers, plan.withheld, nativeRulesRendered),
@@ -437,8 +436,13 @@ export default function capabilityExtension(
     const codemodeActive = active.has('codemode');
     const codemodeMode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
     const ledger = mcpSurfaceLedger(pi);
-    const surface = resolveEffectiveToolSurface(tool, { ledger, codemodeActive, codemodeMode });
     const fromCodemode = isActiveCodemodeCall(event.parentToolCallId);
+    const surface = resolveEffectiveToolSurface(tool, {
+      ledger, codemodeActive, codemodeMode,
+      // Nested calls have already won their own script's catalog, including
+      // pending members which may have settled after the loadout was built.
+      shadowed: !fromCodemode && codemodeActive && shadowedTools().has(tool.name),
+    });
     const admission = createToolAdmission(pi, branch);
 
     if (!fromCodemode) {
@@ -556,7 +560,7 @@ export default function capabilityExtension(
       const toolCallId = 'toolCallId' in invocation ? invocation.toolCallId : undefined;
       const { cwd, modelRegistry, sessionManager } = ctx;
       const branch = () => sessionManager.getBranch();
-      const lazyNames = lazyGroupMemberNames(pi, config, branch());
+      const lazyNames = lazyGroupMemberNames(pi, config, branch(), shadowedTools());
       const snapshot = captureInheritedContext(pi, ctx, toolCallId);
       const runService = { agentDir, projectTrusted: ctx.isProjectTrusted() };
       // The retrieval session's model calls belong to this branch's totals. A
@@ -707,9 +711,9 @@ export default function capabilityExtension(
           const withInterfaces = supplySelectedToolInterfaces(capabilityToolDelta(result, run.previouslyActive), pi);
           const access = createToolAccessView(pi, branch);
           const projected = run.activation === undefined ? withInterfaces : capabilityModelResult(withInterfaces, capabilityInterfaceSources(
-            run.activation.active, declaredTools,
+            run.activation.active, declaredTools, shadowedTools(),
             createEligibleToolCatalog(pi, { blocked: tool => access.blocked(tool.name) }).names.has('codemode'),
-            lazySelectedNames(pi, config, run.activation.active, branch),
+            lazyGroupMemberNames(pi, config, branch, shadowedTools()),
           ));
           return {
             content: [{ type: 'text', text: JSON.stringify(capabilityPublicResult(projected)) }],
@@ -1033,38 +1037,17 @@ function appendLazyModelOnlyAdvisory(
 function capabilityInterfaceSources(
   active: ReadonlySet<string>,
   declaredTools: () => ReadonlySet<string>,
+  shadowed: ReadonlySet<string>,
   codemodeAllowed: boolean,
   lazyNames?: ReadonlySet<string> | undefined,
 ): CapabilityInterfaceSources {
   return {
     declared: declaredTools(),
     ...(active.has("codemode") && codemodeAllowed
-      ? { queryable: new Set([...active].filter((name) => name !== "codemode")) }
+      ? { queryable: new Set([...active].filter((name) => name !== "codemode" && !shadowed.has(name))) }
       : {}),
     ...(lazyNames === undefined ? {} : { lazyNames }),
   };
-}
-
-/**
- * Selected, active members of a configured lazy group while the lazy projection
- * is live. Their names stay in the compact model result because the schemas are
- * withheld from every declaration.
- */
-function lazySelectedNames(
-  pi: ExtensionAPI,
-  config: HarnessConfig,
-  active: ReadonlySet<string>,
-  branch: readonly unknown[] | null,
-): ReadonlySet<string> | undefined {
-  if (!lazySchemasActive(pi, branch)) return undefined;
-  const tools = pi.getAllTools();
-  const view = createToolAccessView(pi, branch, tools);
-  const plan = planNoSchema({
-    host: pi, branch, refs: config.capability.lazySchemas,
-    selection: { mode: (name) => view.schemaMode(name) }, tools,
-  });
-  const names = new Set([...plan.withheld].filter((name) => active.has(name)));
-  return names.size === 0 ? undefined : names;
 }
 
 /** Every registered member of a configured lazy group while the projection is live. */
@@ -1072,12 +1055,13 @@ function lazyGroupMemberNames(
   pi: ExtensionAPI,
   config: HarnessConfig,
   branch: readonly unknown[] | null,
+  shadowed: ReadonlySet<string>,
 ): ReadonlySet<string> {
   if (!lazySchemasActive(pi, branch)) return new Set();
   const tools = pi.getAllTools();
   const view = createToolAccessView(pi, branch, tools);
   const plan = planNoSchema({
-    host: pi, branch, refs: config.capability.lazySchemas,
+    host: pi, branch, shadowed, refs: config.capability.lazySchemas,
     selection: { mode: (name) => view.schemaMode(name) }, tools,
   });
   return plan.withheld;

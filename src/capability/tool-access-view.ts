@@ -7,6 +7,7 @@
  */
 
 import { effectiveCodemodeMode } from './codemode-mode.ts';
+import { shadowedCodemodeTools } from './declaration-visibility.ts';
 import { matchesLazySchemaRef, parseLazySchemaRefs, type LazySchemaRefs } from './lazy-schemas.ts';
 import { createCapabilityScopeView, type CapabilityScopeView } from './scope.ts';
 import { matchesToolTarget, type ToolTarget, type ToolTargetKind, type ToolTargetRecord } from './targets.ts';
@@ -466,6 +467,7 @@ export function queryToolAccess(
   const lazyRefs: LazySchemaRefs = parseLazySchemaRefs(options.schemaRefs);
   const codemodeFacts = view.facts('codemode');
   const codemodeAvailable = active.has('codemode') && codemodeFacts.requested && scope.allows('codemode');
+  const shadowed = codemodeAvailable ? shadowedCodemodeTools(host) : undefined;
   const ledger = mcpSurfaceLedger(host);
   const eligible = (name: string): boolean => {
     const tool = byName.get(name);
@@ -473,7 +475,9 @@ export function queryToolAccess(
   };
   const reachable = (name: string): boolean => {
     const tool = byName.get(name);
-    return tool !== undefined && surfaceReachability(resolveBaseToolSurface(tool, ledger), { codemodeAvailable }) === null;
+    return tool !== undefined && surfaceReachability(resolveBaseToolSurface(tool, ledger), {
+      codemodeAvailable: codemodeAvailable && !shadowed?.has(name),
+    }) === null;
   };
 
   const names = new Set<string>();
@@ -530,7 +534,7 @@ export function queryToolAccess(
       usable: tool !== undefined && isEligible && isActive && facts.requested && reachable(name),
       schemaMode: facts.schemaMode,
       configLazy: matchesLazySchemaRef(lazyRefs, name, tool?.namespace),
-      schemaWithheld: facts.schemaWithheld && isActive,
+      schemaWithheld: facts.schemaWithheld && isActive && !shadowed?.has(name),
     };
     if (options.category !== undefined && listing.category !== options.category) continue;
     if (!matchesFilter(needle, listing)) continue;

@@ -69,10 +69,13 @@ export function installNativeDiscoveryBoundary(
   // The native loadout owns the real declaration mask (hidden declarations plus
   // lazy schemas). Publish it so permission changes can remove a tool at once
   // when it has no independent declaration left.
-  setIndependentDeclarations(pi, codemode.declaredTools, (branch, selected) => {
-    const admission = createToolAdmission(pi, branch);
-    const active = new Set([...pi.getActiveTools(), ...selected]);
-    return codemode.previewLazyTools(active, admission.admits, admission.admitsPendingServer);
+  setIndependentDeclarations(pi, codemode.declaredTools, {
+    shadowed: codemode.shadowedTools,
+    preview(branch, selected) {
+      const admission = createToolAdmission(pi, branch);
+      const active = new Set([...pi.getActiveTools(), ...selected]);
+      return codemode.previewLazyTools(active, admission.admits, admission.admitsPendingServer);
+    },
   });
 
   pi.on('tool_call', (event, ctx) => {

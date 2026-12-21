@@ -16,6 +16,7 @@ import capabilityExtension from '../../src/capability/extension.ts';
 import { CAPABILITY_STEP_TOOL_NAME } from '../../src/capability/contracts.ts';
 import type { CapabilityStepFeedback } from '../../src/capability/agent.ts';
 import { installCapabilityMcp } from '../../src/capability/native-discovery.ts';
+import { queryToolAccess } from '../../src/capability/tool-access-view.ts';
 import { waitFor } from '../../test-support/async.ts';
 
 test('only mode + lazySchemas keeps matched group names but withholds only the schema from declarations and the Codemode directory', async () => {
@@ -322,6 +323,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     assert.ok(pi);
     pi.registerTool({
       name: 'fixture-late', label: 'Fixture late', description: 'Late undiscovered report.',
+      promptGuidelines: ['LATE_REPORT_GUIDELINE'],
       namespace: { name: 'reports', description: 'Search document reports' }, defaultActive: false,
       parameters: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
       async execute(_id, input) {
@@ -375,6 +377,24 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     assert.ok(lateResult?.role === 'toolResult');
     assert.equal(lateResult.isError, false, JSON.stringify(lateResult.content));
     assert.deepEqual(lateReports, [{ title: 'late' }], 'the withheld tool executes through the sandbox');
+
+    // The recorded preference survives a later collision, but the loadout
+    // and the command/RPC listing must describe the actual current route.
+    const lateListing = () => queryToolAccess(pi!, session!.sessionManager.getBranch())
+      .entries.find((entry) => entry.name === 'fixture-late')!;
+    await writeFile(modulePath, 'module.exports = {};');
+    await inspectTurn('Inspect the report while a module owns its name');
+    assert.ok(getCurrentTools(requests.at(-1)!.messages as never).some((entry) => entry.name === 'fixture-late'));
+    const guidanceCount = () => JSON.stringify(getCurrentSystemMessage(requests.at(-1)!.messages as never)?.sections)
+      .split('LATE_REPORT_GUIDELINE').length - 1;
+    assert.equal(guidanceCount(), 1, 'the native rule is not repeated as lazy guidance');
+    assert.equal(lateListing().schemaMode, 'no-schema');
+    assert.equal(lateListing().schemaWithheld, false);
+    await rm(modulePath);
+    await inspectTurn('Inspect the report after removing the colliding module');
+    assert.ok(!getCurrentTools(requests.at(-1)!.messages as never).some((entry) => entry.name === 'fixture-late'));
+    assert.equal(lateListing().schemaWithheld, true);
+    assert.equal(guidanceCount(), 1, 'lazy guidance returns with the script route');
 
     // A dynamic member covered only by the local blacklist is denied. Base
     // membership then overrides that same recorded ban (the ban stays stored),

@@ -146,7 +146,7 @@ export interface NoSchemaSelection {
 }
 
 /** Why a requested no-schema tool is not withheld right now. */
-export type NoSchemaInactiveReason = 'codemode_unavailable' | 'mode_not_only' | 'model_only';
+export type NoSchemaInactiveReason = 'codemode_unavailable' | 'mode_not_only' | 'model_only' | 'shadowed';
 
 /**
  * One operation's no-schema projection.
@@ -171,6 +171,7 @@ export interface NoSchemaPlanInput {
   readonly selection: NoSchemaSelection;
   /** One registry snapshot for this operation; the caller already has it. */
   readonly tools: readonly NoSchemaTool[];
+  readonly shadowed?: ReadonlySet<string>;
   /**
    * Whether Codemode has a usable call path now (active, requested, eligible).
    * Omit when the caller has not narrowed it; another `getActiveTools` read is
@@ -246,6 +247,10 @@ export function planNoSchema(input: NoSchemaPlanInput): NoSchemaPlan {
     }
     if (!gate.active) {
       inactive.set(tool.name, gate.reason ?? 'codemode_unavailable');
+      continue;
+    }
+    if (input.shadowed?.has(tool.name)) {
+      inactive.set(tool.name, 'shadowed');
       continue;
     }
     withheld.add(tool.name);

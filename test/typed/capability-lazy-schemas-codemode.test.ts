@@ -8,7 +8,7 @@ import { DEFAULT_HARNESS_CONFIG, type HarnessConfig } from '../../src/harness-co
 function registrationFixture(mode: 'on' | 'only') {
   const definitions = new Map<string, ToolDefinition>();
   const handlers = new Map<string, unknown[]>();
-  let active = ['codemode', 'gate'];
+  let active = ['gate'];
   const pi = {
     registerTool: (tool: ToolDefinition) => { definitions.set(tool.name, tool); },
     registerCommand: () => {},
@@ -19,7 +19,19 @@ function registrationFixture(mode: 'on' | 'only') {
     getAllTools: () => [...definitions.values()],
     appendEntry: () => {},
   } as unknown as ExtensionAPI;
-  return { pi, definitions, handlers };
+  const applyLoadout = (members: AgentTool[]) => {
+    // Like Pi, publish the new active set only after prepareLoadout returns.
+    const declared = [tool('codemode'), ...members];
+    const changes = definitions.get('codemode')!.prepareLoadout!({
+      declared, callable: members, registered: declared,
+      getExposure: (name) => definitions.get(name)!.exposure ?? 'direct',
+      getNamespace: (name) => definitions.get(name)!.namespace,
+      getPromptGuidelines: (name) => definitions.get(name)!.promptGuidelines ?? [],
+    });
+    pi.setActiveTools(declared.map((entry) => entry.name));
+    return changes;
+  };
+  return { pi, handlers, applyLoadout };
 }
 
 function lazyConfig(refs: readonly string[]): HarnessConfig {
@@ -70,7 +82,7 @@ const namespaceOf = (name: string) => name.startsWith('mcp__docs')
   : { name: 'mcp__other', aliases: ['other'] };
 
 test('only mode + lazySchemas hides matched groups from the Codemode directory and declarations', () => {
-  const { pi, definitions, handlers } = registrationFixture('only');
+  const { pi, applyLoadout, handlers } = registrationFixture('only');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
@@ -85,12 +97,7 @@ test('only mode + lazySchemas hides matched groups from the Codemode directory a
     (name) => namespaceOf(name),
     (name) => (name === 'mcp__docs__search' ? ['LAZY_GUIDE'] : ['PEER_GUIDE']),
   );
-  pi.setActiveTools(['codemode', 'mcp__docs__search', 'mcp__other__run']);
-  const changes = definitions.get('codemode')!.prepareLoadout!({
-    declared: tools, callable: tools, registered: tools,
-    getExposure: () => 'codemode', getNamespace: (name) => namespaceOf(name),
-    getPromptGuidelines: (name) => (name === 'mcp__docs__search' ? ['LAZY_GUIDE'] : ['PEER_GUIDE']),
-  });
+  const changes = applyLoadout(tools);
   const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('mcp__docs__search'), 'the lazy member declaration is suppressed');
@@ -108,7 +115,7 @@ test('only mode + lazySchemas hides matched groups from the Codemode directory a
 });
 
 test('a tool:// ref withholds the first ungrouped tool and leaves its peers declared and listed', () => {
-  const { pi, definitions, handlers } = registrationFixture('only');
+  const { pi, applyLoadout, handlers } = registrationFixture('only');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://fixture-report']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
@@ -116,11 +123,7 @@ test('a tool:// ref withholds the first ungrouped tool and leaves its peers decl
   const report = tool('fixture-report');
   const peer = tool('fixture-sibling');
   registerFixtureTools(pi, [report, peer], () => 'deferred', () => undefined, () => []);
-  pi.setActiveTools(['codemode', 'fixture-report', 'fixture-sibling']);
-  const changes = definitions.get('codemode')!.prepareLoadout!({
-    declared: [report, peer], callable: [report, peer], registered: [report, peer],
-    getExposure: () => 'deferred', getNamespace: () => undefined, getPromptGuidelines: () => [],
-  });
+  const changes = applyLoadout([report, peer]);
   const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('fixture-report'), 'only the exact tool ref is withheld');
@@ -134,7 +137,7 @@ test('a tool:// ref withholds the first ungrouped tool and leaves its peers decl
 });
 
 test('a recorded per-tool no-schema mode withholds exactly that tool without config refs', () => {
-  const { pi, definitions, handlers } = registrationFixture('only');
+  const { pi, applyLoadout, handlers } = registrationFixture('only');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig([]));
   const branch = [
     { type: 'custom', customType: 'capability-tool-base', data: { version: 1, baseline: ['fixture-report', 'fixture-other'] } },
@@ -146,11 +149,7 @@ test('a recorded per-tool no-schema mode withholds exactly that tool without con
   const report = tool('fixture-report');
   const peer = tool('fixture-other');
   registerFixtureTools(pi, [report, peer], () => 'deferred', () => undefined, () => []);
-  pi.setActiveTools(['codemode', 'fixture-report', 'fixture-other']);
-  const changes = definitions.get('codemode')!.prepareLoadout!({
-    declared: [report, peer], callable: [report, peer], registered: [report, peer],
-    getExposure: () => 'deferred', getNamespace: () => undefined, getPromptGuidelines: () => [],
-  });
+  const changes = applyLoadout([report, peer]);
   const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('fixture-report'), 'the recorded mode withholds the tool');
@@ -163,7 +162,7 @@ test('a recorded per-tool no-schema mode withholds exactly that tool without con
 });
 
 test('the Codemode declaration itself can never be withheld', () => {
-  const { pi, definitions, handlers } = registrationFixture('only');
+  const { pi, applyLoadout, handlers } = registrationFixture('only');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://codemode']));
   const branch = [
     { type: 'custom', customType: 'capability-tool-base', data: { version: 1, baseline: ['codemode'] } },
@@ -172,12 +171,7 @@ test('the Codemode declaration itself can never be withheld', () => {
   const ctx = { sessionManager: { getBranch: () => branch } } as unknown as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
-  const codemodeTool = tool('codemode');
-  pi.setActiveTools(['codemode']);
-  const changes = definitions.get('codemode')!.prepareLoadout!({
-    declared: [codemodeTool], callable: [codemodeTool], registered: [codemodeTool],
-    getExposure: () => 'model-only', getNamespace: () => undefined, getPromptGuidelines: () => [],
-  });
+  const changes = applyLoadout([]);
 
   assert.equal(changes?.hiddenDeclarations?.includes('codemode') ?? false, false,
     'the sole execution entry keeps its native declaration');
@@ -185,18 +179,14 @@ test('the Codemode declaration itself can never be withheld', () => {
 });
 
 test('lazySchemas is inert when Codemode is not in only mode', () => {
-  const { pi, definitions, handlers } = registrationFixture('on');
+  const { pi, applyLoadout, handlers } = registrationFixture('on');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
   const docs = tool('mcp__docs__search');
   registerFixtureTools(pi, [docs], () => 'deferred', (name) => namespaceOf(name), () => []);
-  pi.setActiveTools(['codemode', 'mcp__docs__search']);
-  const changes = definitions.get('codemode')!.prepareLoadout!({
-    declared: [docs], callable: [docs], registered: [docs],
-    getExposure: () => 'deferred', getNamespace: (name) => namespaceOf(name), getPromptGuidelines: () => [],
-  });
+  const changes = applyLoadout([docs]);
   const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.equal(changes?.hiddenDeclarations?.includes('mcp__docs__search') ?? false, false, 'on mode keeps the native declaration behaviour');

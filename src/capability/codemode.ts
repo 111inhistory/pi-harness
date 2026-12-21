@@ -96,6 +96,7 @@ export interface CodemodeToolDetails {
 
 export interface CapabilityCodemodePort {
   readonly declaredTools: () => ReadonlySet<string>;
+  readonly shadowedTools: () => ReadonlySet<string>;
   readonly previewLazyTools: (
     active: ReadonlySet<string>, admits: (name: string) => boolean, pendingAllowed: (server: string) => boolean,
   ) => ReadonlySet<string>;
@@ -467,6 +468,9 @@ export function installCapabilityCodemode(
   pendingToolAllowedFor: (ctx: ExtensionToolContext) => (name: string, server: string) => boolean = (ctx) => (_name, server) => pendingAllowedFor(ctx)(server),
 ): CapabilityCodemodePort {
   let hiddenDeclarations = new Set<string>();
+  // Keep only names from the current loadout. Calls must not rescan module
+  // directories or retain executable tools, module sources or SDK contexts.
+  let shadowed: ReadonlySet<string> = new Set();
   let preserveCustomPrompt = false;
   let currentContext: ExtensionContext | undefined;
   let generation = 0;
@@ -494,21 +498,38 @@ export function installCapabilityCodemode(
     return manager === undefined || typeof manager.getBranch !== 'function' ? null : manager.getBranch();
   };
 
+  const sessionCatalog = (
+    active: ReadonlySet<string>,
+    admits: (name: string) => boolean,
+    pendingAllowed: ((server: string) => boolean) | undefined,
+    codemodeMode: 'on' | 'only',
+    registered = pi.getAllTools(),
+  ) => buildCodemodeCatalog({
+    registered, active, admits, codemodeMode,
+    ledger: mcpSurfaceLedger(pi),
+    modules: preparePresetModules().list(),
+    pending: pendingAllowed === undefined ? [] : filterPendingNamespaces(
+      pi.getPendingNamespaces?.() ?? [], admits, pendingAllowed,
+    ),
+  });
+
   const computeWithheld = (
     branch: readonly unknown[] | null,
     active: ReadonlySet<string>,
     tools: readonly { readonly name: string; readonly exposure?: string | undefined; readonly namespace?: { readonly name: string; readonly aliases?: readonly string[] } | undefined }[],
+    excluded: ReadonlySet<string>,
   ): ReadonlySet<string> => {
     const config = currentContext ? configFor(currentContext) : DEFAULT_HARNESS_CONFIG;
     const view = createToolAccessView(pi, branch, tools);
     const plan = planNoSchema({
-      host: pi,
+      host: { getActiveTools: () => [...active], getSettings: () => pi.getSettings?.() },
       branch,
       refs: config.capability.lazySchemas,
       selection: { mode: view.schemaMode },
       tools,
+      shadowed: excluded,
     });
-    return new Set([...plan.withheld].filter((name) => active.has(name)));
+    return plan.withheld;
   };
 
   pi.registerTool({
@@ -536,11 +557,14 @@ export function installCapabilityCodemode(
         exposure: loadout.getExposure(tool.name),
         namespace: loadout.getNamespace(tool.name),
       }));
-      const lazy = computeWithheld(branch, active, catalog);
+      // Pi still reports the previous active set inside this hook. Include
+      // every incoming declaration, including script-only namespace owners.
+      const snapshot = sessionCatalog(active, admits,
+        currentContext === undefined ? undefined : pendingAllowedFor(currentContext), effectiveMode);
+      const lazy = computeWithheld(branch, active, catalog, snapshot.shadowedTools);
       const codemodeActive = active.has('codemode');
-
       const hidden: string[] = [];
-      const descriptionTargets: { readonly tool: (typeof loadout.declared)[number]; readonly output: string }[] = [];
+      const descriptions: Record<string, string> = {};
       for (const tool of loadout.declared) {
         const surface = resolveEffectiveToolSurface(
           {
@@ -553,6 +577,7 @@ export function installCapabilityCodemode(
             codemodeActive,
             codemodeMode: effectiveMode,
             schemaWithheld: lazy.has(tool.name),
+            shadowed: snapshot.shadowedTools.has(tool.name),
           },
         );
         if (!surface.direct || surface.schema === 'on-demand') {
@@ -561,29 +586,12 @@ export function installCapabilityCodemode(
         }
         if (effectiveMode !== 'only' && surface.codemode && admits(tool.name)) {
           const output = describeToolOutput(tool.name, (tool.outputSchema ?? { type: 'string' }) as CodemodeJsonSchema);
-          if (output !== undefined) descriptionTargets.push({ tool, output });
+          if (output !== undefined) {
+            descriptions[tool.name] = `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${output}.`;
+          }
         }
       }
-      const descriptions: Record<string, string> = {};
-      if (descriptionTargets.length > 0) {
-        const codemodeCatalog = buildCodemodeCatalog({
-          registered: pi.getAllTools(),
-          tools: loadout.registered,
-          active,
-          admits,
-          ledger,
-          codemodeMode: effectiveMode,
-          modules: preparePresetModules().list(),
-          pending: currentContext === undefined ? [] : filterPendingNamespaces(
-            pi.getPendingNamespaces?.() ?? [], admits, pendingAllowedFor(currentContext),
-          ),
-        });
-        const codemodeCallable = new Set(codemodeCatalog.visibleTools.map((tool) => tool.name));
-        for (const { tool, output } of descriptionTargets) {
-          if (!codemodeCallable.has(tool.name)) continue;
-          descriptions[tool.name] = `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${output}.`;
-        }
-      }
+      shadowed = snapshot.shadowedTools;
       hiddenDeclarations = new Set(hidden);
       if (hidden.length === 0 && Object.keys(descriptions).length === 0) return undefined;
       return {
@@ -1010,26 +1018,11 @@ export function installCapabilityCodemode(
 
     const branch = branchOf();
     const allTools = pi.getAllTools();
-    const catalog = allTools.map((tool) => ({
-      name: tool.name,
-      exposure: tool.exposure ?? 'direct',
-      namespace: tool.namespace,
-    }));
-    const lazy = computeWithheld(branch, active, catalog);
     const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
-    const ledger = mcpSurfaceLedger(pi);
-    const admits = permitsDeclarationFor();
-    const pendingAllowed = pendingAllowedFor(ctx);
-    const pending = filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], admits, pendingAllowed);
-    const snapshot = buildCodemodeCatalog({
-      registered: allTools,
-      active,
-      admits,
-      ledger,
-      codemodeMode: mode,
-      modules: preparePresetModules().list(),
-      pending,
-    });
+    const snapshot = sessionCatalog(active, permitsDeclarationFor(), pendingAllowedFor(ctx), mode, allTools);
+    // Guidance is assembled before Pi reapplies the loadout for this request.
+    shadowed = snapshot.shadowedTools;
+    const lazy = computeWithheld(branch, active, allTools, shadowed);
     const promptCatalog = promptCodemodeCatalog(snapshot);
     const rendered = codemodeSection(promptCatalog.catalog, Number.MAX_SAFE_INTEGER, promptCatalog.inline);
     const section = rendered === undefined
@@ -1043,13 +1036,9 @@ export function installCapabilityCodemode(
   });
 
   return {
+    shadowedTools: () => shadowed,
     previewLazyTools: (active, admits, pendingAllowed) => {
-      const snapshot = buildCodemodeCatalog({
-        registered: pi.getAllTools(), active, admits,
-        ledger: mcpSurfaceLedger(pi), codemodeMode: 'only',
-        modules: preparePresetModules().list(),
-        pending: filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], admits, pendingAllowed),
-      });
+      const snapshot = sessionCatalog(active, admits, pendingAllowed, 'only');
       return new Set(snapshot.visibleTools.map((tool) => tool.name));
     },
     declaredTools: () => {
@@ -1058,12 +1047,11 @@ export function installCapabilityCodemode(
       const codemodeActive = activeSet.has('codemode');
       const branch = branchOf();
       const catalog = pi.getAllTools();
-      const lazy = computeWithheld(branch, activeSet, catalog);
+      const lazy = computeWithheld(branch, activeSet, catalog, shadowed);
       const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
       const ledger = mcpSurfaceLedger(pi);
       const byName = new Map(catalog.map((tool) => [tool.name, tool]));
       return new Set(active.filter((name) => {
-        if (lazy.has(name)) return false;
         const registered = byName.get(name);
         if (registered === undefined) {
           return !codemodeActive || !hiddenDeclarations.has(name);
@@ -1073,8 +1061,9 @@ export function installCapabilityCodemode(
           codemodeActive,
           codemodeMode: mode,
           schemaWithheld: lazy.has(name),
+          shadowed: codemodeActive && shadowed.has(name),
         });
-        return surface.direct && (!codemodeActive || !hiddenDeclarations.has(name));
+        return surface.direct && surface.schema === 'inline';
       }));
     },
     isActiveCodemodeCall: (toolCallId: string | undefined): boolean =>

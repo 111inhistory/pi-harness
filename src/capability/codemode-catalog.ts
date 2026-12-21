@@ -62,6 +62,8 @@ interface CodemodeCatalogSnapshot {
   readonly modules: readonly ModuleDescriptor[];
   readonly permittedPending: readonly PendingNamespace[];
   readonly visibleTools: readonly CodemodeCatalogTool[];
+  /** Otherwise callable candidates that lost a tool or namespace claim. */
+  readonly shadowedTools: ReadonlySet<string>;
 }
 
 interface CodemodeCatalogOptions {
@@ -186,6 +188,7 @@ export function buildCodemodeCatalog(options: CodemodeCatalogOptions): CodemodeC
     { readonly namespace: CodemodeCatalogNamespace; readonly tools: string[]; readonly tier: number }
   >();
   const visibleTools: CodemodeCatalogTool[] = [];
+  const shadowedTools = new Set<string>();
   const admittedModules: ModuleDescriptor[] = [];
   const permittedPending: PendingNamespace[] = [];
 
@@ -226,9 +229,11 @@ export function buildCodemodeCatalog(options: CodemodeCatalogOptions): CodemodeC
 
   const tryClaimTool = (candidate: CatalogCandidate, tier: number): void => {
     const toolKeys = resourceNameKeys(candidate.name);
-    if (!canClaimAll(toolKeys)) return;
     const namespace = candidate.namespace;
-    if (namespace !== undefined && !claimNamespace(namespace, false, tier, toolKeys)) return;
+    if (!canClaimAll(toolKeys) || (namespace !== undefined && !claimNamespace(namespace, false, tier, toolKeys))) {
+      shadowedTools.add(candidate.name);
+      return;
+    }
     const decl = declaration(candidate, candidate.promptGuidelines);
     const discoveryTool: DiscoveryTool = {
       name: candidate.name,
@@ -333,6 +338,7 @@ export function buildCodemodeCatalog(options: CodemodeCatalogOptions): CodemodeC
     modules: admittedModules,
     permittedPending,
     visibleTools,
+    shadowedTools,
   };
 }
 
