@@ -80,6 +80,7 @@
       ],
       "tests": [
         "test/typed/capability-native-exposure.test.ts",
+        "test/typed/tool-surface.test.ts",
         "test/typed/capability-native-discovery.test.ts",
         "test/typed/capability-main-default-activation.test.ts",
         "test/typed/capability-mcp-reconnect.test.ts",

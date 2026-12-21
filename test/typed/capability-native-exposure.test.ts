@@ -61,7 +61,7 @@ function recordTextRequests(
   };
 }
 
-function offlineTransport(server: string, tool: string) {
+function offlineTransport(server: string, tool: string, calls?: string[]) {
   return offlineMcpTransport(message => {
     let result: unknown;
     if (message.method === 'initialize') {
@@ -69,6 +69,7 @@ function offlineTransport(server: string, tool: string) {
     } else if (message.method === 'tools/list') {
       result = { tools: [{ name: tool, description: `${server} tool`, inputSchema: { type: 'object', properties: {} } }] };
     } else if (message.method === 'tools/call') {
+      calls?.push(server);
       result = { content: [{ type: 'text', text: 'OK' }] };
     } else {
       result = { resources: [], resourceTemplates: [] };
@@ -154,9 +155,129 @@ test('MCP adapter preserves native tool exposure and keeps tools inactive', asyn
 });
 
 /**
- * Switching `codemode.mode` between `on` and `only` changes only the request
- * declaration projection. The set of active (enabled) tools must stay identical:
- * `only` hides direct declarations, it does not disable the tools.
+ * Raw `toolExposure` matching must use the original MCP tool name in Pi's exact,
+ * wildcard, server-default order. `read-item` normalizes to `read_item`, so a
+ * suffix guess would miss the exact raw override under a deferred server and
+ * wrongly allow a direct call; the reverse override must still allow one.
+ */
+test('raw toolExposure overrides decide the direct tool_call verdict through real Pi and offline MCP', { timeout: 30_000 }, async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-raw-mcp-exposure-'));
+  const oldAgentDir = process.env['PI_CODING_AGENT_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = path.join(cwd, 'agent');
+  let session: AgentSession | undefined;
+  let pi: ExtensionAPI | undefined;
+  const mcpCalls: string[] = [];
+  const errors: unknown[] = [];
+  try {
+    const runtime = await ModelRuntime.create({ authPath: path.join(cwd, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+    const model = runtime.getModel('openai-codex', 'gpt-6.1-sol');
+    assert.ok(model);
+    runtime.getAuth = async () => ({ auth: { apiKey: 'offline-only' }, env: {} });
+    runtime.hasConfiguredAuth = () => true;
+
+    const response = (content: unknown[], stopReason: 'stop' | 'toolUse'): AssistantMessage => ({
+      role: 'assistant', api: model.api, provider: model.provider, model: model.id,
+      content, stopReason, timestamp: Date.now(),
+      usage: { input: 1, output: 1, totalTokens: 2, cacheRead: 0, cacheWrite: 0,
+        cost: { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0 } },
+    } as AssistantMessage);
+    let step = 0;
+    runtime.streamSimple = () => {
+      const stream = new AssistantMessageEventStream();
+      const message = step === 0
+        ? response([{ type: 'toolCall', id: 'call-docs', name: 'mcp__docs__read_item', arguments: {} }], 'toolUse')
+        : step === 1
+          ? response([{ type: 'toolCall', id: 'call-mixed', name: 'mcp__mixed__read_item', arguments: {} }], 'toolUse')
+          : response([{ type: 'text', text: 'done' }], 'stop');
+      step += 1;
+      stream.push({ type: 'done', reason: message.stopReason as 'stop' | 'toolUse', message });
+      stream.end();
+      return stream;
+    };
+
+    const settingsManager = SettingsManager.inMemory({
+      retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: 'off',
+    });
+    const controlled = {
+      name: 'harness-raw-mcp-exposure',
+      factory(api: ExtensionAPI) {
+        pi = api;
+        capabilityExtension(api);
+        installCapabilityMcp(api, {
+          loadConfig: () => ({ errors: [], autoEnableCodemode: false, servers: [
+            {
+              name: 'docs', source: 'test',
+              config: { command: 'unused', exposure: 'deferred', toolExposure: { 'read-item': 'codemode', '*': 'deferred' } },
+            },
+            {
+              name: 'mixed', source: 'test',
+              config: { command: 'unused', exposure: 'codemode', toolExposure: { 'read-item': 'deferred' } },
+            },
+          ] }),
+          createTransport: (entry) => offlineTransport(entry.name, 'read-item', mcpCalls),
+          logPath: path.join(cwd, 'mcp.log'),
+        });
+      },
+    };
+    const resourceLoader = new DefaultResourceLoader({
+      cwd, agentDir: process.env['PI_CODING_AGENT_DIR']!, settingsManager,
+      noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+      extensionFactories: [controlled],
+    });
+    await resourceLoader.reload();
+    assert.deepEqual(resourceLoader.getExtensions().errors, []);
+    ({ session } = await createAgentSession({ cwd, agentDir: process.env['PI_CODING_AGENT_DIR']!, modelRuntime: runtime,
+      model, settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(cwd) }));
+    await session.bindExtensions({ onError: (error) => errors.push(error) });
+    assert.ok(pi);
+    await waitFor(() => pi!.getAllTools().some((entry) => entry.name === 'mcp__docs__read_item'));
+    await waitFor(() => pi!.getAllTools().some((entry) => entry.name === 'mcp__mixed__read_item'));
+
+    const docs = pi.getAllTools().find((entry) => entry.name === 'mcp__docs__read_item')!;
+    const mixed = pi.getAllTools().find((entry) => entry.name === 'mcp__mixed__read_item')!;
+    assert.equal(docs.exposure, 'deferred', 'Pi maps the raw codemode override to deferred');
+    assert.equal(mixed.exposure, 'deferred', 'Pi keeps the raw deferred override as deferred');
+
+    // Select both tools on the branch so only the direct guard decides.
+    session.sessionManager.appendCustomEntry(CAPABILITY_DISCOVERY_RECORD, {
+      version: 1,
+      result: {
+        status: 'ok', tools: [], skills: [],
+        mcp: [
+          { ref: 'tool://mcp__docs__read_item', name: 'mcp__docs__read_item', kind: 'tool', status: 'available', server: 'docs' },
+          { ref: 'tool://mcp__mixed__read_item', name: 'mcp__mixed__read_item', kind: 'tool', status: 'available', server: 'mixed' },
+        ],
+        coverage: { local: 'searched', remote: 'not_searched' },
+      },
+    });
+    pi.setActiveTools([...pi.getActiveTools(), 'mcp__docs__read_item', 'mcp__mixed__read_item']);
+
+    await session.prompt('Call both MCP tools directly');
+    const toolResults = session.messages.filter((message) => message.role === 'toolResult');
+    const docsResult = toolResults.find((message) => message.role === 'toolResult' && message.toolName === 'mcp__docs__read_item');
+    const mixedResult = toolResults.find((message) => message.role === 'toolResult' && message.toolName === 'mcp__mixed__read_item');
+    assert.ok(docsResult?.role === 'toolResult');
+    assert.ok(mixedResult?.role === 'toolResult');
+    assert.equal(docsResult.isError, true, 'raw codemode override under a deferred server blocks direct execution');
+    const docsText = docsResult.content
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text)
+      .join('\n');
+    assert.match(docsText, /Codemode/i);
+    assert.equal(mixedResult.isError, false, 'raw deferred override under a codemode server allows direct execution');
+    assert.deepEqual(mcpCalls, ['mixed'], 'only the directly callable MCP tool reached its server');
+    assert.deepEqual(errors, []);
+  } finally {
+    session?.dispose();
+    if (oldAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = oldAgentDir;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The declaration mask changes with mode, but the active set stays identical.
+ * The tool_call boundary independently enforces the effective call surface.
  */
 test('on vs only keeps the same active set and only hides direct declarations', () => {
   let mode: 'on' | 'only' = 'on';

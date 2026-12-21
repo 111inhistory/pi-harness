@@ -27,6 +27,7 @@ import {
   publishMcpSurfaceLedger,
   rawMcpToolExposure,
   recordMcpConfigServers,
+  recordMcpToolRegistration,
   resolveBaseToolSurface,
   resolveEffectiveToolSurface,
 } from '../../src/capability/tool-surface.ts';
@@ -78,11 +79,14 @@ function sharedBus() {
 test('resolveBaseToolSurface covers native, extension, and raw MCP exposure matrix', () => {
   const ledger = createMcpSurfaceLedger();
   recordMcpConfigServers(ledger, [
-    { name: 'srv-cm', config: { exposure: 'codemode', toolExposure: { 'read-item': 'direct', 'secret_*': 'hidden' } } },
+    { name: 'srv-cm', config: { exposure: 'codemode', toolExposure: { 'read-item': 'direct', 'secret-*': 'hidden' } } },
     { name: 'srv-def', config: { exposure: 'deferred' } },
     { name: 'srv-dir', config: { exposure: 'direct' } },
     { name: 'srv-hid', config: { exposure: 'hidden' } },
   ]);
+  recordMcpToolRegistration(ledger, { name: 'mcp__srv_cm__list', label: 'srv-cm/list' });
+  recordMcpToolRegistration(ledger, { name: 'mcp__srv_cm__read_item', label: 'srv-cm/read-item' });
+  recordMcpToolRegistration(ledger, { name: 'mcp__srv_cm__secret_dump', label: 'srv-cm/secret-dump' });
 
   assert.equal(mcpServerOrder(ledger, 'srv-cm'), 0);
   assert.equal(mcpServerOrder(ledger, 'mcp__srv_cm'), 0);
@@ -142,7 +146,7 @@ test('resolveBaseToolSurface covers native, extension, and raw MCP exposure matr
     direct: false, codemode: false, discovery: 'hidden', schema: 'inline',
   });
 
-  // Tool exposure with sanitized chars and >64 char hashed names
+  // Tool exposure with sanitized chars and >64 char hashed names uses the captured raw name
   const longToolName = 'very_long_operation_name_that_exceeds_sixty_four_characters_total';
   const ledgerHash = createMcpSurfaceLedger();
   recordMcpConfigServers(ledgerHash, [
@@ -151,6 +155,8 @@ test('resolveBaseToolSurface covers native, extension, and raw MCP exposure matr
   const plainLong = `mcp__srv_cm__${longToolName}`;
   const hash = createHash('sha256').update(`srv-cm\0${longToolName}`).digest('hex').slice(0, 8);
   const truncatedName = `${plainLong.slice(0, 55)}_${hash}`;
+  recordMcpToolRegistration(ledgerHash, { name: truncatedName, label: `srv-cm/${longToolName}` });
+  recordMcpToolRegistration(ledgerHash, { name: 'mcp__srv_cm__get_user', label: 'srv-cm/get-user' });
   assert.equal(rawMcpToolExposure(ledgerHash, {
     name: truncatedName,
     exposure: 'deferred',
@@ -189,6 +195,50 @@ test('resolveBaseToolSurface covers native, extension, and raw MCP exposure matr
   }, ledger), {
     direct: true, codemode: true, discovery: 'native', schema: 'inline',
   });
+});
+
+test('rawMcpToolExposure resolves original names in exact, ordered wildcard, then default order', () => {
+  const ledger = createMcpSurfaceLedger();
+  recordMcpConfigServers(ledger, [
+    { name: 'docs', config: { exposure: 'deferred', toolExposure: { 'read-item': 'codemode', '*': 'deferred' } } },
+    { name: 'order', config: { exposure: 'hidden', toolExposure: { 'read-item': 'deferred', 'read-*': 'codemode', '*': 'direct' } } },
+  ]);
+  const tool = (name: string, server: string) => ({
+    name,
+    exposure: 'deferred',
+    namespace: { name: `mcp__${server}`, aliases: [server] },
+  });
+
+  // Raw exact override beats the `*` wildcard even though the registered name is sanitized.
+  recordMcpToolRegistration(ledger, { name: 'mcp__docs__read_item', label: 'docs/read-item' });
+  recordMcpToolRegistration(ledger, { name: 'mcp__docs__other_item', label: 'docs/other-item' });
+  recordMcpToolRegistration(ledger, { name: 'mcp__docs__plain', label: 'docs/plain' });
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__docs__read_item', 'docs')), 'codemode');
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__docs__other_item', 'docs')), 'deferred');
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__docs__plain', 'docs')), 'deferred');
+  assert.deepEqual(resolveBaseToolSurface(tool('mcp__docs__read_item', 'docs'), ledger), {
+    direct: false, codemode: true, discovery: 'namespace', schema: 'inline',
+  });
+  assert.equal(surfaceReachability(resolveBaseToolSurface(tool('mcp__docs__read_item', 'docs'), ledger), {
+    codemodeAvailable: false,
+  }), 'unreachable');
+  assert.equal(surfaceReachability(resolveBaseToolSurface(tool('mcp__docs__read_item', 'docs'), ledger), {
+    codemodeAvailable: true,
+  }), null);
+
+  // Exact override wins over matching wildcards; wildcard order beats later patterns; server default is last.
+  recordMcpToolRegistration(ledger, { name: 'mcp__order__read_item', label: 'order/read-item' });
+  recordMcpToolRegistration(ledger, { name: 'mcp__order__read_other', label: 'order/read-other' });
+  recordMcpToolRegistration(ledger, { name: 'mcp__order__write', label: 'order/write' });
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__order__read_item', 'order')), 'deferred');
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__order__read_other', 'order')), 'codemode');
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__order__write', 'order')), 'direct');
+  assert.equal(surfaceReachability(resolveBaseToolSurface(tool('mcp__order__read_item', 'order'), ledger), {
+    codemodeAvailable: false,
+  }), null);
+
+  // Without a registration fact, a normalized suffix is not used to guess a raw override.
+  assert.equal(rawMcpToolExposure(ledger, tool('mcp__docs__missing_item', 'docs')), 'deferred');
 });
 
 test('resolveEffectiveToolSurface applies codemode.mode=only and lazySchemas cleanly', () => {
@@ -500,11 +550,20 @@ test('installCapabilityMcp refreshes disk mcp.json on session_start and re-regis
     // Simulate /mcp changing exposure on disk and reconnecting/re-registering
     await writeFile(path.join(agentDir, 'mcp.json'), JSON.stringify({
       mcpServers: {
-        disk_srv: { command: 'unused', exposure: 'deferred' },
+        disk_srv: { command: 'unused', exposure: 'deferred', toolExposure: { inspect: 'codemode' } },
       },
     }));
     const reconnect = session.extensionRunner.getRegisteredCommands().find((cmd) => cmd.name === 'mcp');
     assert.ok(reconnect);
+    await reconnect.handler('reconnect disk_srv', session.extensionRunner.createCommandContext());
+    assert.equal(rawMcpToolExposure(mcpSurfaceLedger(mcpApi), tool()), 'codemode',
+      'refreshed toolExposure applies to the captured original tool name');
+
+    await writeFile(path.join(agentDir, 'mcp.json'), JSON.stringify({
+      mcpServers: {
+        disk_srv: { command: 'unused', exposure: 'deferred' },
+      },
+    }));
     await reconnect.handler('reconnect disk_srv', session.extensionRunner.createCommandContext());
     assert.equal(rawMcpToolExposure(mcpSurfaceLedger(mcpApi), tool()), 'deferred');
   } finally {

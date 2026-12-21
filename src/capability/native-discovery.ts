@@ -18,6 +18,7 @@ import {
   publishMcpSurfaceLedger,
   rawMcpToolExposure,
   recordMcpConfigServers,
+  recordMcpToolRegistration,
   updateMcpServerExposure,
   type McpServerConfigInput,
 } from './tool-surface.ts';
@@ -200,7 +201,6 @@ export function installCapabilityMcp(pi: ExtensionAPI, options: McpExtensionOpti
   publishMcpSurfaceLedger(pi, ledger);
   let lastConfiguredServers: readonly McpServerConfigInput[] | undefined;
   let lastSessionContext: { readonly cwd: string; readonly projectTrusted: boolean } | undefined;
-  const seenMcpTools = new Set<string>();
   const refreshedServersThisTick = new Set<string>();
   let resetTickScheduled = false;
 
@@ -248,7 +248,7 @@ export function installCapabilityMcp(pi: ExtensionAPI, options: McpExtensionOpti
   // servers begin connecting or registering tools.
   pi.on('session_start', (_event, ctx) => {
     startupDependencyUnchecked = true;
-    seenMcpTools.clear();
+    ledger.rawToolNames.clear();
     refreshedServersThisTick.clear();
     lastSessionContext = { cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() };
     if (options.loadConfig === undefined) {
@@ -306,8 +306,8 @@ export function installCapabilityMcp(pi: ExtensionAPI, options: McpExtensionOpti
     }) as ExtensionAPI['on'],
     registerTool: (tool) => {
       if (tool.name.startsWith('mcp__')) {
-        const alreadyRegistered = seenMcpTools.has(tool.name);
-        seenMcpTools.add(tool.name);
+        const alreadyRegistered = ledger.rawToolNames.has(tool.name);
+        recordMcpToolRegistration(ledger, tool);
         if (options.loadConfig === undefined && lastSessionContext !== undefined) {
           const nsKey = tool.namespace?.name ?? tool.name;
           if (((alreadyRegistered && options.updateConfig === undefined)

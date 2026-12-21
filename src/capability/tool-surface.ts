@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -60,6 +59,8 @@ export interface EffectiveToolSurfaceOptions {
 export interface McpSurfaceLedger {
   readonly servers: Map<string, McpServerSurfaceConfig>;
   readonly byNamespace: Map<string, McpServerSurfaceConfig>;
+  /** Registered tool name -> original MCP tool name captured at registration. */
+  readonly rawToolNames: Map<string, string>;
 }
 
 interface LedgerExchange {
@@ -81,8 +82,6 @@ const subscribed = new WeakSet<object>();
 
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 const OVERRIDE_KEYS = new Set(['enabled', 'exposure', 'toolExposure']);
-const MAX_MCP_TOOL_NAME_LENGTH = 64;
-const MCP_HASH_LENGTH = 8;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -124,16 +123,11 @@ function toolPatternRegExp(pattern: string): RegExp {
   return new RegExp(`^${source}$`);
 }
 
-function hashedMcpToolName(server: string, rawTool: string): string {
-  const plain = `mcp__${server}__${rawTool}`.replace(/[^A-Za-z0-9_]/g, '_');
-  const hash = createHash('sha256').update(`${server}\0${rawTool}`).digest('hex').slice(0, MCP_HASH_LENGTH);
-  return `${plain.slice(0, MAX_MCP_TOOL_NAME_LENGTH - MCP_HASH_LENGTH - 1)}_${hash}`;
-}
-
 export function createMcpSurfaceLedger(): McpSurfaceLedger {
   return {
     servers: new Map(),
     byNamespace: new Map(),
+    rawToolNames: new Map(),
   };
 }
 
@@ -223,6 +217,20 @@ export function recordMcpConfigServers(
     ledger.servers.set(normalized.name, normalized);
     ledger.byNamespace.set(normalizeMcpNamespace(normalized.name), normalized);
   }
+}
+
+/**
+ * Pi 1.10's MCP adapter labels tools `server/originalName`. Only the server
+ * name excludes slashes. ToolInfo later omits the label, and a sanitized or
+ * hashed tool ID cannot recover the original name for exposure matching.
+ */
+export function recordMcpToolRegistration(
+  ledger: McpSurfaceLedger,
+  tool: { readonly name: string; readonly label: string },
+): void {
+  const slash = tool.label.indexOf('/');
+  if (slash <= 0 || slash === tool.label.length - 1) return;
+  ledger.rawToolNames.set(tool.name, tool.label.slice(slash + 1));
 }
 
 /** Apply an in-session config patch (such as `/mcp` exposure or enable changes) to the ledger. */
@@ -356,9 +364,27 @@ function findServerForTool(ledger: McpSurfaceLedger, tool: SurfaceToolInput): Mc
   return matched;
 }
 
+/** Pi's raw tool exposure order: exact override, ordered wildcards, server default. */
+function configuredMcpToolExposure(
+  server: McpServerSurfaceConfig,
+  rawToolName: string | undefined,
+): RawMcpExposure {
+  const overrides = server.toolExposure;
+  if (overrides !== undefined && rawToolName !== undefined) {
+    const exact = overrides[rawToolName];
+    if (exact !== undefined) return exact;
+    for (const [pattern, exposure] of Object.entries(overrides)) {
+      if (pattern.includes('*') && toolPatternRegExp(pattern).test(rawToolName)) return exposure;
+    }
+  }
+  return server.exposure ?? 'codemode';
+}
+
 /**
  * Resolve the raw configured exposure (`direct` / `codemode` / `deferred` / `hidden`)
  * for an MCP tool before Pi's `toToolExposure()` erased `codemode` into `deferred`.
+ * Matching uses the original tool name captured at registration, in Pi's order:
+ * exact override, ordered wildcards, then the server default.
  */
 export function rawMcpToolExposure(
   ledger: McpSurfaceLedger | undefined,
@@ -367,32 +393,7 @@ export function rawMcpToolExposure(
   if (ledger === undefined || !tool.name.startsWith('mcp__')) return undefined;
   const server = findServerForTool(ledger, tool);
   if (server === undefined) return undefined;
-
-  const overrides = server.toolExposure;
-  if (overrides !== undefined) {
-    const nsPrefix = `${normalizeMcpNamespace(server.name)}__`;
-    const suffix = tool.name.startsWith(nsPrefix) ? tool.name.slice(nsPrefix.length) : '';
-    if (suffix !== '') {
-      const exact = overrides[suffix];
-      if (exact !== undefined) return exact;
-      for (const [pattern, exposure] of Object.entries(overrides)) {
-        if (pattern.includes('*') && toolPatternRegExp(pattern).test(suffix)) return exposure;
-      }
-    }
-    for (const [rawTool, exposure] of Object.entries(overrides)) {
-      if (rawTool.includes('*')) {
-        const sanitizedPattern = rawTool.replace(/[^A-Za-z0-9_*]/g, '_');
-        if (suffix !== '' && toolPatternRegExp(sanitizedPattern).test(suffix)) return exposure;
-        continue;
-      }
-      const sanitizedName = `mcp__${server.name}__${rawTool}`.replace(/[^A-Za-z0-9_]/g, '_');
-      if (tool.name === sanitizedName || tool.name === hashedMcpToolName(server.name, rawTool)) {
-        return exposure;
-      }
-    }
-  }
-
-  return server.exposure ?? 'codemode';
+  return configuredMcpToolExposure(server, ledger.rawToolNames.get(tool.name));
 }
 
 export function mcpServerOrder(ledger: McpSurfaceLedger | undefined, serverName: string): number {
