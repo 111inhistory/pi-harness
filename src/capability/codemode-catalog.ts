@@ -75,7 +75,7 @@ interface CodemodeCatalogOptions {
   readonly modules: readonly ModuleDescriptor[];
   /** Pending namespaces already filtered by admission and still connecting. */
   readonly pending: readonly PendingNamespace[];
-  /** Members registered after this script started. */
+  /** Members of originally permitted pending namespaces admitted once settled. */
   readonly ready?: {
     readonly names: ReadonlySet<string>;
     readonly allows: (name: string, server: string) => boolean;

@@ -607,7 +607,9 @@ export function installCapabilityCodemode(
         const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
         const initialActive = new Set(pi.getActiveTools());
         const initialRegistered = pi.getAllTools();
-        const initialCtxTools = [...ctx.tools];
+        // Pi exposes inactive deferred members through ctx.tools even before
+        // their pending namespace settles. Freeze only the active tools here.
+        const initialCtxTools = ctx.tools.filter((tool) => initialActive.has(tool.name));
         const initialAdmits = permitsFor(ctx);
         const initialPendingAllowed = pendingAllowedFor(ctx);
         const ledger = mcpSurfaceLedger(pi);
@@ -659,11 +661,10 @@ export function installCapabilityCodemode(
         let builtAtSettled = 0;
         const currentSnapshot = () => {
           if (builtAtSettled !== pendingOutcomes.size) {
-            // Pi's callable set is live. Only read new members of namespaces
-            // admitted at script start; other activations belong to the next call.
-            const ordinary = new Set(initialCtxTools.map((tool) => tool.name));
-            const ready = pi.getAllTools().filter((info) => !ordinary.has(info.name)
-              && info.namespace !== undefined && pendingOutcomes.get(info.namespace.name)?.ok);
+            // Read live definitions only for namespaces admitted at script start.
+            // Unrelated activations belong to the next call.
+            const ready = pi.getAllTools().filter((info) => !initialActive.has(info.name)
+              && info.namespace !== undefined && pendingOutcomes.get(info.namespace.name)?.ok === true);
             const readyNames = new Set(ready.map((info) => info.name));
             snapshot = buildCodemodeCatalog({
               ...initial,

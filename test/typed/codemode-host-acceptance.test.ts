@@ -780,7 +780,7 @@ test('Probe 5: pending namespace api() waits, unpermitted pending is invisible, 
   );
 });
 
-test('pending settlement keeps the ordinary script snapshot frozen and lists only admitted members in errors', async () => {
+test('pending settlement admits pre-registered members, freezes ordinary tools and filters errors', async () => {
   const host = createHostHarness({
     branch: [
       { type: 'custom', customType: TOOL_BASE_RECORD, data: { version: 1, baseline: ['codemode'], load: ['mcp://docs'] } },
@@ -800,27 +800,6 @@ test('pending settlement keeps the ordinary script snapshot frozen and lists onl
     exposure: 'direct',
     parameters: { type: 'object', properties: {} },
     execute: async () => {
-      host.pi.registerTool({
-        name: 'mcp__docs__search',
-        label: 'Search docs',
-        description: 'Search docs',
-        exposure: 'deferred',
-        namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
-        parameters: { type: 'object', properties: {} },
-        execute: async () => ({ content: [{ type: 'text', text: 'DOCS_SEARCH_OK' }], details: {} }),
-      } as unknown as ToolDefinition);
-      host.pi.registerTool({
-        name: 'mcp__docs__secret',
-        label: 'Secret docs',
-        description: 'Secret docs',
-        exposure: 'deferred',
-        namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
-        parameters: { type: 'object', properties: {} },
-        execute: async () => {
-          secretCalls++;
-          return { content: [{ type: 'text', text: 'SECRET' }], details: {} };
-        },
-      } as unknown as ToolDefinition);
       host.pi.registerTool({
         name: 'late_tool',
         label: 'Late tool',
@@ -843,6 +822,30 @@ test('pending settlement keeps the ordinary script snapshot frozen and lists onl
     ready: docsReady,
   }]);
   await host.emit('session_start', {});
+
+  // Pi registers these deferred tools before resolving the pending namespace.
+  // Start in that gap and settle deterministically through the gate tool.
+  host.pi.registerTool({
+    name: 'mcp__docs__search',
+    label: 'Search docs',
+    description: 'Search docs',
+    exposure: 'deferred',
+    namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
+    parameters: { type: 'object', properties: {} },
+    execute: async () => ({ content: [{ type: 'text', text: 'DOCS_SEARCH_OK' }], details: {} }),
+  } as unknown as ToolDefinition);
+  host.pi.registerTool({
+    name: 'mcp__docs__secret',
+    label: 'Secret docs',
+    description: 'Secret docs',
+    exposure: 'deferred',
+    namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
+    parameters: { type: 'object', properties: {} },
+    execute: async () => {
+      secretCalls++;
+      return { content: [{ type: 'text', text: 'SECRET' }], details: {} };
+    },
+  } as unknown as ToolDefinition);
 
   const result = await host.runCodemode('pending-freeze', `
     const before = ALL_TOOLS.map((tool) => tool.name);
@@ -877,6 +880,7 @@ test('pending settlement keeps the ordinary script snapshot frozen and lists onl
   }>(result);
 
   assert.equal(out.gateOut, 'GATE_OK');
+  assert.ok(!out.before.includes('mcp__docs__search'), 'inactive pending tool is not an ordinary tool');
   assert.deepEqual(out.after, out.before, 'ordinary sandbox tools stay frozen after pending settlement');
   assert.equal(out.lateBefore, false);
   assert.equal(out.lateInTools, false, 'unrelated mid-script activation never enters the running sandbox');

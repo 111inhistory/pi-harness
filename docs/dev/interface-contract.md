@@ -75,7 +75,7 @@ Codemode 脚本使用静态字符串字面量同步调用 `importModule(id)`，�
 
 启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，命中组或 `tool://<exact-name>` 单工具的参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
 
-先调用 Capability 选好工具，再运行 Codemode 脚本。脚本运行期间激活的普通工具从下一次调用起可用。对启动时已准入的 pending namespace，按名称查询或调用会在当前取消信号、截止时间和会话代次内等待就绪。就绪后，当前脚本只能访问该 namespace 中通过准入的新成员，报错也只列出这些成员。
+先调用 Capability 选好工具，再运行 Codemode 脚本。脚本运行期间激活的普通工具从下一次调用起可用。对启动时已准入的 pending namespace，按名称查询或调用会在当前取消信号、截止时间和会话代次内等待就绪。就绪后，无论成员在脚本启动前还是启动后注册，当前脚本都只能访问该 namespace 中通过准入的成员，报错也只列出这些成员。
 
 该边界不承诺让模型忘记此前已读的用户正文，也不构成文件系统沙箱。基础文件工具仍按当前权限工作。
 
