@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { ModuleLoadError, ModuleRegistry, staticModuleSpecifiers } from '../../src/capability/module-loader.ts';
+import { extractModuleDescription, ModuleLoadError, ModuleRegistry, staticModuleSpecifiers } from '../../src/capability/module-loader.ts';
 
 async function tempDir(t: TestContext): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'pi-module-loader-'));
@@ -131,6 +131,49 @@ test('module preparation enforces source and empty-plan limits', async (t) => {
   assert.throws(() => registry.prepareMany([]), (error: unknown) => error instanceof ModuleLoadError);
 });
 
+test('module loader rejects absolute paths, non-js/mjs extensions, excessive depth, and module count limits', async (t) => {
+  const root = await tempDir(t);
+  await writeFile(path.join(root, 'abs.js'), 'module.exports = {};');
+  await writeFile(path.join(root, 'bad.ts'), 'export const x: number = 1;');
+  await writeFile(path.join(root, 'data.json'), '{}');
+  await writeFile(path.join(root, 'bad.cjs'), 'module.exports = {};');
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+
+  for (const bad of [path.join(root, 'abs.js'), './bad.ts', './data.json', './bad.cjs']) {
+    assert.throws(() => registry.prepare(bad), (error: unknown) => {
+      assert.ok(error instanceof ModuleLoadError);
+      assert.equal(error.code, 'module_path_invalid');
+      return true;
+    });
+  }
+
+  // Depth > 16 (0 -> 1 -> ... -> 17)
+  await writeFile(path.join(root, 'd17.js'), 'module.exports = { end: true };');
+  for (let i = 16; i >= 0; i -= 1) {
+    await writeFile(path.join(root, `d${i}.js`), `importModule('./d${i + 1}.js'); module.exports = {};`);
+  }
+  assert.throws(() => registry.prepare('./d0.js'), (error: unknown) => {
+    assert.ok(error instanceof ModuleLoadError);
+    assert.equal(error.code, 'module_source_invalid');
+    assert.match(error.message, /depth/i);
+    return true;
+  });
+
+  // Count > 64 (1 entry + 65 leaves = 66 modules)
+  const leafImports: string[] = [];
+  for (let i = 0; i < 65; i += 1) {
+    await writeFile(path.join(root, `leaf-${i}.js`), `module.exports = ${i};`);
+    leafImports.push(`importModule('./leaf-${i}.js');`);
+  }
+  await writeFile(path.join(root, 'many.js'), `${leafImports.join('\n')}\nmodule.exports = {};`);
+  assert.throws(() => registry.prepare('./many.js'), (error: unknown) => {
+    assert.ok(error instanceof ModuleLoadError);
+    assert.equal(error.code, 'module_source_invalid');
+    assert.match(error.message, /64 modules/);
+    return true;
+  });
+});
+
 test('package modules resolve without a workspace cwd and broken directory entries are skipped', async (t) => {
   const root = await tempDir(t);
   const packageDir = path.join(root, 'package');
@@ -158,4 +201,55 @@ test('agent modules may resolve through a trusted symlinked module directory', a
   assert.equal(plan.entry.descriptor.id, 'niri-cua');
   assert.equal(plan.entry.imports[0]?.descriptor.kind, 'agent');
   assert.equal(plan.entry.imports[0]?.descriptor.filePath, path.join(source, 'helper.js'));
+});
+
+test('extractModuleDescription extracts concise JSDoc for package/agent modules and skips workspace', async (t) => {
+  const root = await tempDir(t);
+  const packageDir = path.join(root, 'package');
+  const agentDir = path.join(root, 'agent');
+  await mkdir(packageDir);
+  await mkdir(agentDir);
+
+  const bomShebang = path.join(packageDir, 'cua.js');
+  await writeFile(bomShebang, [
+    '\uFEFF#!/usr/bin/env node',
+    '  /**\r',
+    '   * Capture and normalize\u0007 desktop\tscreenshots.\r',
+    '   *   \u001b[31mBounded summary\u001b[0m.\r',
+    '   */',
+    'const SECRET_SOURCE = "never returned";',
+    'module.exports = { SECRET_SOURCE };',
+  ].join('\n'));
+
+  const longJsDoc = path.join(agentDir, 'long.js');
+  await writeFile(longJsDoc, `/**\n * ${'word '.repeat(120)}\n */\nmodule.exports = {};`);
+
+  const noJsDoc = path.join(agentDir, 'plain.js');
+  await writeFile(noJsDoc, '/* plain comment */\nmodule.exports = { code: true };');
+
+  const unclosed = path.join(agentDir, 'unclosed.js');
+  await writeFile(unclosed, `/**\n * ${'a'.repeat(5000)}\n */\nmodule.exports = {};`);
+
+  const empty = path.join(agentDir, 'empty.js');
+  await writeFile(empty, '/**\n *   \n */\nmodule.exports = {};');
+
+  const workspaceMod = path.join(root, 'work.js');
+  await writeFile(workspaceMod, '/** Workspace module description */\nmodule.exports = {};');
+
+  assert.equal(extractModuleDescription(bomShebang), 'Capture and normalize desktop screenshots. Bounded summary.');
+  const truncated = extractModuleDescription(longJsDoc);
+  assert.ok(truncated !== undefined && truncated.length <= 400 && truncated.endsWith('…'));
+  assert.equal(extractModuleDescription(noJsDoc), undefined);
+  assert.equal(extractModuleDescription(unclosed), undefined);
+  assert.equal(extractModuleDescription(empty), undefined);
+  assert.equal(extractModuleDescription(path.join(root, 'missing.js')), undefined);
+
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root, packageDir, agentDir });
+  registry.registerDirectory(packageDir, 'package');
+  registry.registerDirectory(agentDir, 'agent');
+  const pkgDesc = registry.resolve('cua');
+  assert.equal(pkgDesc.description, 'Capture and normalize desktop screenshots. Bounded summary.');
+  assert.doesNotMatch(pkgDesc.description ?? '', /SECRET_SOURCE/);
+  assert.equal(registry.resolve('plain').description, undefined);
+  assert.equal(registry.resolve('./work.js').description, undefined);
 });

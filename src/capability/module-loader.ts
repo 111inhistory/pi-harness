@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 
 export const MODULE_LIMITS = {
@@ -6,6 +6,9 @@ export const MODULE_LIMITS = {
   maxModulesPerPlan: 64,
   maxDependencyDepth: 16,
 } as const;
+
+const MAX_DESCRIPTION_READ_BYTES = 4096;
+const MAX_DESCRIPTION_CHARS = 400;
 
 export type ModuleSourceKind = 'package' | 'agent' | 'workspace';
 
@@ -84,6 +87,53 @@ function canonicalExisting(filePath: string): string {
 
 function hasAllowedExtension(filePath: string): boolean {
   return path.extname(filePath) === '.js' || path.extname(filePath) === '.mjs';
+}
+
+function readModuleHead(filePath: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, 'r');
+    const buffer = Buffer.allocUnsafe(MAX_DESCRIPTION_READ_BYTES);
+    const bytesRead = readSync(fd, buffer, 0, MAX_DESCRIPTION_READ_BYTES, 0);
+    return buffer.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore close error */ }
+    }
+  }
+}
+
+/**
+ * Extract a concise summary from a leading `/** ... *\/` JSDoc header in a
+ * module file. Reads at most 4096 bytes and never returns full module source.
+ */
+export function extractModuleDescription(filePath: string): string | undefined {
+  const head = readModuleHead(filePath);
+  if (head === undefined) return undefined;
+  let text = head.replace(/^\uFEFF/, '');
+  if (text.startsWith('#!')) {
+    const newline = text.indexOf('\n');
+    text = newline < 0 ? '' : text.slice(newline + 1);
+  }
+  text = text.trimStart();
+  if (!text.startsWith('/**') || text.startsWith('/**/')) return undefined;
+  const end = text.indexOf('*/', 3);
+  if (end < 0) return undefined;
+  const cleaned = text
+    .slice(3, end)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*\* ?/, ''))
+    .join('\n')
+    .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned === '') return undefined;
+  return cleaned.length <= MAX_DESCRIPTION_CHARS
+    ? cleaned
+    : `${cleaned.slice(0, MAX_DESCRIPTION_CHARS - 1).trimEnd()}…`;
 }
 
 /** Finds only literal importModule calls; dynamic module IDs are rejected. */
@@ -236,20 +286,27 @@ export class ModuleRegistry {
     return [...this.#visible].map((id) => this.publicDescriptor(this.#modules.get(id)!));
   }
 
-  registerDirectory(directory: string, kind: Exclude<ModuleSourceKind, 'workspace'>, blockedNames: ReadonlySet<string> = new Set()): readonly ModuleDescriptor[] {
+  registerDirectory(
+    directory: string,
+    kind: Exclude<ModuleSourceKind, 'workspace'>,
+    blockedNames: ReadonlySet<string> = new Set(),
+    options: { readonly onConflict?: 'throw' | 'skip' } = {},
+  ): readonly ModuleDescriptor[] {
     let entries;
     try { entries = readdirSync(directory, { withFileTypes: true }); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw error;
     }
+    const onConflict = options.onConflict ?? 'throw';
     const modules: ModuleDescriptor[] = [];
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;
       if (!hasAllowedExtension(entry.name)) continue;
       const name = path.basename(entry.name, path.extname(entry.name));
-      if (blockedNames.has(name)) {
+      if (blockedNames.has(name) || (onConflict === 'skip' && blockedNames.has(name.toLowerCase()))) {
         if (this.#modules.has(name)) {
+          if (onConflict === 'skip') continue;
           const existing = this.#modules.get(name)!;
           throw new ModuleLoadError('module_name_conflict',
             `Module name ${name} is already registered for ${existing.filePath}; cannot register ${path.join(directory, entry.name)}.`,
@@ -261,7 +318,11 @@ export class ModuleRegistry {
       try {
         modules.push(this.register(name, path.join(directory, entry.name), kind, true));
       } catch (error) {
-        if (!(error instanceof ModuleLoadError) || error.code === 'module_name_conflict') throw error;
+        if (error instanceof ModuleLoadError && error.code === 'module_name_conflict') {
+          if (onConflict === 'skip') continue;
+          throw error;
+        }
+        if (!(error instanceof ModuleLoadError)) throw error;
         // A single stale or invalid optional module must not disable the whole
         // Codemode surface. It remains absent until the next invocation scan.
       }
@@ -373,7 +434,14 @@ export class ModuleRegistry {
     if (existing !== undefined) return this.publicDescriptor(existing);
     const byPath = this.#modulesByPath.get(resolved);
     if (byPath !== undefined) return this.publicDescriptor(byPath);
-    const descriptor: RegisteredModule = { id: name, kind, filePath: resolved, canonicalPath: resolved };
+    const description = kind === 'workspace' ? undefined : extractModuleDescription(resolved);
+    const descriptor: RegisteredModule = {
+      id: name,
+      kind,
+      filePath: resolved,
+      canonicalPath: resolved,
+      ...(description === undefined ? {} : { description }),
+    };
     this.#modules.set(name, descriptor);
     this.#modulesByPath.set(resolved, descriptor);
     if (visible) this.#visible.add(name);
@@ -436,6 +504,11 @@ export class ModuleRegistry {
   }
 
   private publicDescriptor(module: RegisteredModule): ModuleDescriptor {
-    return { id: module.id, kind: module.kind, filePath: module.filePath };
+    return {
+      id: module.id,
+      kind: module.kind,
+      filePath: module.filePath,
+      ...(module.description === undefined ? {} : { description: module.description }),
+    };
   }
 }
