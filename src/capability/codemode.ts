@@ -1,8 +1,10 @@
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DEFAULT_MAX_LINES, createCodemodeExtension, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_MAX_LINES, createCodemodeExtension, getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { CodemodeSandbox, parseCodemodeSource, renderToolSample, type CodemodeErrorKind, type CodemodeTool, type CodemodeJsonSchema, toCodemodeIdentifier } from '@earendil-works/pi-codemode';
+import { codemodeSection, discover } from '@earendil-works/pi-codemode/discovery';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
 import { combineModelUsage } from '../model-usage.ts';
@@ -12,8 +14,12 @@ import { planNoSchema } from './lazy-schemas.ts';
 import { effectiveCodemodeMode } from './codemode-mode.ts';
 import { createToolAccessView } from './tool-access-view.ts';
 import { clipText } from '../text-output.ts';
+import { ModuleRegistry, staticModuleSpecifiers } from './module-loader.ts';
+import { injectModuleRuntime } from './module-runtime.ts';
 
 const codemodeScope = promptString('native-discovery.json', 'codemodeScope');
+const codemodeWorkflowReuse = promptString('native-discovery.json', 'codemodeWorkflowReuse');
+const harnessPackageDir = fileURLToPath(new URL('../../', import.meta.url));
 
 export type CodemodeNestedCallStatus = 'ok' | 'error' | 'cancelled';
 
@@ -87,6 +93,37 @@ async function reserveWorker(signal: AbortSignal | undefined, deadline: number):
   }
   workers++;
   return () => { workers--; workerWaiters[0]?.(); };
+}
+
+/** Wait inside Codemode without exposing a general timer/event-loop API. */
+function sleepForCodemode(msValue: unknown, signal: AbortSignal | undefined, deadline: number): Promise<void> {
+  const ms = typeof msValue === 'number' ? msValue : Number(msValue);
+  const maxDelay = 2_147_483_647;
+  if (!Number.isFinite(ms) || ms < 0 || ms > maxDelay) throw new Error(`sleep(ms) expects a duration from 0 to ${maxDelay} milliseconds.`);
+  return new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let settled = false;
+    const abort = () => finish(new DOMException('Codemode sleep was aborted.', 'AbortError'));
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      signal?.removeEventListener('abort', abort);
+      if (error !== undefined) reject(error);
+      else resolve();
+    };
+    if (signal?.aborted) return abort();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return finish(new Error('Codemode sleep exceeded its deadline.'));
+    signal?.addEventListener('abort', abort, { once: true });
+    if (remaining < ms) {
+      deadlineTimer = setTimeout(() => finish(new Error('Codemode sleep exceeded its deadline.')), remaining);
+    } else {
+      timer = setTimeout(() => finish(), ms);
+    }
+  });
 }
 
 function readStore(ctx: ExtensionToolContext): Record<string, unknown> {
@@ -201,7 +238,8 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
 }
 
 function scopeDescription(description: string): string {
-  return description.replace(/^.*searchTools.*$/gm, () => codemodeScope);
+  const scoped = description.replace(/^.*searchTools.*$/gm, () => codemodeScope);
+  return `${scoped}\n${codemodeWorkflowReuse}`;
 }
 
 /**
@@ -218,7 +256,11 @@ function scopeDescription(description: string): string {
  * declaration (the SDK may omit one under its inline budget) must never consume
  * the following entry's declaration.
  */
-export function withoutWithheldDeclarations(description: string, withheld: ReadonlySet<string>): string {
+export function withoutWithheldDeclarations(
+  description: string,
+  withheld: ReadonlySet<string>,
+  guidelines: ReadonlyMap<string, readonly string[]> = new Map(),
+): string {
   if (withheld.size === 0) return description;
   const names = new Set<string>();
   for (const name of withheld) {
@@ -240,13 +282,21 @@ export function withoutWithheldDeclarations(description: string, withheld: Reado
     const header = lineEnd < 0 ? block : block.slice(0, lineEnd);
     const match = /^### `([^`]+)`(?: \(`([^`]+)`\))?$/.exec(header);
     if (match === null || (!names.has(match[1]!) && !names.has(match[2] ?? ''))) { parts.push(block); continue; }
-    const markerIndex = block.indexOf(marker);
-    if (markerIndex < 0) { parts.push(block); continue; }
+    const guidance = [...(guidelines.get(match[1]!) ?? []), ...(guidelines.get(match[2] ?? '') ?? [])]
+      .map((line) => line.trim()).filter((line) => line.length > 0);
+    const withoutGuidance = guidance.length === 0
+      ? block
+      : block.split('\n').filter((line) => {
+        const normalized = line.trim().replace(/^-\s*/, '');
+        return !guidance.includes(normalized);
+      }).join('\n');
+    const markerIndex = withoutGuidance.indexOf(marker);
+    if (markerIndex < 0) { parts.push(withoutGuidance); continue; }
     const fenceStart = markerIndex + marker.length;
-    if (!block.startsWith('```ts\n', fenceStart)) { parts.push(block); continue; }
-    const fenceEnd = block.indexOf('\n```', fenceStart);
-    if (fenceEnd < 0) { parts.push(block); continue; }
-    parts.push(block.slice(0, markerIndex) + block.slice(fenceEnd + 4));
+    if (!withoutGuidance.startsWith('```ts\n', fenceStart)) { parts.push(withoutGuidance); continue; }
+    const fenceEnd = withoutGuidance.indexOf('\n```', fenceStart);
+    if (fenceEnd < 0) { parts.push(withoutGuidance); continue; }
+    parts.push(withoutGuidance.slice(0, markerIndex) + withoutGuidance.slice(fenceEnd + 4));
   }
   return parts.join('');
 }
@@ -263,6 +313,79 @@ function summary(tool: AgentTool): string {
 }
 
 /**
+ * Pi 1.10 renders the Codemode catalog in a dedicated system-prompt section.
+ * Rebuild that section from the harness-filtered catalog so Capability
+ * permissions also apply to deferred tools and MCP namespaces.
+ */
+function scopedCodemodeSection(
+  pi: ExtensionAPI,
+  registered: readonly {
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: unknown;
+    readonly outputSchema?: unknown;
+  }[],
+  permits: (name: string) => boolean,
+  active: ReadonlySet<string>,
+  mode: 'on' | 'only',
+  withheld: ReadonlySet<string>,
+  exposureOf: (name: string) => string = (name) => pi.getAllTools().find((entry) => entry.name === name)?.exposure ?? 'direct',
+  namespaceOf: (name: string) => { readonly name: string; readonly description?: string; readonly aliases?: readonly string[] } | undefined =
+    (name) => pi.getAllTools().find((entry) => entry.name === name)?.namespace,
+  guidelinesOf: (name: string) => readonly string[] = (name) => pi.getAllTools().find((entry) => entry.name === name)?.promptGuidelines ?? [],
+  pendingAllowed: (server: string) => boolean = (_server: string) => true,
+): string | undefined {
+  const exposures = new Map(registered.map((tool) => [tool.name, exposureOf(tool.name)]));
+  const namespaces = new Map(registered.flatMap((tool) => {
+    const namespace = namespaceOf(tool.name);
+    return namespace === undefined ? [] : [[tool.name, namespace] as const];
+  }));
+  const guidelines = new Map(registered.map((tool) => [tool.name, guidelinesOf(tool.name)]));
+  const tools = registered.filter((tool) => {
+    const exposure = exposures.get(tool.name) ?? 'direct';
+    // A lazy tool is intentionally withheld from the native declaration, but
+    // its name and prose remain in the Codemode directory as the query hint.
+    if (!permits(tool.name) && !withheld.has(tool.name)) return false;
+    return exposure === 'codemode' || exposure === 'deferred'
+      || (mode === 'only' && exposure === 'direct' && active.has(tool.name));
+  });
+  const catalog = tools.map((tool) => ({
+    name: tool.name,
+    description: [tool.description, ...(guidelines.get(tool.name) ?? [])].join('\n'),
+    inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
+    outputSchema: (tool.outputSchema ?? { type: 'string' }) as unknown as CodemodeJsonSchema,
+    ...(namespaces.get(tool.name) === undefined ? {} : { namespace: namespaces.get(tool.name)!.name }),
+  }));
+  const inline = new Set(tools.filter((tool) => {
+    const exposure = exposures.get(tool.name) ?? 'direct';
+    return mode === 'only' && exposure === 'direct' && active.has(tool.name);
+  }).map((tool) => tool.name));
+  const pendingNamespaces = (pi.getPendingNamespaces?.() ?? []).filter((pending) => {
+    const names = [pending.namespace.name, ...(pending.namespace.aliases ?? [])];
+    if (pending.namespace.name.startsWith('mcp__')) {
+      const server = pending.namespace.aliases?.[0] ?? pending.namespace.name.slice('mcp__'.length);
+      return pendingAllowed(server);
+    }
+    return names.some((name) => permits(name));
+  });
+  const section = codemodeSection(
+    { tools: catalog, namespaces: [...new Map([
+      ...tools.flatMap((tool) => {
+      const namespace = namespaces.get(tool.name);
+      return namespace ? [[namespace.name, namespace] as const] : [];
+      }),
+      ...pendingNamespaces.map((pending) => [pending.namespace.name, { ...pending.namespace, pending: true }] as const),
+    ]).values()] },
+    // The harness needs the names and prose for every admitted member so a
+    // no-schema entry can remain discoverable after its declaration is removed.
+    Number.MAX_SAFE_INTEGER,
+    inline,
+  );
+  return section === undefined ? undefined : withoutWithheldDeclarations(section, withheld,
+    guidelines);
+}
+
+/**
  * Keep Pi's Codemode declaration/loadout/renderers, but use its public sandbox
  * with an explicit global list. The built-in executor always installs searchTools;
  * this adapter never registers it. ALL_TOOLS and description helpers see only the
@@ -276,8 +399,10 @@ export function installCapabilityCodemode(
   permitsFor: (ctx: ExtensionToolContext) => (name: string) => boolean,
   permitsDeclarationFor: () => (name: string) => boolean,
   configFor: HarnessConfigProvider = () => DEFAULT_HARNESS_CONFIG,
+  pendingAllowedFor: (ctx: ExtensionContext) => (server: string) => boolean = () => () => true,
 ): () => ReadonlySet<string> {
   let hiddenDeclarations = new Set<string>();
+  let preserveCustomPrompt = false;
   // Lazy-schema projection needs the effective harness config, which is loaded
   // from a context. Track the current one so prepareLoadout can read the refs
   // without an extra parameter on this entry point.
@@ -338,11 +463,17 @@ export function installCapabilityCodemode(
           };
           const changes = native.prepareLoadout?.(scoped);
           hiddenDeclarations = new Set([...(changes?.hiddenDeclarations ?? []), ...lazy]);
-          const codemodeDescription = changes?.descriptions?.['codemode'];
-          const descriptions = codemodeDescription === undefined
-            ? changes?.descriptions
-            : { ...changes?.descriptions, codemode: scopeDescription(withoutWithheldDeclarations(codemodeDescription, lazy)) };
-          if (changes === undefined && lazy.size === 0) return undefined;
+          const section = scopedCodemodeSection(pi, loadout.registered, admits, active,
+            effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode) ?? 'on', lazy,
+            loadout.getExposure, loadout.getNamespace, loadout.getPromptGuidelines,
+            currentContext === undefined ? () => false : pendingAllowedFor(currentContext));
+          const descriptions = {
+            ...(changes?.descriptions ?? {}),
+            ...(section === undefined ? {} : {
+              codemode: withoutWithheldDeclarations(`${native.description}\n\n${section}`, lazy),
+            }),
+          };
+          if (changes === undefined && lazy.size === 0 && section === undefined) return undefined;
           return { ...(changes ?? {}), hiddenDeclarations: [...hiddenDeclarations], ...(descriptions === undefined ? {} : { descriptions }) };
         },
         // Pi uses this from the MCP `tool_call` handler to wait for the servers a call
@@ -357,12 +488,53 @@ export function installCapabilityCodemode(
           const config = configFor(ctx);
           const started = performance.now();
           const parsed = parseCodemodeSource((input as { code: string }).code);
+          const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
           const active = new Set(pi.getActiveTools());
           const admits = permitsFor(ctx);
           const tools = ctx.tools.filter((tool) => tool.name !== 'codemode' && active.has(tool.name) && admits(tool.name));
           const declarations = new Map(tools.map((tool) => [tool.name, renderToolSample(declaration(tool,
             pi.getAllTools().find((entry) => entry.name === tool.name)?.promptGuidelines))]));
           const summaries = new Map(tools.map((tool) => [tool.name, summary(tool)]));
+          const agentModules = path.join(getAgentDir(), 'codemode-modules');
+          const reservedNames = new Set<string>(tools.map((tool) => tool.name));
+          reservedNames.add('codemode');
+          for (const tool of tools) {
+            const namespace = pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace;
+            if (namespace) {
+              reservedNames.add(namespace.name);
+              for (const alias of namespace.aliases ?? []) reservedNames.add(alias);
+            }
+          }
+          const needsWorkspaceCwd = moduleSpecifiers.some((specifier) => specifier.startsWith('.'));
+          if (needsWorkspaceCwd && (typeof ctx.cwd !== 'string' || ctx.cwd.length === 0)) {
+            throw new Error('Codemode workspace modules require a session cwd.');
+          }
+          const packageModules = path.join(harnessPackageDir, 'codemode-modules');
+          const moduleRegistry = new ModuleRegistry({
+            ...(typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? { workspaceRoot: ctx.cwd, cwd: ctx.cwd } : {}),
+            agentDir: agentModules,
+            packageDir: packageModules,
+          });
+          moduleRegistry.registerDirectory(packageModules, 'package', reservedNames);
+          moduleRegistry.registerDirectory(agentModules, 'agent', new Set([...reservedNames, ...moduleRegistry.list().map((module) => module.id)]));
+          const script = moduleSpecifiers.length === 0
+            ? parsed.code
+            : injectModuleRuntime(parsed.code, moduleRegistry.prepareMany(moduleSpecifiers));
+          const discoveryCatalog = {
+            tools: tools.map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
+              outputSchema: (tool.outputSchema ?? { type: 'string' }) as unknown as CodemodeJsonSchema,
+              ...(pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace === undefined ? {} : {
+                namespace: pi.getAllTools().find((entry) => entry.name === tool.name)!.namespace!.name,
+              }),
+            })),
+            namespaces: [...new Map(tools.flatMap((tool) => {
+              const namespace = pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace;
+              return namespace === undefined ? [] : [[namespace.name, namespace] as const];
+            })).values()],
+          };
           const calls: { id: string; name: string; args: string; status: 'running' | CodemodeNestedCallStatus; durationMs?: number; error?: string }[] = [];
           const publish = () => onUpdate?.({ content: [], details: { calls: calls.map((call) => ({ ...call })) } });
           let usage: Usage | undefined;
@@ -404,6 +576,35 @@ export function installCapabilityCodemode(
                 },
               })),
               globals: [
+                { name: 'api', spread: true, execute(value) {
+                  const args = argsOf(value);
+                  const modules = moduleRegistry.list();
+                  const moduleText = (module: (typeof modules)[number]): string =>
+                    `// module (${module.kind})\nimportModule(${JSON.stringify(module.id)})`;
+                  const moduleMatches = (query: string): readonly (typeof modules)[number][] => {
+                    const normalized = query.toLocaleLowerCase();
+                    return modules.filter((module) => module.id.toLocaleLowerCase().includes(normalized)
+                      || module.kind.toLocaleLowerCase().includes(normalized));
+                  };
+                  const results = args.map((argument) => {
+                    if (typeof argument === 'string') {
+                      const module = modules.find((entry) => entry.id === argument);
+                      return module === undefined ? discover(discoveryCatalog, 'api', [argument]) : moduleText(module);
+                    }
+                    const query = argument !== null && typeof argument === 'object'
+                      ? (argument as { query?: unknown }).query : undefined;
+                    if (typeof query === 'string') {
+                      const matches = moduleMatches(query);
+                      const discovered = discover(discoveryCatalog, 'api', [argument]);
+                      if (matches.length === 0) return discovered;
+                      const moduleResult = `// module matches for ${JSON.stringify(query)}\n${matches.map(moduleText).join('\n')}`;
+                      const discoveredText = String(discovered);
+                      return /nothing matches/.test(discoveredText) ? moduleResult : `${discoveredText}\n\n${moduleResult}`;
+                    }
+                    return discover(discoveryCatalog, 'api', [argument]);
+                  });
+                  return results.join('\n\n');
+                } },
                 { name: 'describeTool', spread: true, execute(value) {
                   const name = String(argsOf(value)[0]);
                   const tool = tools.find((entry) => entry.name === name || toCodemodeIdentifier(entry.name) === name);
@@ -420,10 +621,30 @@ export function installCapabilityCodemode(
                   const ns = pi.getAllTools().find((entry) => entry.name === members[0]!.name)?.namespace;
                   return { ...ns, tools: members.map((tool) => tool.name) };
                 } },
+                { name: 'describe', spread: true, execute(value) {
+                  const name = String(argsOf(value)[0]);
+                  const tool = tools.find((entry) => entry.name === name || toCodemodeIdentifier(entry.name) === name);
+                  if (tool) return { kind: 'tool', name: tool.name, declaration: declarations.get(tool.name) };
+                  const members = tools.filter((entry) => {
+                    const ns = pi.getAllTools().find((candidate) => candidate.name === entry.name)?.namespace;
+                    return ns && [ns.name, ...(ns.aliases ?? [])].some((alias) => alias === name || toCodemodeIdentifier(alias) === toCodemodeIdentifier(name));
+                  });
+                  if (members.length) {
+                    const namespace = pi.getAllTools().find((entry) => entry.name === members[0]!.name)?.namespace;
+                    return { kind: 'namespace', name: namespace?.name ?? name, namespace, tools: members.map((entry) => entry.name) };
+                  }
+                  const module = moduleRegistry.list().find((entry) => entry.id === name);
+                  return module ? { kind: 'module', name: module.id, sourceKind: module.kind } : undefined;
+                } },
+                { name: 'sleep', spread: true, async execute(value, { signal: sleepSignal }) {
+                  const [ms] = argsOf(value);
+                  await sleepForCodemode(ms, sleepSignal, deadline);
+                  return undefined;
+                } },
                 ...modelGlobals(ctx, addUsage),
               ],
             });
-            const result = await sandbox.execute(parsed.code, { ...(signal ? { signal } : {}), store: readStore(ctx) });
+            const result = await sandbox.execute(script, { ...(signal ? { signal } : {}), store: readStore(ctx) });
             if (result.ok && (Object.keys(result.storeWrites.set).length || result.storeWrites.delete.length)) pi.appendEntry(STORE, result.storeWrites);
             const output = result.output.filter((item) => item.type === 'text').map((item) => item.text);
             if (result.ok && result.value !== undefined) output.push(typeof result.value === 'string' ? result.value : JSON.stringify(result.value));
@@ -474,6 +695,74 @@ export function installCapabilityCodemode(
       });
     },
   });
+  pi.on('before_agent_start', (event, ctx) => {
+    currentContext = ctx;
+    preserveCustomPrompt = event.systemPromptOptions.customPrompt !== undefined
+      || event.systemPromptOptions.forceSystemPrompt !== undefined;
+    const branch = branchOf();
+    const config = configFor(ctx);
+    const catalog = pi.getAllTools().map((tool) => ({
+      name: tool.name, exposure: tool.exposure ?? 'direct', namespace: tool.namespace,
+    }));
+    const view = createToolAccessView(pi, branch, catalog);
+    const plan = planNoSchema({ host: pi, branch, refs: config.capability.lazySchemas,
+      selection: { mode: view.schemaMode }, tools: catalog });
+    const active = new Set(pi.getActiveTools());
+    const lazy = new Set([...plan.withheld].filter((name) => active.has(name)));
+    if (lazy.size === 0) return;
+    // The native Pi 1.10 handler writes this section after this extension's
+    // handler. Intercept that assignment so the SDK-owned catalog remains the
+    // source of truth while lazy schemas are projected out of the declaration
+    // block. This also preserves pending and namespace formatting from Pi.
+    const sections = event.systemPromptOptions.sections as Record<string, string | undefined>;
+    let value = sections.codemode;
+    Object.defineProperty(sections, 'codemode', {
+      configurable: true,
+      enumerable: true,
+      get: () => value,
+      set: (next: string | undefined) => {
+        value = typeof next === 'string' ? withoutWithheldDeclarations(next, lazy,
+          new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []]))) : next;
+      },
+    });
+    if (value !== undefined) value = withoutWithheldDeclarations(value, lazy,
+      new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []])));
+  });
+  pi.on('context_with_system', (event, ctx) => {
+    currentContext = ctx;
+    if (preserveCustomPrompt) return;
+    const branch = branchOf();
+    const config = configFor(ctx);
+    const catalog = pi.getAllTools().map((tool) => ({
+      name: tool.name, exposure: tool.exposure ?? 'direct', namespace: tool.namespace,
+    }));
+    const view = createToolAccessView(pi, branch, catalog);
+    const plan = planNoSchema({ host: pi, branch, refs: config.capability.lazySchemas,
+      selection: { mode: view.schemaMode }, tools: catalog });
+    const active = new Set(pi.getActiveTools());
+    if (!active.has('codemode')) return;
+    const lazy = new Set([...plan.withheld].filter((name) => active.has(name)));
+    const hasCodemodeSection = event.messages.some((message) =>
+      message.role === 'system' && 'sections' in message && typeof message.sections?.codemode === 'string');
+    if (!hasCodemodeSection) return;
+    const admits = permitsDeclarationFor();
+    const hasActiveDirectTool = [...active].some((name) => name !== 'codemode'
+      && (pi.getAllTools().find((tool) => tool.name === name)?.exposure ?? 'direct') === 'direct'
+      && admits(name));
+    if (lazy.size === 0 && !hasActiveDirectTool) return;
+    const section = scopedCodemodeSection(pi, pi.getAllTools(), admits, active,
+      effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode) ?? 'on', lazy,
+      (name) => pi.getAllTools().find((tool) => tool.name === name)?.exposure ?? 'direct',
+      (name) => pi.getAllTools().find((tool) => tool.name === name)?.namespace,
+      (name) => pi.getAllTools().find((tool) => tool.name === name)?.promptGuidelines ?? [],
+      currentContext === undefined ? () => false : pendingAllowedFor(currentContext));
+    if (section === undefined) return;
+    const messages = event.messages.map((message) => {
+      if (message.role !== 'system' || !('sections' in message) || !message.sections) return message;
+      return { ...message, sections: { ...message.sections, codemode: section } };
+    });
+    return { messages };
+  });
   // An active codemode/deferred tool can still have a direct declaration.
   // Reuse the native loadout's actual mask, not the global mode setting. While
   // lazy schemas are active a matched group is withheld from the declaration
@@ -490,7 +779,11 @@ export function installCapabilityCodemode(
     const plan = planNoSchema({ host: pi, branch, refs: cfg.capability.lazySchemas,
       selection: { mode: view.schemaMode }, tools: catalog });
     const lazy = new Set(active.filter((name) => plan.withheld.has(name)));
-    return new Set(active.filter((name) =>
-      (!codemodeActive || !hiddenDeclarations.has(name)) && !lazy.has(name)));
+    const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode) ?? 'on';
+    return new Set(active.filter((name) => {
+      const registered = pi.getAllTools().find((tool) => tool.name === name);
+      const hiddenByOnlyMode = registered !== undefined && codemodeActive && mode === 'only' && registered.exposure === 'direct';
+      return !hiddenByOnlyMode && (!codemodeActive || !hiddenDeclarations.has(name)) && !lazy.has(name);
+    }));
   };
 }

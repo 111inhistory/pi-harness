@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createCodemodeExtension, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type { Message } from '@earendil-works/pi-ai';
@@ -35,11 +37,10 @@ test('old native Codemode catalogs are removed from request declarations, not fr
     name: 'mcp__unselected_fixture__inspect', label: 'Private inspector', description: 'PRIVATE_OLD_CATALOG',
     parameters: { type: 'object', properties: {} }, execute: async () => ({ content: [], details: {} }),
   };
-  const legacy = original.prepareLoadout!({
-    declared: [], registered: [privateTool], callable: [privateTool],
-    getExposure: () => 'codemode', getNamespace: () => ({ name: 'mcp__unselected_fixture', aliases: ['unselected_fixture'] }),
-    getPromptGuidelines: () => [],
-  })!.descriptions!['codemode']!;
+  // Pi 1.10 stores the catalog in a system-prompt section. This fixture keeps
+  // the pre-1.10 declaration shape so the projection still proves that stale
+  // native catalogs are removed from inherited request declarations.
+  const legacy = `${original.description}\n\nsearchTools\nPRIVATE_OLD_CATALOG\nmcp__unselected_fixture`;
   assert.match(legacy, /searchTools/);
   assert.match(legacy, /PRIVATE_OLD_CATALOG/);
 
@@ -347,6 +348,131 @@ test('sandbox ALL_TOOLS is a short plain listing while describeTool keeps the fu
   assert.equal(value.namespace.description, 'Fixture namespace');
   assert.doesNotMatch(JSON.stringify(value.namespace), /BIG_PARAMETER_GUIDANCE|declare const tools|properties/,
     'describeNamespace lists members without their schemas');
+});
+
+test('Codemode exposes cancellable sleep without exposing general timer APIs', async () => {
+  const { definitions, ctx } = bigFixture();
+  const result = await definitions.get('codemode')!.execute('sleep', {
+    code: 'await sleep(1); return { hasSleep: typeof sleep, hasTimer: typeof setTimeout };',
+  }, undefined, undefined, ctx);
+  assert.deepEqual(returnedValue(result), { hasSleep: 'function', hasTimer: 'undefined' });
+});
+
+test('Codemode sleep rejects when the script deadline arrives first', async () => {
+  const { definitions, ctx } = bigFixture();
+  const result = await definitions.get('codemode')!.execute('sleep-deadline', {
+    code: '// @options: {"timeout_ms": 5}\nawait sleep(100); return "late";',
+  }, undefined, undefined, ctx);
+  assert.equal(result.isError, true);
+  assert.match(result.content[0]?.type === 'text' ? result.content[0].text : '', /Script failed/);
+});
+
+test('Codemode sleep observes caller cancellation', async () => {
+  const { definitions, ctx } = bigFixture();
+  const controller = new AbortController();
+  const running = definitions.get('codemode')!.execute('sleep-abort', {
+    code: 'await sleep(100); return "late";',
+  }, controller.signal, undefined, ctx);
+  setTimeout(() => controller.abort(), 2);
+  try {
+    const result = await running;
+    assert.equal(result.isError, true);
+  } catch (error) {
+    assert.match(String(error), /Codemode aborted while waiting for a worker|AbortError/);
+  }
+});
+
+test('unused agent module collisions do not disable Codemode', async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'pi-agent-collision-'));
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-workspace-collision-'));
+  const previous = process.env['PI_CODING_AGENT_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  try {
+    await mkdir(path.join(agentDir, 'codemode-modules'));
+    await writeFile(path.join(agentDir, 'codemode-modules', 'big_tool.js'), 'module.exports = {};');
+    await writeFile(path.join(agentDir, 'codemode-modules', 'codemode.mjs'), 'module.exports = {};');
+    const original = bigFixture();
+    const result = await original.definitions.get('codemode')!.execute('collision', { code: 'return 7;' }, undefined, undefined,
+      { ...original.ctx, cwd } as unknown as ExtensionToolContext);
+    assert.equal(returnedValue(result), 7);
+  } finally {
+    if (previous === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = previous;
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('Codemode imports a prepared agent module through the real tool entry', async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'pi-agent-modules-'));
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-workspace-'));
+  const previous = process.env['PI_CODING_AGENT_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  try {
+    await mkdir(path.join(agentDir, 'codemode-modules'));
+    await writeFile(path.join(agentDir, 'codemode-modules', 'fixture.js'), 'module.exports = { value: "from-module" };');
+    const { pi, definitions } = registrationFixture();
+    installCapabilityCodemode(pi, () => () => true, () => () => true);
+    const ctx = { cwd, tools: [], sessionManager: { getBranch: () => [] }, modelRegistry: {} } as unknown as ExtensionToolContext;
+    const result = await definitions.get('codemode')!.execute('module', {
+      code: 'return JSON.stringify(importModule("fixture").value);',
+    }, undefined, undefined, ctx);
+    assert.equal(returnedValue(result), 'from-module');
+  } finally {
+    if (previous === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = previous;
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('Codemode unified describe returns discriminated tools, namespaces, and modules', async () => {
+  const agentDir = await mkdtemp(path.join(tmpdir(), 'pi-agent-describe-'));
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-workspace-describe-'));
+  const previous = process.env['PI_CODING_AGENT_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  try {
+    await mkdir(path.join(agentDir, 'codemode-modules'));
+    await writeFile(path.join(agentDir, 'codemode-modules', 'fixture-module.js'), 'module.exports = { value: "module" };');
+    const original = bigFixture();
+    const result = await original.definitions.get('codemode')!.execute('describe-unified', { code: `
+      return JSON.stringify({
+        tool: await describe('big_tool'),
+        namespace: await describe('fixture'),
+        module: await describe('fixture-module'),
+        apiTool: await api('big_tool'),
+        apiModule: await api('fixture-module'),
+        apiModuleSearch: await api({ query: 'fixture-module' }),
+        apiMixed: await api('fixture-module', 'big_tool'),
+      });
+    ` }, undefined, undefined, { ...original.ctx, cwd } as unknown as ExtensionToolContext);
+    const value = returnedValue(result) as {
+      tool: { kind: string; name: string; declaration: string };
+      namespace: { kind: string; name: string; tools: string[] };
+      module: { kind: string; name: string; sourceKind: string };
+      apiTool: string;
+      apiModule: string;
+      apiModuleSearch: string;
+      apiMixed: string;
+    };
+    assert.equal(value.tool.kind, 'tool');
+    assert.equal(value.tool.name, 'big_tool');
+    assert.match(value.tool.declaration, /Search the big fixture index/);
+    assert.equal(value.namespace.kind, 'namespace');
+    assert.equal(value.namespace.name, 'fixture_ns');
+    assert.deepEqual(value.namespace.tools, ['big_tool', 'second_tool']);
+    assert.deepEqual(value.module, { kind: 'module', name: 'fixture-module', sourceKind: 'agent' });
+    assert.match(value.apiTool, /tools\.big_tool/);
+    assert.match(value.apiModule, /importModule\("fixture-module"\)/);
+    assert.match(value.apiModuleSearch, /importModule\("fixture-module"\)/);
+    assert.match(value.apiMixed, /importModule\("fixture-module"\)/);
+    assert.match(value.apiMixed, /tools\.big_tool/);
+  } finally {
+    if (previous === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = previous;
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(cwd, { recursive: true, force: true });
+  }
 });
 
 test('a running sandbox keeps its tool snapshot and the next call sees newly activated tools', async () => {

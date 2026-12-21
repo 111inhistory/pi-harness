@@ -150,6 +150,9 @@ export function createToolAdmission(
     (requested(name) || !removalPending(name));
   const admitsServer = (server: unknown): boolean => {
     if (typeof server !== 'string' || server === '') return false;
+    const loaded = access.loadedContainers.find((container) =>
+      container.kind === 'mcp' && container.target === `mcp://${server}` && !container.blocked);
+    if (loaded !== undefined) return true;
     return tools.some((tool) => requested(tool.name) && active.has(tool.name) &&
       !blocked(tool.name) &&
       tool.exposure !== 'hidden' && tool.exposure !== 'model-only' &&

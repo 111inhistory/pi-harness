@@ -9,6 +9,7 @@ import {
   type AgentSession, type ExtensionAPI,
 } from '@earendil-works/pi-coding-agent';
 import { getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
+import { getCurrentSystemMessage } from '@earendil-works/pi-ai/utils/transcript';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 import { offlineMcpTransport } from './support/offline-mcp-transport.ts';
 import capabilityExtension from '../../src/capability/extension.ts';
@@ -187,7 +188,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     await session.prompt('Select the big service and read one interface lazily');
 
     // Interfaces after activation: the lazy member is neither independently
-    // declared nor inlined in the Codemode description.
+    // declared nor inlined in the Codemode prompt section.
     const afterActivation = requests[1];
     assert.ok(afterActivation, 'the request after activation must be captured');
     const declared = getCurrentTools(afterActivation.messages as unknown as never);
@@ -195,12 +196,15 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
       'the lazy member must not be independently declared');
     const codemode = declared.find((entry) => entry.name === 'codemode');
     assert.ok(codemode, 'codemode stays declared');
-    const directoryOf = (request: { messages: { role: string }[] }): string =>
-      String(getCurrentTools(request.messages as unknown as never)
-        .find((entry) => entry.name === 'codemode')?.description ?? '');
-    assert.doesNotMatch(String(codemode.description), /mcp__big__search\(args:/,
+    const directoryOf = (request: { messages: { role: string }[] }): string => {
+      const system = getCurrentSystemMessage(request.messages as never) as
+        ({ sections?: Record<string, unknown> } | undefined);
+      return typeof system?.sections?.codemode === 'string' ? system.sections.codemode : '';
+    };
+    const initialDirectory = requests.map(directoryOf).join('\n');
+    assert.doesNotMatch(initialDirectory, /mcp__big__search\(args:/,
       'the lazy MCP schema is on demand');
-    assert.doesNotMatch(String(codemode.description), /q\?*:\s*string/,
+    assert.doesNotMatch(initialDirectory, /q\?*:\s*string/,
       'the parameter schema of the lazy member never reaches the Codemode declaration');
 
     // The capability result keeps the member name but not its schema.
@@ -219,13 +223,14 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     const executed = session.messages.findLast((message) => message.role === 'toolResult' && message.toolName === 'codemode');
     assert.ok(executed?.role === 'toolResult');
     assert.equal(executed.isError, false, JSON.stringify(executed.content));
-    assert.match(String(codemode.description), /fixture[_-]report/,
+    const directory = requests.map(directoryOf).find((text) => /fixture[_-]report/.test(text)) ?? '';
+    assert.match(directory, /fixture[_-]report/,
       'the selected report name stays in the Codemode directory');
-    assert.match(String(codemode.description), /Build a selected document report\./,
+    assert.match(directory, /Build a selected document report\./,
       'the selected report description stays');
-    assert.doesNotMatch(String(codemode.description), /REPORT_GUIDELINE/,
+    assert.doesNotMatch(directory, /REPORT_GUIDELINE/,
       'the withheld guideline is projected by the guidance section, not the directory');
-    assert.doesNotMatch(String(codemode.description), /fixture_report\(args:/,
+    assert.doesNotMatch(directory, /fixture_report\(args:/,
       'the selected report schema is on demand');
     const guidanceCounts = requests.map((request) => {
       const sections = JSON.stringify(request.messages
@@ -336,8 +341,8 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     const auditSections = JSON.stringify(auditRequest.messages
       .filter((message) => message.role === 'system' && 'sections' in message)
       .map((message) => (message as { sections?: unknown }).sections ?? {}));
-    assert.doesNotMatch(auditSections, /fixture[_-]late/,
-      'a manual activation writes no discovery memory for the tool');
+    assert.match(auditSections, /fixture[_-]late/,
+      'the active manual tool is projected into the current Codemode section without a discovery record');
 
     // The sandbox still builds the full interface, so the undiscovered tool runs.
     scriptCode = 'const out = await tools.fixture_late({ title: "late" }); return out;';

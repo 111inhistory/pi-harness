@@ -50,6 +50,7 @@ export function installNativeDiscoveryBoundary(
       ? (name: string) => !isNativeDiscoveryTool(name) && !isMcpExecutionTool(name)
       : admissionFor(currentContext).admits,
     configFor,
+    (ctx) => admissionFor(ctx).admitsServer,
   );
   // The native loadout owns the real declaration mask (hidden declarations plus
   // lazy schemas). Publish it so permission changes can remove a tool at once

@@ -177,8 +177,12 @@ export async function runResponsesOnlyScenario(fixture: CapabilityScenarioFixtur
   assert.ok(lastChat);
   const declared = getCurrentTools(lastChat.context.messages);
   assert.deepEqual(declared.map((tool) => tool.name), ["codemode"]);
-  assert.match(declared[0]?.description ?? '', /subagent_create/,
-    'the SDK-owned current Codemode catalog reaches the native declaration');
+  const system = lastChat.context.messages.findLast(
+    (message): message is typeof message & { sections: Record<string, string> } =>
+      message.role === "system" && "sections" in message && typeof message.sections === "object" && message.sections !== null,
+  );
+  assert.match(system?.sections.codemode ?? '', /subagent_create/,
+    'the SDK-owned current Codemode catalog reaches the native prompt section');
 }
 
 export async function runResponsesPrefixScenario(fixture: CapabilityScenarioFixture): Promise<void> {
