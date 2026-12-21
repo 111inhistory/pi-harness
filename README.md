@@ -21,7 +21,7 @@
 
 ## 开始使用
 
-需要 Node.js 22.19.0 或更新版本（启用 Shell 自动审查可选包需 Node.js 24+），当前适配 Pi 1.8.0。跨会话协作支持 Linux 与原生 Windows；异步 Shell PTY 后端在 POSIX 使用 tmux，在 Windows 使用 psmux。
+需要 Node.js 22.19.0 或更新版本（启用 Shell 自动审查可选包需 Node.js 24+），当前适配 Pi 1.10.0。跨会话协作支持 Linux 与原生 Windows；异步 Shell PTY 后端在 POSIX 使用 tmux，在 Windows 使用 psmux。
 
 ### 安装与启动
 

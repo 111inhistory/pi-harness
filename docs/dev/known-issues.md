@@ -4,6 +4,18 @@
 
 ## 已知缺陷
 
+### Harness 升级不会自动替换已安装的 `pi-job`
+
+`pi-job` 是 `go/` 中独立构建的原生异步 Shell CLI，不属于 npm 中的 Pi SDK 依赖。升级 Harness、Pi SDK 或 TypeScript 宿主代码不会自动替换 Pi agent 目录下已经安装的 `pi-job` 二进制；如果只重启 Pi，宿主可能继续使用旧的 Job 协议或生命周期实现。
+
+升级包含 `go/` 异步 Shell 变更时，必须重新构建并安装配套二进制：
+
+```sh
+npm run install:async-shell
+```
+
+安装脚本只替换由 Harness 管理的 `pi-job` 资源，并拒绝覆盖其他来源的文件。当前工作区的 `dist/pi-job` 与 Pi agent 目录中的已安装版本仍可能因为手工安装、不同工作区或未执行安装命令而不一致；后续可以增加版本／构建指纹检查，在宿主启动或诊断中显式报告该不一致。
+
 ### 严格工具 allowlist 下的激活记忆不一致
 
 Pi SDK 可能保留 MCP 注册，却拒绝激活不匹配 allowlist 的成员。例如 allowlist 只列出 `read`、`write`、`capability`，既不匹配目标 `mcp__*` 工具，也不保留隐藏的 `tool_search`。SDK 没有公开的激活资格预检接口，激活调用可以静默省略成员。
@@ -116,7 +128,7 @@ Pi 1.6.0 在移除已从目标分支历史恢复的活跃工具时，会清空�
 - **模型 Preset**：`/preset`、`--preset` 的模型切换、thinking、工具修饰符基于稳定基线、instructions 段落投影、分支指令快照恢复、`codemode.mode` 生效覆盖已有离线单测与离线 SDK 冒烟；真实 TUI 下的 `/preset` 选择器与 `--preset` 命令交互、真实提供方的模型切换与在线缓存仍未验收。
 - **异步 Shell**：Linux tmux 与原生 Windows psmux 已通过真实 SDK 的离线回归，Windows 覆盖 Bash／PowerShell 入口、Main／Subagent 回调和取消清理。真实提供方多轮运行、长时压力与 Windows 进程查询不可用的故障注入仍未验收。Windows 全量测试中的 Bash 用例曾留下一次 `connect ENOENT` 注册拒绝记录，其管道可用性原因尚未证明。
   - **近期生命周期修复的验证范围**：本地在 Linux 验证进程组清理、取消与超时、`/fork` 时退役，以及 Escape 后保留后台完成通知并重开。[Actions 47169426915](https://github.com/111inhistory/pi-harness/actions/runs/47169426915) 的 Linux、macOS 和 Windows 门禁通过。PTY 进程组退出检查及对应回归只适用于 POSIX 后端。Windows 实机仍需验收本次修改后的 Job Object、psmux／ConPTY、取消终态、分叉清理和会话恢复。
-  - **终端丢失**：Pi 1.8.0 检测到终端丢失后运行会话清理，最多等待 5 秒。这个期限可能短于 Job 取消所需时间。Windows 实机仍需验收这一退出路径，以及重开会话时清理结果未知的 Job 提示。
+  - **终端丢失**：Pi 1.10.0 检测到终端丢失后运行会话清理，最多等待 5 秒。这个期限可能短于 Job 取消所需时间。Windows 实机仍需验收这一退出路径，以及重开会话时清理结果未知的 Job 提示。
 - **平台与用户边界**：当前 Linux、原生 Windows 与 macOS CI（短目录 `/private/tmp`）的完整离线门禁均已通过；Linux 与 Windows 的跳过项及基线版本见[审计记录](reviews/rpc-permission-audit.md)。常规 macOS 临时目录、macOS 实机、多用户切换与管道权限隔离仍待验收。
 
 现有在线样本只证明记录中的具体场景，不替代当前调用链的完整验收。

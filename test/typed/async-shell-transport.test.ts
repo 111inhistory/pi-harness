@@ -2,7 +2,7 @@
  * Managed Shell command transport.
  *
  * A Windows bash reads its command from `SHELL_COMMAND_ENV_VAR` instead of the
- * `-c` argv (Pi 1.8 `commandTransport: "env"`): the Cygwin runtime truncates or
+ * `-c` argv (Pi 1.10 `commandTransport: "env"`): the Cygwin runtime truncates or
  * splits long and multi-line command lines (#12340). This transport is a
  * Windows-specific behavior and is tested only with the native Windows shell
  * resolution. POSIX runners test the normal argv transport separately; they do

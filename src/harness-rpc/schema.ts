@@ -57,29 +57,29 @@ const DEFS = {
 /**
  * Pinned upstream types used by the opaque payloads. These are the installed
  * versions the protocol was tested against; the paths are package-relative and
- * the line numbers are for the installed 1.8.0 artifacts.
+ * the line numbers are for the installed 1.10.0 artifacts.
  */
 export const HARNESS_RPC_UPSTREAM = {
   packages: {
-    '@earendil-works/pi-coding-agent': '1.8.0',
-    '@earendil-works/pi-agent-core': '1.8.0',
-    '@earendil-works/pi-ai': '1.8.0',
+    '@earendil-works/pi-coding-agent': '1.10.0',
+    '@earendil-works/pi-agent-core': '1.10.0',
+    '@earendil-works/pi-ai': '1.10.0',
   },
   types: {
     AgentSessionEvent: {
-      package: '@earendil-works/pi-coding-agent', version: '1.8.0',
+      package: '@earendil-works/pi-coding-agent', version: '1.10.0',
       definition: 'dist/core/agent-session.d.ts:49', export: 'dist/index.d.ts:3',
     },
-    AgentMessage: { package: '@earendil-works/pi-agent-core', version: '1.8.0', definition: 'dist/types.d.ts:322' },
-    AssistantMessage: { package: '@earendil-works/pi-ai', version: '1.8.0', definition: 'dist/types.d.ts:399' },
-    AssistantMessageEvent: { package: '@earendil-works/pi-ai', version: '1.8.0', definition: 'dist/types.d.ts:614' },
-    Usage: { package: '@earendil-works/pi-ai', version: '1.8.0', definition: 'dist/types.d.ts:303' },
+    AgentMessage: { package: '@earendil-works/pi-agent-core', version: '1.10.0', definition: 'dist/types.d.ts:322' },
+    AssistantMessage: { package: '@earendil-works/pi-ai', version: '1.10.0', definition: 'dist/types.d.ts:401' },
+    AssistantMessageEvent: { package: '@earendil-works/pi-ai', version: '1.10.0', definition: 'dist/types.d.ts:616' },
+    Usage: { package: '@earendil-works/pi-ai', version: '1.10.0', definition: 'dist/types.d.ts:305' },
     ToolInfo: {
-      package: '@earendil-works/pi-coding-agent', version: '1.8.0',
-      definition: 'dist/core/extensions/types.d.ts:1638', export: 'dist/index.d.ts:8',
+      package: '@earendil-works/pi-coding-agent', version: '1.10.0',
+      definition: 'dist/core/extensions/types.d.ts:1614', export: 'dist/index.d.ts:8',
     },
     FileEntry: {
-      package: '@earendil-works/pi-coding-agent', version: '1.8.0',
+      package: '@earendil-works/pi-coding-agent', version: '1.10.0',
       definition: 'dist/core/session-manager.d.ts:130', export: 'dist/index.d.ts:21',
     },
   },
