@@ -107,16 +107,16 @@ test('only mode + lazySchemas hides matched groups from the Codemode directory a
   assert.equal(declared.has('mcp__other__run'), false, 'declared set excludes codemode-only member');
 });
 
-test('a tool:// ref withholds exactly one tool and leaves its peers declared and listed', () => {
+test('a tool:// ref withholds the first ungrouped tool and leaves its peers declared and listed', () => {
   const { pi, definitions, handlers } = registrationFixture('only');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://fixture-report']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
   const report = tool('fixture-report');
-  const peer = tool('fixture-other');
+  const peer = tool('fixture-sibling');
   registerFixtureTools(pi, [report, peer], () => 'deferred', () => undefined, () => []);
-  pi.setActiveTools(['codemode', 'fixture-report', 'fixture-other']);
+  pi.setActiveTools(['codemode', 'fixture-report', 'fixture-sibling']);
   const changes = definitions.get('codemode')!.prepareLoadout!({
     declared: [report, peer], callable: [report, peer], registered: [report, peer],
     getExposure: () => 'deferred', getNamespace: () => undefined, getPromptGuidelines: () => [],
@@ -124,13 +124,13 @@ test('a tool:// ref withholds exactly one tool and leaves its peers declared and
   const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('fixture-report'), 'only the exact tool ref is withheld');
-  assert.equal(changes?.hiddenDeclarations?.includes('fixture-other') ?? false, false, 'a peer is untouched');
+  assert.equal(changes?.hiddenDeclarations?.includes('fixture-sibling') ?? false, false, 'a peer is untouched');
   assert.match(section, /fixture-report/, 'the exact tool name stays in the directory');
   assert.match(section, /fixture-report description/, 'the exact tool description stays in the directory');
   assert.doesNotMatch(section, /fixture_report\(args:/, 'the exact tool schema is not inlined');
-  assert.match(section, /fixture_other\(args:/, 'the peer keeps its declaration');
+  assert.match(section, /fixture_sibling\(args:/, 'the peer keeps its declaration');
   assert.equal(declaredTools().has('fixture-report'), false);
-  assert.equal(declaredTools().has('fixture-other'), true);
+  assert.equal(declaredTools().has('fixture-sibling'), true);
 });
 
 test('a recorded per-tool no-schema mode withholds exactly that tool without config refs', () => {
@@ -256,4 +256,6 @@ declare const tools: { fixture_other(args: { q?: string; }): Promise<string>; };
 \`\`\``;
   assert.equal(withoutWithheldDeclarations(withDeclaration, new Set(['fixture-report'])), expected,
     'only the withheld entry declaration is removed');
+  assert.equal(withoutWithheldDeclarations(withDeclaration, new Set(['fixture_report'])), withDeclaration,
+    'a shadowed peer with the same normalized identifier cannot hide the winning declaration');
 });

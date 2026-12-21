@@ -329,12 +329,10 @@ export function withoutWithheldDeclarations(
   guidelines: ReadonlyMap<string, readonly string[]> = new Map(),
 ): string {
   if (withheld.size === 0) return description;
-  const names = new Set<string>();
-  for (const name of withheld) {
-    names.add(name);
-    names.add(toCodemodeIdentifier(name));
-  }
+  // Pi prefixes the first ungrouped heading with one newline, subsequent
+  // entries with a blank line. Preserve the prefix outside the entry.
   const starts: number[] = [0];
+  if (description.startsWith('\n### ')) starts.push(1);
   for (let index = description.indexOf('\n\n#', 0); index >= 0; index = description.indexOf('\n\n#', index + 3)) {
     const at = index + 2;
     if (description.startsWith('### ', at) || description.startsWith('## ', at)) starts.push(at);
@@ -348,8 +346,11 @@ export function withoutWithheldDeclarations(
     const lineEnd = block.indexOf('\n');
     const header = lineEnd < 0 ? block : block.slice(0, lineEnd);
     const match = /^### `([^`]+)`(?: \(`([^`]+)`\))?$/.exec(header);
-    if (match === null || (!names.has(match[1]!) && !names.has(match[2] ?? ''))) { parts.push(block); continue; }
-    const guidance = [...(guidelines.get(match[1]!) ?? []), ...(guidelines.get(match[2] ?? '') ?? [])]
+    if (match === null) { parts.push(block); continue; }
+    // Pi includes the original name in parentheses when the identifier differs.
+    const name = match[2] ?? match[1]!;
+    if (!withheld.has(name)) { parts.push(block); continue; }
+    const guidance = (guidelines.get(name) ?? [])
       .map((line) => line.trim()).filter((line) => line.length > 0);
     const withoutGuidance = guidance.length === 0
       ? block
