@@ -612,7 +612,9 @@ test('a long transcript is complete while it is read concurrently', options, asy
   const started = await job(['create', '--wait', '0', '--', ...nodeScript(script)]);
   t.after(() => cleanup(taskDirOf(started)));
 
-  let text = '';
+  // The create reply already consumed whatever it showed through the shared
+  // default cursor; polls continue after that prefix.
+  let text = started.output;
   let round = 0;
   const done = await waitFor(async () => {
     const poll = await job(['poll', started.id]);
