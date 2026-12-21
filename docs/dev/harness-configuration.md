@@ -334,6 +334,12 @@ npm run migrate:config-toml -- subagent-routing.json
 
 脚本显式提供的 `max_output_tokens` 优先于插件默认值。宿主按每 token 4 个 UTF-8 字节估算输出大小，并同时限制为最多 2,000 行。超出任一上限时保留头尾，保存完整输出并返回文件路径。Pi 原生 `codemode.mode` 和 `inlineBudget` 的基准仍来自 Pi 设置，不在这里重复配置；模型 Preset 可在本会话分支上记录一个生效模式覆盖（见下节），只改变声明的 `on`／`only` 投影，不改写 Pi 设置或工具 exposure。
 
+### 模块加载限制
+
+宿主在进入沙盒前准备模块。单个模块源码最多 256 KiB；单次执行最多加载 64 个不同模块（包含入口与全部依赖，重复导入只计一次）；任意依赖路径的深度最多 16（入口深度为 0）。`importModule()` 只接受静态字符串字面量，拒绝绝对路径、越界路径、工作区 symlink、非 `.js`／`.mjs` 文件与循环依赖。预置模块的 JSDoc 摘要只读取文件头部最多 4,096 字节，并截断至 400 字符。
+
+准备失败时脚本不执行。导入语法错误显示虚拟 ID（脚本 `<script>`、工作区相对路径或具名模块名）和源码行列。文件系统错误只报告模块标识和错误类别，不暴露宿主绝对路径。
+
 ## 模型 Preset
 
 模型 Preset 使用全局 agent 目录的 `presets.toml` 与受信项目的 `.pi/presets.toml`。项目同名项整体覆盖全局。每份文件声明顶层 `version = 1`，再在 `[presets.<name>]` 下定义条目。名称含点或空格时使用引号键，例如 `[presets.'fast.v2']`。`instructions` 可使用多行字符串。旧的无版本 TOML 使用本页的 `migrate:config-v1` 离线迁移；迁移将旧表放进 `presets` 容器，原格式和注释保留在备份中。示例见 [`config/presets.toml`](../../config/presets.toml)。每项字段：

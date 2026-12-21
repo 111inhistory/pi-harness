@@ -88,6 +88,19 @@
       ]
     },
     {
+      "id": "codemode.module-loading",
+      "kind": "design",
+      "docs": [
+        {
+          "path": "docs/dev/harness-configuration.md",
+          "heading": "### 模块加载限制"
+        }
+      ],
+      "tests": [
+        "test/typed/module-loader.test.ts"
+      ]
+    },
+    {
       "id": "codemode.output-limits",
       "kind": "design",
       "docs": [

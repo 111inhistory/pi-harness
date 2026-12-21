@@ -59,14 +59,12 @@ export class ModuleLoadError extends Error {
     | 'module_source_invalid'
     | 'module_cycle';
   readonly moduleId: string | undefined;
-  readonly filePath: string | undefined;
 
-  constructor(code: ModuleLoadError['code'], message: string, details: { moduleId?: string; filePath?: string } = {}) {
+  constructor(code: ModuleLoadError['code'], message: string, details: { moduleId?: string } = {}) {
     super(message);
     this.name = 'ModuleLoadError';
     this.code = code;
     this.moduleId = details.moduleId;
-    this.filePath = details.filePath;
   }
 }
 
@@ -87,6 +85,25 @@ function canonicalExisting(filePath: string): string {
 
 function hasAllowedExtension(filePath: string): boolean {
   return path.extname(filePath) === '.js' || path.extname(filePath) === '.mjs';
+}
+
+function errorCodeSuffix(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === 'string' && code.length > 0 ? ` (${code})` : '';
+}
+
+function sourcePosition(source: string, offset: number): { readonly line: number; readonly column: number } {
+  const limit = Math.min(offset, source.length);
+  let line = 1;
+  let lineStart = 0;
+  for (let index = 0; index < limit; index += 1) {
+    if (source[index] === '\r' || source[index] === '\n' || source[index] === '\u2028' || source[index] === '\u2029') {
+      if (source[index] === '\r' && source[index + 1] === '\n') index++;
+      line += 1;
+      lineStart = index + 1;
+    }
+  }
+  return { line, column: Math.max(1, limit - lineStart + 1) };
 }
 
 function readModuleHead(filePath: string): string | undefined {
@@ -137,64 +154,84 @@ export function extractModuleDescription(filePath: string): string | undefined {
 }
 
 /** Finds only literal importModule calls; dynamic module IDs are rejected. */
-export function staticModuleSpecifiers(source: string, filePath = '<script>'): readonly string[] {
+export function staticModuleSpecifiers(source: string, moduleId = '<script>'): readonly string[] {
   const identifierPart = (value: string): boolean => /[A-Za-z0-9_$]/.test(value);
   const imports: string[] = [];
-  const skipQuoted = (text: string, start: number, quote: string): number => {
+  const fail = (message: string, offset: number): never => {
+    const { line, column } = sourcePosition(source, offset);
+    throw new ModuleLoadError('module_source_invalid', `Module ${moduleId}:${line}:${column} ${message}`, { moduleId });
+  };
+  const skipQuoted = (start: number, end: number, quote: string): number => {
     let index = start + 1;
-    while (index < text.length) {
-      if (text[index] === '\\') { index += 2; continue; }
-      if (text[index] === quote) return index + 1;
+    while (index < end) {
+      if (source[index] === '\\') { index += 2; continue; }
+      if (source[index] === quote) return index + 1;
       index++;
     }
-    return text.length;
+    return end;
   };
-  const skipRegex = (text: string, start: number): number => {
+  const skipRegex = (start: number, end: number): number => {
     let index = start + 1;
     let inClass = false;
-    while (index < text.length) {
-      if (text[index] === '\\') { index += 2; continue; }
-      if (text[index] === '[') inClass = true;
-      else if (text[index] === ']') inClass = false;
-      else if (text[index] === '/' && !inClass) {
+    while (index < end) {
+      if (source[index] === '\\') { index += 2; continue; }
+      if (source[index] === '[') inClass = true;
+      else if (source[index] === ']') inClass = false;
+      else if (source[index] === '/' && !inClass) {
         index++;
-        while (/[A-Za-z]/.test(text[index] ?? '')) index++;
+        while (index < end && /[A-Za-z]/.test(source[index] ?? '')) index++;
         return index;
       }
       index++;
     }
-    return text.length;
+    return end;
   };
-  const matchingBrace = (text: string, start: number): number => {
+  const matchingBrace = (start: number, end: number): number => {
     let depth = 1;
     let index = start + 1;
-    while (index < text.length && depth > 0) {
-      const character = text[index]!;
-      if (character === '\'' || character === '"' || character === '`') { index = skipQuoted(text, index, character); continue; }
-      if (text.startsWith('//', index)) { const end = text.indexOf('\n', index + 2); index = end < 0 ? text.length : end + 1; continue; }
-      if (text.startsWith('/*', index)) { const end = text.indexOf('*/', index + 2); index = end < 0 ? text.length : end + 2; continue; }
+    while (index < end && depth > 0) {
+      const character = source[index]!;
+      if (character === '\'' || character === '"' || character === '`') { index = skipQuoted(index, end, character); continue; }
+      if (source.startsWith('//', index)) {
+        const lineEnd = source.indexOf('\n', index + 2);
+        index = lineEnd < 0 || lineEnd >= end ? end : lineEnd + 1;
+        continue;
+      }
+      if (source.startsWith('/*', index)) {
+        const commentEnd = source.indexOf('*/', index + 2);
+        index = commentEnd < 0 || commentEnd + 2 > end ? end : commentEnd + 2;
+        continue;
+      }
       if (character === '{') depth++;
       else if (character === '}') depth--;
       index++;
     }
     return index - 1;
   };
-  const scan = (text: string): void => {
-    let index = 0;
-    while (index < text.length) {
-      if (text.startsWith('//', index)) { const end = text.indexOf('\n', index + 2); index = end < 0 ? text.length : end + 1; continue; }
-      if (text.startsWith('/*', index)) { const end = text.indexOf('*/', index + 2); index = end < 0 ? text.length : end + 2; continue; }
-      const character = text[index]!;
-      if (character === '\'' || character === '"') { index = skipQuoted(text, index, character); continue; }
+  const scan = (start: number, end: number): void => {
+    let index = start;
+    while (index < end) {
+      if (source.startsWith('//', index)) {
+        const lineEnd = source.indexOf('\n', index + 2);
+        index = lineEnd < 0 || lineEnd >= end ? end : lineEnd + 1;
+        continue;
+      }
+      if (source.startsWith('/*', index)) {
+        const commentEnd = source.indexOf('*/', index + 2);
+        index = commentEnd < 0 || commentEnd + 2 > end ? end : commentEnd + 2;
+        continue;
+      }
+      const character = source[index]!;
+      if (character === '\'' || character === '"') { index = skipQuoted(index, end, character); continue; }
       if (character === '`') {
         let cursor = index + 1;
-        while (cursor < text.length) {
-          if (text[cursor] === '\\') { cursor += 2; continue; }
-          if (text[cursor] === '`') { cursor++; break; }
-          if (text[cursor] === '$' && text[cursor + 1] === '{') {
-            const end = matchingBrace(text, cursor + 1);
-            scan(text.slice(cursor + 2, end));
-            cursor = end + 1;
+        while (cursor < end) {
+          if (source[cursor] === '\\') { cursor += 2; continue; }
+          if (source[cursor] === '`') { cursor++; break; }
+          if (source[cursor] === '$' && source[cursor + 1] === '{') {
+            const close = matchingBrace(cursor + 1, end);
+            scan(cursor + 2, close);
+            cursor = close + 1;
             continue;
           }
           cursor++;
@@ -202,59 +239,59 @@ export function staticModuleSpecifiers(source: string, filePath = '<script>'): r
         index = cursor;
         continue;
       }
-      if (character === '/' && text[index + 1] !== '/' && text[index + 1] !== '*') {
+      if (character === '/' && source[index + 1] !== '/' && source[index + 1] !== '*') {
         let previous = index - 1;
-        while (previous >= 0 && /\s/.test(text[previous]!)) previous--;
+        while (previous >= start && /\s/.test(source[previous]!)) previous--;
         let previousWord = '';
-        if (previous >= 0 && /[A-Za-z_$]/.test(text[previous]!)) {
+        if (previous >= start && /[A-Za-z_$]/.test(source[previous]!)) {
           let wordStart = previous;
-          while (wordStart > 0 && /[A-Za-z0-9_$]/.test(text[wordStart - 1]!)) wordStart--;
-          previousWord = text.slice(wordStart, previous + 1);
+          while (wordStart > start && /[A-Za-z0-9_$]/.test(source[wordStart - 1]!)) wordStart--;
+          previousWord = source.slice(wordStart, previous + 1);
         }
-        if (previous < 0 || '=([{,:;!&|?'.includes(text[previous]!)
+        if (previous < start || '=([{,:;!&|?'.includes(source[previous]!)
           || ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'yield', 'await', 'else', 'do', 'new'].includes(previousWord)) {
-          index = skipRegex(text, index);
+          index = skipRegex(index, end);
           continue;
         }
       }
-      if (!text.startsWith('importModule', index)
-        || (index > 0 && (identifierPart(text[index - 1]!) || text[index - 1] === '.'))
-        || (index + 12 < text.length && identifierPart(text[index + 12]!))) {
+      if (index + 12 > end || !source.startsWith('importModule', index)
+        || (index > start && (identifierPart(source[index - 1]!) || source[index - 1] === '.'))
+        || (index + 12 < end && identifierPart(source[index + 12]!))) {
         index++;
         continue;
       }
       let cursor = index + 12;
-      while (/\s/.test(text[cursor] ?? '')) cursor++;
-      if (text[cursor] !== '(') {
-        // Object/class method declarations use `importModule(x) { ... }` and
-        // are not calls to the host loader.
-        if (text[cursor] === undefined || text[cursor] === '{') { index += 12; continue; }
+      while (cursor < end && /\s/.test(source[cursor] ?? '')) cursor++;
+      if (cursor >= end || source[cursor] !== '(') {
         index += 12;
         continue;
       }
       const open = cursor++;
-      while (/\s/.test(text[cursor] ?? '')) cursor++;
-      const quote = text[cursor];
+      while (cursor < end && /\s/.test(source[cursor] ?? '')) cursor++;
+      const quote = source[cursor];
       if (quote !== '\'' && quote !== '"') {
-        const close = text.indexOf(')', open + 1);
-        const after = close < 0 ? '' : text.slice(close + 1).match(/^\s*\{/)?.[0];
-        if (after !== undefined) { index = close + 1; continue; }
-        throw new ModuleLoadError('module_source_invalid', `Module ${filePath} must use a static string literal with importModule().`, { filePath });
+        const close = source.indexOf(')', open + 1);
+        // An object/class method `importModule(x) { ... }` is not a call.
+        if (close >= 0 && close < end && /^\s*\{/.test(source.slice(close + 1, end))) {
+          index = close + 1;
+          continue;
+        }
+        fail('must use a static string literal with importModule().', index);
       }
       const valueStart = ++cursor;
-      while (cursor < text.length && text[cursor] !== quote) {
-        if (text[cursor] === '\\' || text[cursor] === '\n' || text[cursor] === '\r') throw new ModuleLoadError('module_source_invalid', `Module ${filePath} must use a plain static string literal with importModule().`, { filePath });
+      while (cursor < end && source[cursor] !== quote) {
+        if (source[cursor] === '\\' || source[cursor] === '\n' || source[cursor] === '\r') fail('must use a plain static string literal with importModule().', index);
         cursor++;
       }
-      if (cursor >= text.length) throw new ModuleLoadError('module_source_invalid', `Module ${filePath} has an unterminated importModule() string.`, { filePath });
-      imports.push(text.slice(valueStart, cursor));
+      if (cursor >= end) fail('has an unterminated importModule() string.', index);
+      imports.push(source.slice(valueStart, cursor));
       cursor++;
-      while (/\s/.test(text[cursor] ?? '')) cursor++;
-      if (text[cursor] !== ')') throw new ModuleLoadError('module_source_invalid', `Module ${filePath} must use one static string argument with importModule().`, { filePath });
+      while (cursor < end && /\s/.test(source[cursor] ?? '')) cursor++;
+      if (source[cursor] !== ')') fail('must use one static string argument with importModule().', index);
       index = cursor + 1;
     }
   };
-  scan(source);
+  scan(0, source.length);
   return imports;
 }
 
@@ -278,7 +315,7 @@ export class ModuleRegistry {
     this.#agentDir = options.agentDir === undefined ? undefined : canonicalExisting(options.agentDir);
     this.#packageDir = options.packageDir === undefined ? undefined : canonicalExisting(options.packageDir);
     if (this.#workspaceRoot !== undefined && this.#cwd !== undefined && !isWithin(this.#cwd, this.#workspaceRoot)) {
-      throw new ModuleLoadError('module_path_escape', `Session cwd escapes the workspace root: ${this.#cwd}`, { filePath: this.#cwd });
+      throw new ModuleLoadError('module_path_escape', 'Session cwd escapes the workspace root.');
     }
   }
 
@@ -296,7 +333,7 @@ export class ModuleRegistry {
     try { entries = readdirSync(directory, { withFileTypes: true }); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
+      throw new ModuleLoadError('module_path_invalid', `Cannot read ${kind} module directory${errorCodeSuffix(error)}.`);
     }
     const onConflict = options.onConflict ?? 'throw';
     const modules: ModuleDescriptor[] = [];
@@ -309,8 +346,8 @@ export class ModuleRegistry {
           if (onConflict === 'skip') continue;
           const existing = this.#modules.get(name)!;
           throw new ModuleLoadError('module_name_conflict',
-            `Module name ${name} is already registered for ${existing.filePath}; cannot register ${path.join(directory, entry.name)}.`,
-            { moduleId: name, filePath: path.join(directory, entry.name) });
+            `Module name ${name} is already registered as a ${existing.kind} module; cannot register a ${kind} module.`,
+            { moduleId: name });
         }
         continue;
       }
@@ -335,17 +372,17 @@ export class ModuleRegistry {
     const resolved = canonicalExisting(filePath);
     const root = this.rootFor(kind);
     if (root === undefined || !isWithin(resolved, root)) {
-      throw new ModuleLoadError('module_path_escape', `Module ${name} is outside its ${kind} module root.`, { moduleId: name, filePath });
+      throw new ModuleLoadError('module_path_escape', `Module ${name} is outside its ${kind} module root.`, { moduleId: name });
     }
     return this.registerResolved(name, kind, resolved, visible);
   }
 
   resolve(specifier: string, importer?: ModuleDescriptor): ModuleDescriptor {
     if (!specifier || specifier.includes('\0')) {
-      throw new ModuleLoadError('module_path_invalid', 'Module specifier must be a non-empty string.', { moduleId: specifier });
+      throw new ModuleLoadError('module_path_invalid', 'Module specifier must be a non-empty string.');
     }
     if (path.isAbsolute(specifier)) {
-      throw new ModuleLoadError('module_path_invalid', `Module path must not be absolute: ${specifier}`, { moduleId: specifier });
+      throw new ModuleLoadError('module_path_invalid', 'Module path must not be absolute.');
     }
     if (!specifier.startsWith('.')) {
       const module = this.#modules.get(specifier);
@@ -360,15 +397,15 @@ export class ModuleRegistry {
     const lexical = path.resolve(base, specifier);
     const root = this.rootFor(kind);
     if (root === undefined || !isWithin(lexical, root)) {
-      throw new ModuleLoadError('module_path_escape', `Module path escapes its ${kind} root: ${specifier}`, { moduleId: specifier, filePath: lexical });
+      throw new ModuleLoadError('module_path_escape', `Module path escapes its ${kind} root: ${specifier}`, { moduleId: specifier });
     }
     if (kind === 'workspace' && this.#workspaceRoot !== undefined) this.rejectWorkspaceSymlink(lexical, specifier);
     const resolved = canonicalExisting(lexical);
     if (!isWithin(resolved, root)) {
-      throw new ModuleLoadError('module_path_escape', `Module path resolves outside its ${kind} root: ${specifier}`, { moduleId: specifier, filePath: resolved });
+      throw new ModuleLoadError('module_path_escape', `Module path resolves outside its ${kind} root: ${specifier}`, { moduleId: specifier });
     }
     if (!hasAllowedExtension(resolved)) {
-      throw new ModuleLoadError('module_path_invalid', `Module must use .js or .mjs: ${specifier}`, { moduleId: specifier, filePath: resolved });
+      throw new ModuleLoadError('module_path_invalid', `Module must use .js or .mjs: ${specifier}`, { moduleId: specifier });
     }
     this.validateRegularFile(resolved, specifier);
     // Workspace IDs are rooted at the workspace, while import specifiers stay
@@ -376,7 +413,7 @@ export class ModuleRegistry {
     // directories distinct without exposing host absolute paths to QuickJS.
     const relativeRoot = kind === 'workspace' ? this.#workspaceRoot : root;
     if (relativeRoot === undefined) {
-      throw new ModuleLoadError('module_path_escape', `Workspace module imports require a workspace root: ${specifier}`, { moduleId: specifier, filePath: resolved });
+      throw new ModuleLoadError('module_path_escape', `Workspace module imports require a workspace root: ${specifier}`, { moduleId: specifier });
     }
     const relativeName = path.relative(relativeRoot, resolved).replaceAll(path.sep, '/');
     const name = kind === 'workspace' ? `./${relativeName}` : `@${kind}/${relativeName}`;
@@ -391,33 +428,48 @@ export class ModuleRegistry {
 
   prepareMany(specifiers: readonly string[]): ModulePlan {
     if (specifiers.length === 0) throw new ModuleLoadError('module_source_invalid', 'At least one module specifier is required.');
-    const prepared = new Map<string, PreparedModule>();
+    // Cached modules retain their deepest dependency offset so reusing a
+    // prepared subtree at a deeper position still enforces the global depth bound.
+    type PreparedEntry = { readonly module: PreparedModule; readonly subtreeDepth: number };
+    const prepared = new Map<string, PreparedEntry>();
     const visiting = new Set<string>();
-    const visit = (descriptor: ModuleDescriptor, depth: number): PreparedModule => {
+    const assertDepth = (descriptor: ModuleDescriptor, depth: number): void => {
       if (depth > MODULE_LIMITS.maxDependencyDepth) {
-        throw new ModuleLoadError('module_source_invalid', `Module dependency depth exceeds ${MODULE_LIMITS.maxDependencyDepth}.`, { moduleId: descriptor.id, filePath: descriptor.filePath });
+        throw new ModuleLoadError('module_source_invalid', `Module ${descriptor.id}: dependency depth exceeds ${MODULE_LIMITS.maxDependencyDepth}.`, { moduleId: descriptor.id });
       }
+    };
+    const visit = (descriptor: ModuleDescriptor, depth: number): PreparedEntry => {
+      assertDepth(descriptor, depth);
       const key = descriptor.filePath;
       const existing = prepared.get(key);
-      if (existing !== undefined) return existing;
-      if (prepared.size >= MODULE_LIMITS.maxModulesPerPlan) {
-        throw new ModuleLoadError('module_source_invalid', `Module plan exceeds ${MODULE_LIMITS.maxModulesPerPlan} modules.`, { moduleId: descriptor.id, filePath: descriptor.filePath });
+      if (existing !== undefined) {
+        assertDepth(descriptor, depth + existing.subtreeDepth);
+        return existing;
       }
-      if (visiting.has(key)) throw new ModuleLoadError('module_cycle', `Circular module import involving ${descriptor.id}.`, { moduleId: descriptor.id, filePath: descriptor.filePath });
+      if (visiting.has(key)) {
+        throw new ModuleLoadError('module_cycle', `Circular module import involving ${descriptor.id}.`, { moduleId: descriptor.id });
+      }
+      if (prepared.size + visiting.size >= MODULE_LIMITS.maxModulesPerPlan) {
+        throw new ModuleLoadError('module_source_invalid', `Module plan exceeds ${MODULE_LIMITS.maxModulesPerPlan} modules: ${descriptor.id}.`, { moduleId: descriptor.id });
+      }
       visiting.add(key);
       const source = this.readSource(descriptor);
-      const imports = staticModuleSpecifiers(source, descriptor.filePath).map((specifier): PreparedImport => ({
-        specifier,
-        descriptor: this.resolve(specifier, descriptor),
-      }));
-      for (const dependency of imports) visit(dependency.descriptor, depth + 1);
-      const result: PreparedModule = { descriptor, source, factorySource: this.factorySource(descriptor, source), imports };
+      let subtreeDepth = 0;
+      const imports = staticModuleSpecifiers(source, descriptor.id).map((specifier): PreparedImport => {
+        const child = visit(this.resolve(specifier, descriptor), depth + 1);
+        subtreeDepth = Math.max(subtreeDepth, child.subtreeDepth + 1);
+        return { specifier, descriptor: child.module.descriptor };
+      });
+      const entry: PreparedEntry = {
+        module: { descriptor, source, factorySource: this.factorySource(descriptor, source), imports },
+        subtreeDepth,
+      };
       visiting.delete(key);
-      prepared.set(key, result);
-      return result;
+      prepared.set(key, entry);
+      return entry;
     };
-    const entries = specifiers.map((specifier): PreparedImport => ({ specifier, descriptor: visit(this.resolve(specifier), 0).descriptor }));
-    return { entry: prepared.get(entries[0]!.descriptor.filePath)!, modules: [...prepared.values()], entries };
+    const entries = specifiers.map((specifier): PreparedImport => ({ specifier, descriptor: visit(this.resolve(specifier), 0).module.descriptor }));
+    return { entry: prepared.get(entries[0]!.descriptor.filePath)!.module, modules: [...prepared.values()].map((entry) => entry.module), entries };
   }
 
   private rootFor(kind: ModuleSourceKind): string | undefined {
@@ -429,7 +481,7 @@ export class ModuleRegistry {
     this.validateRegularFile(resolved, name);
     const existing = this.#modules.get(name);
     if (existing !== undefined && existing.canonicalPath !== resolved) {
-      throw new ModuleLoadError('module_name_conflict', `Module name ${name} is already registered for ${existing.filePath}.`, { moduleId: name, filePath: resolved });
+      throw new ModuleLoadError('module_name_conflict', `Module name ${name} is already registered as a ${existing.kind} module.`, { moduleId: name });
     }
     if (existing !== undefined) return this.publicDescriptor(existing);
     const byPath = this.#modulesByPath.get(resolved);
@@ -451,18 +503,17 @@ export class ModuleRegistry {
   private readSource(descriptor: ModuleDescriptor): string {
     try {
       if (statSync(descriptor.filePath).size > MODULE_LIMITS.maxBytesPerModule) {
-        throw new ModuleLoadError('module_source_invalid', `Module exceeds ${MODULE_LIMITS.maxBytesPerModule} bytes.`, { moduleId: descriptor.id, filePath: descriptor.filePath });
+        throw new ModuleLoadError('module_source_invalid', `Module ${descriptor.id} exceeds ${MODULE_LIMITS.maxBytesPerModule} bytes.`, { moduleId: descriptor.id });
       }
       const source = readFileSync(descriptor.filePath, 'utf8');
       if (Buffer.byteLength(source, 'utf8') > MODULE_LIMITS.maxBytesPerModule) {
-        throw new ModuleLoadError('module_source_invalid', `Module exceeds ${MODULE_LIMITS.maxBytesPerModule} bytes.`, { moduleId: descriptor.id, filePath: descriptor.filePath });
+        throw new ModuleLoadError('module_source_invalid', `Module ${descriptor.id} exceeds ${MODULE_LIMITS.maxBytesPerModule} bytes.`, { moduleId: descriptor.id });
       }
       return source;
     }
     catch (error) {
       if (error instanceof ModuleLoadError) throw error;
-      const message = error instanceof Error ? error.message : String(error);
-      throw new ModuleLoadError('module_not_found', `Cannot read module ${descriptor.id}: ${message}`, { moduleId: descriptor.id, filePath: descriptor.filePath });
+      throw new ModuleLoadError('module_not_found', `Cannot read module ${descriptor.id}${errorCodeSuffix(error)}.`, { moduleId: descriptor.id });
     }
   }
 
@@ -478,10 +529,14 @@ export class ModuleRegistry {
   }
 
   private validateRegularFile(filePath: string, specifier: string): void {
-    if (!hasAllowedExtension(filePath)) throw new ModuleLoadError('module_path_invalid', `Module must use .js or .mjs: ${specifier}`, { filePath });
+    if (!hasAllowedExtension(filePath)) throw new ModuleLoadError('module_path_invalid', `Module must use .js or .mjs: ${specifier}`, { moduleId: specifier });
     let stat;
-    try { stat = lstatSync(filePath); } catch { throw new ModuleLoadError('module_not_found', `Module does not exist: ${specifier}`, { filePath }); }
-    if (!stat.isFile()) throw new ModuleLoadError('module_not_file', `Module is not a regular file: ${specifier}`, { filePath });
+    try { stat = lstatSync(filePath); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new ModuleLoadError('module_not_found', `Module does not exist: ${specifier}`, { moduleId: specifier });
+      throw new ModuleLoadError('module_not_found', `Cannot access module ${specifier}${errorCodeSuffix(error)}.`, { moduleId: specifier });
+    }
+    if (!stat.isFile()) throw new ModuleLoadError('module_not_file', `Module is not a regular file: ${specifier}`, { moduleId: specifier });
   }
 
   private rejectWorkspaceSymlink(filePath: string, specifier: string): void {
@@ -492,7 +547,7 @@ export class ModuleRegistry {
     for (const segment of relative.split(path.sep).filter(Boolean)) {
       current = path.join(current, segment);
       try {
-        if (lstatSync(current).isSymbolicLink()) throw new ModuleLoadError('module_path_escape', `Workspace module path contains a symlink: ${specifier}`, { moduleId: specifier, filePath });
+        if (lstatSync(current).isSymbolicLink()) throw new ModuleLoadError('module_path_escape', `Workspace module path contains a symlink: ${specifier}`, { moduleId: specifier });
       } catch (error) {
         if (error instanceof ModuleLoadError) throw error;
       }
@@ -500,7 +555,7 @@ export class ModuleRegistry {
   }
 
   private validateName(name: string): void {
-    if (!name || name.startsWith('.') || name.includes('/') || name.includes('\\') || name.includes('\0')) throw new ModuleLoadError('module_path_invalid', `Invalid module name: ${name}`, { moduleId: name });
+    if (!name || name.startsWith('.') || name.includes('/') || name.includes('\\') || name.includes('\0')) throw new ModuleLoadError('module_path_invalid', 'Invalid module name.');
   }
 
   private publicDescriptor(module: RegisteredModule): ModuleDescriptor {

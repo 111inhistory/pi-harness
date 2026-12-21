@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -9,6 +9,28 @@ async function tempDir(t: TestContext): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'pi-module-loader-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
+}
+
+function pathPattern(value: string): RegExp {
+  return new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+}
+
+type LoadErrorExpectation = {
+  readonly code: ModuleLoadError['code'];
+  readonly moduleId?: string;
+  readonly message?: RegExp;
+  readonly root?: string;
+};
+
+function assertLoadError(run: () => unknown, expected: LoadErrorExpectation): void {
+  assert.throws(run, (error: unknown) => {
+    assert.ok(error instanceof ModuleLoadError);
+    assert.equal(error.code, expected.code);
+    if (expected.moduleId !== undefined) assert.equal(error.moduleId, expected.moduleId);
+    if (expected.message !== undefined) assert.match(error.message, expected.message);
+    if (expected.root !== undefined) assert.doesNotMatch(error.message, pathPattern(expected.root));
+    return true;
+  });
 }
 
 test('module registry prepares static CommonJS-like modules with module-relative imports', async (t) => {
@@ -42,10 +64,9 @@ test('module names reject collisions while keeping the first registration', asyn
 
   const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root, packageDir, agentDir });
   registry.register('github', first, 'package');
-  assert.throws(() => registry.register('github', second, 'agent'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_name_conflict');
-    return true;
+  assertLoadError(() => registry.register('github', second, 'agent'), {
+    code: 'module_name_conflict',
+    root,
   });
   assert.equal(registry.list()[0]?.filePath, first);
 });
@@ -61,11 +82,10 @@ test('directory discovery reports package-agent module collisions', async (t) =>
 
   const registry = new ModuleRegistry({ packageDir, agentDir });
   registry.registerDirectory(packageDir, 'package');
-  assert.throws(() => registry.registerDirectory(agentDir, 'agent', new Set(['shared'])), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_name_conflict');
-    assert.match(error.message, /shared/);
-    return true;
+  assertLoadError(() => registry.registerDirectory(agentDir, 'agent', new Set(['shared'])), {
+    code: 'module_name_conflict',
+    message: /shared/,
+    root,
   });
 });
 
@@ -76,15 +96,13 @@ test('workspace modules reject path escape and symlink traversal', async (t) => 
   await symlink(outside, path.join(root, 'linked'));
   const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
 
-  assert.throws(() => registry.prepare('../escape.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_path_escape');
-    return true;
+  assertLoadError(() => registry.prepare('../escape.js'), {
+    code: 'module_path_escape',
+    root,
   });
-  assert.throws(() => registry.prepare('./linked/escape.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_path_escape');
-    return true;
+  assertLoadError(() => registry.prepare('./linked/escape.js'), {
+    code: 'module_path_escape',
+    root,
   });
 });
 
@@ -95,15 +113,97 @@ test('module imports require static string literals and cycles are rejected', as
   await writeFile(path.join(root, 'b.js'), "importModule('./a.js'); module.exports = {};\n");
   const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
 
-  assert.throws(() => registry.prepare('./dynamic.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_source_invalid');
-    return true;
+  assertLoadError(() => registry.prepare('./dynamic.js'), {
+    code: 'module_source_invalid',
+    moduleId: './dynamic.js',
+    message: /Module \.\/dynamic\.js:1:\d+/,
+    root,
   });
-  assert.throws(() => registry.prepare('./a.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_cycle');
-    return true;
+  assertLoadError(() => registry.prepare('./a.js'), {
+    code: 'module_cycle',
+    root,
+  });
+});
+
+test('static preparation errors use stable virtual IDs, source positions, and sanitized diagnostics', async (t) => {
+  const root = await tempDir(t);
+  const packageDir = path.join(root, 'package');
+  await mkdir(packageDir);
+  await writeFile(path.join(root, 'invalid.js'), [
+    '// header',
+    '  importModule(name);',
+    'module.exports = {};',
+  ].join('\n'));
+  await writeFile(path.join(root, 'template.js'), [
+    'const first = 1;',
+    'const text = `${importModule(name)}`;',
+  ].join('\n'));
+  await writeFile(path.join(packageDir, 'named.js'), [
+    '// header',
+    'importModule(name);',
+    'module.exports = {};',
+  ].join('\n'));
+  await writeFile(path.join(root, 'abs.js'), 'module.exports = {};');
+
+  const workspace = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+  assertLoadError(() => workspace.prepare('./invalid.js'), {
+    code: 'module_source_invalid',
+    moduleId: './invalid.js',
+    message: /Module \.\/invalid\.js:2:3 must use a static string literal/,
+    root,
+  });
+  assertLoadError(() => workspace.prepare('./template.js'), {
+    code: 'module_source_invalid',
+    message: /Module \.\/template\.js:2:17 must use a static string literal/,
+    root,
+  });
+  assertLoadError(() => workspace.prepare(path.join(root, 'abs.js')), {
+    code: 'module_path_invalid',
+    root,
+  });
+  assertLoadError(() => staticModuleSpecifiers('// header\nimportModule(name);'), {
+    code: 'module_source_invalid',
+    moduleId: '<script>',
+    message: /Module <script>:2:1 must use a static string literal/,
+  });
+  assertLoadError(() => staticModuleSpecifiers('const a = 1;\r\n\u2028importModule('), {
+    code: 'module_source_invalid',
+    message: /Module <script>:3:1 must use a static string literal/,
+  });
+
+  const named = new ModuleRegistry({ packageDir });
+  named.registerDirectory(packageDir, 'package');
+  assertLoadError(() => named.prepare('named'), {
+    code: 'module_source_invalid',
+    moduleId: 'named',
+    message: /Module named:2:1 must use a static string literal/,
+    root,
+  });
+});
+
+test('loader sanitizes filesystem failures while preserving module identity', async (t) => {
+  const root = await tempDir(t);
+  const packageDir = path.join(root, 'package');
+  await mkdir(packageDir);
+  const gone = path.join(packageDir, 'gone.js');
+  await writeFile(gone, 'module.exports = {};');
+  const registry = new ModuleRegistry({ packageDir });
+  registry.registerDirectory(packageDir, 'package');
+  await unlink(gone);
+
+  assertLoadError(() => registry.prepare('gone'), {
+    code: 'module_not_found',
+    moduleId: 'gone',
+    message: /Cannot read module gone/,
+    root,
+  });
+
+  const notDirectory = path.join(root, 'not-a-directory');
+  await writeFile(notDirectory, 'not a directory');
+  assertLoadError(() => registry.registerDirectory(notDirectory, 'package'), {
+    code: 'module_path_invalid',
+    message: /Cannot read package module directory/,
+    root,
   });
 });
 
@@ -123,15 +223,15 @@ test('module preparation enforces source and empty-plan limits', async (t) => {
   const root = await tempDir(t);
   await writeFile(path.join(root, 'large.js'), `module.exports = "${'x'.repeat(256 * 1024)}";`);
   const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
-  assert.throws(() => registry.prepare('./large.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_source_invalid');
-    return true;
+  assertLoadError(() => registry.prepare('./large.js'), {
+    code: 'module_source_invalid',
+    message: /262144/,
+    root,
   });
-  assert.throws(() => registry.prepareMany([]), (error: unknown) => error instanceof ModuleLoadError);
+  assertLoadError(() => registry.prepareMany([]), { code: 'module_source_invalid' });
 });
 
-test('module loader rejects absolute paths, non-js/mjs extensions, excessive depth, and module count limits', async (t) => {
+test('module loader rejects absolute paths and non-js/mjs extensions', async (t) => {
   const root = await tempDir(t);
   await writeFile(path.join(root, 'abs.js'), 'module.exports = {};');
   await writeFile(path.join(root, 'bad.ts'), 'export const x: number = 1;');
@@ -140,37 +240,82 @@ test('module loader rejects absolute paths, non-js/mjs extensions, excessive dep
   const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
 
   for (const bad of [path.join(root, 'abs.js'), './bad.ts', './data.json', './bad.cjs']) {
-    assert.throws(() => registry.prepare(bad), (error: unknown) => {
-      assert.ok(error instanceof ModuleLoadError);
-      assert.equal(error.code, 'module_path_invalid');
-      return true;
+    assertLoadError(() => registry.prepare(bad), {
+      code: 'module_path_invalid',
+      root,
     });
   }
+});
 
-  // Depth > 16 (0 -> 1 -> ... -> 17)
+test('module loader enforces dependency depth boundaries including cached dependencies', async (t) => {
+  const root = await tempDir(t);
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+
+  // Depth 17 is rejected.
   await writeFile(path.join(root, 'd17.js'), 'module.exports = { end: true };');
   for (let i = 16; i >= 0; i -= 1) {
     await writeFile(path.join(root, `d${i}.js`), `importModule('./d${i + 1}.js'); module.exports = {};`);
   }
-  assert.throws(() => registry.prepare('./d0.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_source_invalid');
-    assert.match(error.message, /depth/i);
-    return true;
+  assertLoadError(() => registry.prepare('./d0.js'), {
+    code: 'module_source_invalid',
+    message: /depth/i,
+    root,
   });
 
-  // Count > 64 (1 entry + 65 leaves = 66 modules)
+  // Reusing a prepared dependency must still account for its subtree depth.
+  assert.equal(registry.prepare('./d1.js').modules.length, 17);
+  assertLoadError(() => registry.prepareMany(['./d1.js', './d0.js']), {
+    code: 'module_source_invalid',
+    message: /depth/i,
+    root,
+  });
+});
+
+test('module loader enforces module count boundaries and counts duplicate imports once', async (t) => {
+  const root = await tempDir(t);
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
   const leafImports: string[] = [];
-  for (let i = 0; i < 65; i += 1) {
+  for (let i = 0; i < 63; i += 1) {
     await writeFile(path.join(root, `leaf-${i}.js`), `module.exports = ${i};`);
     leafImports.push(`importModule('./leaf-${i}.js');`);
   }
-  await writeFile(path.join(root, 'many.js'), `${leafImports.join('\n')}\nmodule.exports = {};`);
-  assert.throws(() => registry.prepare('./many.js'), (error: unknown) => {
-    assert.ok(error instanceof ModuleLoadError);
-    assert.equal(error.code, 'module_source_invalid');
-    assert.match(error.message, /64 modules/);
-    return true;
+
+  // 1 entry + 63 leaves = 64 modules is accepted.
+  await writeFile(path.join(root, 'accepted.js'), `${leafImports.join('\n')}\nmodule.exports = {};`);
+  assert.equal(registry.prepare('./accepted.js').modules.length, 64);
+
+  await writeFile(path.join(root, 'duplicate.js'), [
+    "importModule('./leaf-0.js');",
+    "importModule('./leaf-0.js');",
+    ...leafImports.slice(1),
+    'module.exports = {};',
+  ].join('\n'));
+  assert.equal(registry.prepare('./duplicate.js').modules.length, 64);
+
+  await writeFile(path.join(root, 'repeat.js'), [
+    ...Array.from({ length: 70 }, () => "importModule('./leaf-0.js');"),
+    'module.exports = {};',
+  ].join('\n'));
+  assert.equal(registry.prepare('./repeat.js').modules.length, 2);
+
+  // 1 entry + 64 leaves = 65 modules is rejected.
+  await writeFile(path.join(root, 'leaf-63.js'), 'module.exports = 63;');
+  await writeFile(path.join(root, 'overflow.js'), `${[...leafImports, "importModule('./leaf-63.js');"].join('\n')}\nmodule.exports = {};`);
+  assertLoadError(() => registry.prepare('./overflow.js'), {
+    code: 'module_source_invalid',
+    message: /64 modules/,
+    root,
+  });
+
+  // The entry is still visiting while its first leaf imports one extra module,
+  // so the plan would contain 65 unique modules and must be rejected.
+  await writeFile(path.join(root, 'extra.js'), 'module.exports = { extra: true };');
+  await writeFile(path.join(root, 'leaf-0.js'), "importModule('./extra.js'); module.exports = 0;");
+  await writeFile(path.join(root, 'nested-overflow.js'), `${leafImports.join('\n')}\nmodule.exports = {};`);
+  assertLoadError(() => registry.prepare('./nested-overflow.js'), {
+    code: 'module_source_invalid',
+    message: /64 modules/,
+    root,
   });
 });
 
