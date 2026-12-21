@@ -6,7 +6,7 @@
       "Many local Tools (such as subagent orchestration), MCP servers, and global Skills are lazy-loaded and absent from your active tool list until discovered. Calling capability inspects the current conversation and loads matching capabilities.",
       "Use capability as part of investigating a task or entering a new domain to discover global Skills (workflows, conventions, environment rules) whose paths you do not know. For workspace-local Skills or any Skill with a known path (in <capabilities>, repo docs, or the conversation), read it directly with read.",
       "Call capability when a step likely has a dedicated or better tool than improvising with generic shell commands—such as external integrations/MCP, browser or desktop UI automation, background delegation, or capabilities missing from your active tools.",
-      "Keep using active tools and Skills listed in <capabilities> across turns; call capability again only when requirements shift to a new domain or a new tool gap appears. Inspect active tool or MCP parameters in codemode with await describeTool(name) or list them with ALL_TOOLS."
+      "Keep using active tools and Skills listed in <capabilities> across turns; call capability again only when requirements shift to a new domain or a new tool gap appears. Inspect active tool or MCP parameters in codemode with await api(name) or await describe(name), or list them with ALL_TOOLS."
     ]
   },
   "step": {

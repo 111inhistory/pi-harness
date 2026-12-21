@@ -215,7 +215,7 @@ test("discovery appends one current section and preserves original messages", ()
   assert.match(section(projected) ?? "", /\/skills\/slides\/SKILL.md/);
   assert.match(section(projected) ?? "", /Use the current tab/);
   assert.match(section(projected) ?? "", /pages/);
-  assert.doesNotMatch(section(projected) ?? "", /Large on-demand body|score|npm:\/\/candidate/);
+  assert.doesNotMatch(section(projected) ?? "", /Large on-demand body|score|npm:\/\/candidate|"exposure"/);
   assert.deepEqual(messages, before);
 });
 

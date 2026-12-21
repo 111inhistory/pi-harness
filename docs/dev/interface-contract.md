@@ -55,19 +55,22 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 
 - 禁用原生 `tool_search`，不向模型默认注入 `<mcp_servers>`。
 - 不在 Codemode 沙箱中注册 `searchTools`。仅隐藏说明文字不算禁用。
-- `ALL_TOOLS`、`describeTool` 和 `describeNamespace` 只查询当前启用且允许的工具，不查询完整注册表。
-- MCP 工具经 Capability 选中并激活后才可执行。原生 MCP 连接、认证和调用管线仍由 Pi 提供。
+- `ALL_TOOLS`、`api(...)` 和 `describe(name)` 只查询当前启用且允许的工具、namespace、过滤后的 pending namespace 与已准入预置模块，不查询完整注册表。
+- MCP 服务器原始 `exposure`（区分 `codemode` 与 `deferred`）在进入 Pi 注册前保留：`codemode` 映射为 `codemode-only`（仅可从活跃 Codemode 嵌套调用，顶层直接调用在 `tool_call` 边界被拒绝）；`deferred` 与未带 Harness 元数据的第三方扩展工具映射为 `both`（既可直接调用也可从 Codemode 调用）；`model-only` 映射为 `direct-only`（禁止从 Codemode 嵌套调用）；`hidden` 两端均禁止。
+- `codemode.mode === "only"` 为执行策略：当 Codemode 激活时，纳入 Codemode 投影的普通 `direct` 工具的 `surface.direct` 置为 `false`（顶层直接调用被拒绝，仅通过 Codemode 脚本调用），未被投影的 `direct-only` 工具和 `capability` 保持直接可调用。
+- 顶层调用（`parentToolCallId === undefined`）与嵌套调用通过宿主维护的活跃 Codemode 调用标识严格区分；其他工具发起的嵌套调用不能获得 `codemode-only` 权限。
+- MCP 工具经 Capability 选中并激活后才可执行（或由活跃 Codemode 脚本调用已加载 pending MCP 容器下刚就绪且未受黑名单／作用域限制的成员）。原生 MCP 连接、认证和调用管线仍由 Pi 提供。
 - MCP 服务器在后台连接，首个请求不为未选中的服务器等待：所有 MCP 工具注册为非激活，每个会话只在首个请求判定一次；仅当分支已声明、尚未注册的 MCP 工具存在时，才沿用 Pi 对 `direct` 服务器的启动等待，跳过判定后不在后续请求重新触发该等待。`/mcp` 管理器、连接恢复和实际工具调用的等待不变。
-- 禁用全局 MCP 资源与模板列表。`read_mcp_resource` 还要求目标服务器具有当前启用且允许的入选工具；错误正文不返回服务器目录。
-- 历史 Codemode 声明中的旧目录在请求投影中移除，不修改用户正文或磁盘历史。
+- 禁用全局 MCP 资源与模板列表。`read_mcp_resource` 还要求目标服务器具有当前启用且允许的入选工具（与 pending 容器准入分开）；错误正文不返回服务器目录。
+- 历史 Codemode 声明中的旧目录在请求投影中移除，不修改用户正文或磁盘历史；模型侧 `<capabilities>` 与发现结果不暴露原始 Pi `exposure` 字段。
 
-MCP 配置中的 `codemode`／`deferred` exposure 不表示工具在 Capability 激活后只能从脚本调用。入选并激活的工具可以直接声明和调用，也可在 Codemode 中组合执行。接口已有原生声明或当前启用的 Codemode 查询入口时，结果只保留引用、名称、数量和接口入口；两者都不存在时保留调用所需的参数结构。
+激活前会检查每个入选工具在当前会话是否有可用的调用入口：具备直接调用面的工具（如 `direct`、MCP `deferred`）在激活后可直接声明与调用，不依赖 Codemode；`codemode-only` 工具（包括显式 `codemode` 与原始配置为 `codemode` 的 MCP 工具）若当前会话未启用且不符合资格的 Codemode，则不可达，会被拒绝且不写入分支记录。部分入选工具不可达时返回 partial 并把原因按组告知模型、向用户显示汇总 warning；全部工具不可达且无成功 Skill 时失败。可达性检查不扩大为通用事务、自动回滚或历史授权撤销。
 
-激活前会检查每个入选工具在当前会话是否有可用的调用入口：`direct`／`deferred` 工具在激活后直接声明，自带入口，不依赖 Codemode；仅能以 `codemode` exposure 从脚本调用的工具，若当前会话未启用、也不符合资格的 Codemode，则不可达，会被拒绝且不写入分支记录。部分入选工具不可达时返回 partial 并把原因按组告知模型、向用户显示汇总 warning；全部工具不可达且无成功 Skill 时失败。可达性检查不扩大为通用事务、自动回滚或历史授权撤销。
+`ALL_TOOLS` 只返回工具名和短描述，不展开 TypeScript 接口。`api(...)` 用于按名称或查询词发现当前准入的工具、namespace 与模块说明；`describe(name)` 返回带 `kind`（`tool`／`namespace`／`module`）的结构化声明。命中已准入 pending namespace 的命名查询与命名调用在当前取消信号、deadline 和代次围栏内等待就绪；未准入 pending namespace 不可见也不可达。资源名称按固定优先级（Harness 核心工具 → 包内预置模块 → `agentDir/codemode-modules` → extension 工具／namespace → 按配置顺序排列的 MCP namespace／工具）注册，低优先级冲突直接拒绝，不覆盖也不自动改名。
 
-`ALL_TOOLS` 只返回工具名和短描述，不展开 TypeScript 接口。完整参数与工具指导由 `describeTool` 按需提供；`describeNamespace` 保留 namespace 指引和成员名称。目录查询不等待所有 MCP 服务器，宿主不添加主动 MCP 重连。实际嵌套工具调用继续经过 Pi 原生管线。
+Codemode 脚本支持静态字符串字面量的同步 `importModule(id)`（加载包内模块、`agentDir/codemode-modules` 模块或工作区内相对路径 `.js`/`.mjs` 的 CommonJS 风格 `module.exports` 模块，禁止工作区 symlink、越界路径、绝对路径与循环依赖）以及绑定取消信号、deadline 和代次围栏的 `sleep(ms)`；模块仅提供代码，内部 `tools.*`/`models.*` 调用沿用当前会话权限与调用面。预置模块首部 JSDoc 摘要供 `api()`／`describe()` 返回，完整源码不自动进入系统提示词。模块配置继续使用现有分支级 `store()`／`load()`，仅在脚本成功且代次未失效时追加。
 
-启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，命中组或 `tool://<exact-name>` 单工具的参数与返回值 schema 不进入原生工具声明，也不内联进 Codemode 目录；发现结果与 `describeNamespace` 保留成员名称，`describeTool` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
+启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，命中组或 `tool://<exact-name>` 单工具的参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
 
 先调用 Capability 选好工具，再运行 Codemode 脚本。如果脚本运行期间才激活新工具，当前脚本不能立即调用；新工具从下一次 Codemode 调用起可用。
 

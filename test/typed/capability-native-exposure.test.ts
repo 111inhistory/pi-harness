@@ -172,7 +172,7 @@ test('on vs only keeps the same active set and only hides direct declarations', 
     getAllTools: () => [...definitions.values()],
     appendEntry: () => {},
   } as unknown as ExtensionAPI;
-  const declared = installCapabilityCodemode(pi, () => () => true, () => () => true);
+  const { declaredTools: declared } = installCapabilityCodemode(pi, () => () => true, () => () => true);
   const names = ['codemode', 'direct_tool', 'deferred_tool'];
   const tools: AgentTool[] = names.map((name) => ({
     name, label: name, description: name, parameters: { type: 'object', properties: {} },

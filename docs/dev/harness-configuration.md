@@ -218,9 +218,9 @@ implementation = [{ type = "injectHint", text = "Check the public contract befor
 
 配置是默认策略。`/capability activate` 与 `base add` 中的目标后缀 `[lazy]`／`[no-lazy]` 为选中成员记录显式覆盖，后者也可覆盖配置命中；不带后缀的操作不改写已有策略。容器可组合使用 `[ns,lazy]` 或 `[ns,no-lazy]`，其中 `ns` 要求同批显式成员。成员自身的显式后缀优先于容器给出的策略。选择器分别展示配置命中、显式覆盖和实际 schema 投影状态；配置声明不等于当前模式下已生效。
 
-该配置仅在 Codemode 已启用且生效模式为 `only` 时生效；Codemode 未启用或为 `on` 模式时配置保留但不生效，沿用原生声明方式。生效模式可以来自 Pi 设置，也可由模型 Preset 通过分支记录覆盖（见下节）。命中组的成员仍以名称出现在发现结果与 `describeNamespace` 中，但参数与返回值 schema 不进入原生工具声明，也不内联进 Codemode 描述；模型通过 `describeTool` 读取完整接口后经 Codemode 执行。命中组中 model-only 工具不能经 Codemode 调用，配置命中时应显式报告而不能隐藏其声明。命中组的内部继承检索同样不重发这些 schema。模式切换只改变声明投影，不改变启用集合、授权记录或工具 exposure。未生效的配置本身不是拒绝理由。
+该配置仅在 Codemode 已启用且生效模式为 `only` 时生效；Codemode 未启用或为 `on` 模式时配置保留但不生效，沿用原生声明方式。生效模式可以来自 Pi 设置，也可由模型 Preset 通过分支记录覆盖（见下节）。命中组的成员仍以名称出现在发现结果与 `describe(namespace)` 中，但参数与返回值 schema 不进入原生工具声明，也不内联进 `sections.codemode` 目录；模型通过 `api(...)` 或 `describe(name)` 读取完整接口后经 Codemode 执行。命中组中 model-only 工具不能经 Codemode 调用，配置命中时应显式报告而不能隐藏其声明。命中组的内部继承检索同样不重发这些 schema。`lazySchemas` 只改变 schema 投影，不改变启用集合或黑名单授权；未生效的配置本身不是拒绝理由。
 
-`describeTool` 接受工具原名或 Codemode 调用标识，返回参数类型、工具指引与返回值类型；没有输出 schema 的工具声明为 `Promise<string>`，与脚本实际收到的文本一致。MCP 工具保留其原生结果对象类型，包括结构化输出。
+`describe(name)` 接受工具原名或 Codemode 调用标识，返回参数类型、工具指引与返回值类型（`api(...)` 同步支持查询与按名称检索）；没有输出 schema 的工具声明为 `Promise<string>`，与脚本实际收到的文本一致。MCP 工具保留其原生结果对象类型，包括结构化输出。
 
 ### Fresh routing Presets
 

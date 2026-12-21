@@ -73,7 +73,7 @@ export interface CapabilityModelHit extends CapabilityProjectionHit {
 export interface CapabilityInterfaceSources {
   /** Tools with a native declaration in this session's current loadout. */
   readonly declared: ReadonlySet<string>;
-  /** Active tools that Codemode's describeTool/describeNamespace can inspect. */
+  /** Active tools that Codemode's api()/describe() can inspect. */
   readonly queryable?: ReadonlySet<string> | undefined;
   /**
    * Members of a lazily projected group. Hold their names in the compact result
@@ -144,7 +144,7 @@ export function capabilityModelResult<T extends CapabilityProjectionResult>(
       ...(memberNames === undefined || memberNames.length === 0 ? {} : { tools: memberNames, toolCount: memberNames.length }),
       interface: declared
         ? "Declared through the session's current tool loadout; use the tool declaration for arguments."
-        : "Query the current interface with codemode describeTool; describeNamespace lists the group's members.",
+        : "Use through Codemode; inspect the current interface with api(...) or describe(name).",
     };
   };
   return { ...result, tools: result.tools.map(compact), mcp: result.mcp.map(compact) } as CapabilityModelResult<T>;

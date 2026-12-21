@@ -170,13 +170,13 @@ export async function runResponsesOnlyScenario(fixture: CapabilityScenarioFixtur
   assert.equal(selectedInterfaces.toolCount, SUBAGENT_MEMBERS.length, "the compact interface keeps all newly selected Subagent members");
   assert.equal(selectedInterfaces.tools, undefined, "compact interfaces omit members hidden from native declarations");
   assert.equal(selectedInterfaces.parameters, undefined, "argument schemas stay in the Codemode query path");
-  assert.match(selectedInterfaces.interface ?? "", /describeTool/);
+  assert.match(selectedInterfaces.interface ?? "", /api\(\.\.\.\) or describe\(name\)/);
   controls.chat = () => textAnswer("Only mode continued");
   await session.prompt("Continue without directly declared Subagent interfaces.");
   const lastChat = chats.at(-1);
   assert.ok(lastChat);
   const declared = getCurrentTools(lastChat.context.messages);
-  assert.deepEqual(declared.map((tool) => tool.name), ["codemode"]);
+  assert.deepEqual(declared.map((tool) => tool.name).sort(), ["capability", "codemode"]);
   const system = lastChat.context.messages.findLast(
     (message): message is typeof message & { sections: Record<string, string> } =>
       message.role === "system" && "sections" in message && typeof message.sections === "object" && message.sections !== null,

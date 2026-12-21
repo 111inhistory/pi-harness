@@ -19,7 +19,9 @@ import { setCapabilityParent } from '../../src/capability/scope.ts';
 import { waitFor } from '../../test-support/async.ts';
 
 for (const nativeFirst of [false, true]) {
-  test(`selected ${nativeFirst ? 'codemode' : 'deferred'} MCP tools remain directly callable in only mode (${nativeFirst ? 'native-first' : 'harness-first'})`, async () => {
+  test(nativeFirst
+    ? 'selected codemode MCP tools are Codemode-only in only mode (native-first)'
+    : 'selected deferred MCP tools remain directly callable in only mode (harness-first)', async () => {
     const cwd = await mkdtemp(path.join(tmpdir(), 'pi-native-discovery-'));
     const oldAgentDir = process.env['PI_CODING_AGENT_DIR'];
     process.env['PI_CODING_AGENT_DIR'] = path.join(cwd, 'agent');
@@ -53,8 +55,8 @@ for (const nativeFirst of [false, true]) {
         if (Function('return typeof searchTools')() !== 'undefined') throw Error('searchTools escaped lexical scope');
         if (ALL_TOOLS.some(t => t.name.includes('unselected_fixture'))) throw Error('unselected tool leaked');
         if (Object.keys(tools).some(n => n.includes('unselected_fixture'))) throw Error('unselected callable leaked');
-        if (await describeTool('mcp__unselected_fixture__unrelated')) throw Error('unselected interface leaked');
-        if (await describeNamespace('mcp__unselected_fixture')) throw Error('unselected namespace leaked');
+        if (await describe('mcp__unselected_fixture__unrelated')) throw Error('unselected interface leaked');
+        if (await describe('mcp__unselected_fixture')) throw Error('unselected namespace leaked');
       `;
       const response = (content: unknown[], stopReason: 'stop' | 'toolUse'): AssistantMessage => ({
         role: 'assistant', api: model.api, provider: model.provider, model: model.id,
@@ -127,14 +129,19 @@ for (const nativeFirst of [false, true]) {
             return 'SCOPED_SCRIPT_EXECUTED';
           ` });
           else if (rootStep === 6) {
-            assert.ok(getCurrentTools(context.messages).some((entry) => entry.name === 'mcp__selected_fixture__inspect'),
-              'Capability activation must directly declare this MCP tool even in only mode');
+            if (nativeFirst) {
+              assert.ok(!getCurrentTools(context.messages).some((entry) => entry.name === 'mcp__selected_fixture__inspect'),
+                'codemode MCP tool must not be directly declared in only mode');
+            } else {
+              assert.ok(getCurrentTools(context.messages).some((entry) => entry.name === 'mcp__selected_fixture__inspect'),
+                'Capability activation must directly declare a deferred MCP tool even in only mode');
+            }
             message = tool('mcp__selected_fixture__inspect', {});
           }
           else if (rootStep === 8) message = tool('codemode', { code: `${checkGlobals}
             if (ALL_TOOLS.some(t => t.name.includes('late_unselected'))) throw Error('late catalog leaked');
-            if (await describeNamespace('mcp__late_unselected')) throw Error('late namespace leaked');
-            if (await describeTool('mcp__selected_fixture__inspect')) throw Error('role-denied interface leaked');
+            if (await describe('mcp__late_unselected')) throw Error('late namespace leaked');
+            if (await describe('mcp__selected_fixture__inspect')) throw Error('role-denied interface leaked');
             let denied = false;
             try { await tools.read_mcp_resource({ server: 'selected_fixture', uri: 'memory://fixture' }); }
             catch { denied = true; }
@@ -191,6 +198,7 @@ for (const nativeFirst of [false, true]) {
           });
           api.registerTool({
             name: 'probe', label: 'Probe', description: 'Verify execution boundaries',
+            exposure: 'model-only',
             parameters: { type: 'object', properties: {} },
             execute: async (_id, _args, _signal, _update, ctx) => {
               api.setActiveTools([...api.getActiveTools(), 'codemode', 'tool_search', 'mcp__selected_fixture__inspect']);
@@ -239,7 +247,23 @@ for (const nativeFirst of [false, true]) {
       const executed = session.messages.findLast((message) => message.role === 'toolResult' && message.toolName === 'codemode');
       assert.ok(executed?.role === 'toolResult');
       assert.equal(executed.isError, false, JSON.stringify(executed.content));
-      assert.deepEqual(calls, ['selected_fixture', 'selected_fixture'], 'selected MCP works through scripts and as a direct tool');
+      const expectedCalls = nativeFirst ? ['selected_fixture'] : ['selected_fixture', 'selected_fixture'];
+      assert.deepEqual(calls, expectedCalls,
+        nativeFirst
+          ? 'selected codemode MCP executes only through Codemode, never via blocked top-level call'
+          : 'selected deferred MCP works through scripts and as a direct tool');
+      if (nativeFirst) {
+        const topLevelAttempt = session.messages.findLast((message) =>
+          message.role === 'toolResult' && message.toolName === 'mcp__selected_fixture__inspect');
+        assert.ok(topLevelAttempt?.role === 'toolResult');
+        assert.equal(topLevelAttempt.isError, true, 'top-level call to codemode-only MCP tool must be blocked');
+        const topLevelText = topLevelAttempt.content
+          .filter((part) => part.type === 'text')
+          .map((part) => part.text)
+          .join('\n');
+        assert.match(topLevelText, /Codemode/i);
+        assert.doesNotMatch(topLevelText, /\bexposure\b|"deferred"|"codemode"|"direct"/i);
+      }
       const selectedBody = selected.content.find((part) => part.type === 'text');
       assert.ok(selectedBody?.type === 'text');
       const publicSelection = JSON.parse(selectedBody.text) as { mcp: { interface?: string; tools?: unknown[] }[] };
@@ -253,7 +277,7 @@ for (const nativeFirst of [false, true]) {
       await waitFor(() => pi!.getAllTools().some((entry) => entry.name === 'mcp__late_unselected__unrelated'));
       await session.prompt('Continue after a server registers late');
       assert.ok(!pi.getActiveTools().includes('tool_search'), 'late servers cannot restore native search');
-      assert.deepEqual(calls, ['selected_fixture', 'selected_fixture']);
+      assert.deepEqual(calls, expectedCalls);
       assert.deepEqual(resourceReads, ['selected_fixture'], 'role denial closes resource reads without replacing branch selection');
       assert.ok(pi.getActiveTools().includes('mcp__selected_fixture__inspect'));
       assert.ok(!pi.getActiveTools().includes('mcp__unselected_fixture__unrelated'));

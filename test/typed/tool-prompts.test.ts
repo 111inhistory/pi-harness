@@ -45,14 +45,19 @@ test('retained declarations do not enable direct or nested execution', () => {
   tools.set('disabled', { name: 'disabled', exposure: 'direct' });
   tools.set('withdrawn', { name: 'withdrawn', exposure: 'hidden' });
   tools.set('indirect', { name: 'indirect', exposure: 'deferred' });
+  tools.set('script_only', { name: 'script_only', exposure: 'codemode' });
+  active.push('script_only');
   const guard = handlers.get('tool_call')!;
   for (const parentToolCallId of [undefined, 'codemode-parent']) {
-    for (const toolName of ['disabled', 'withdrawn', 'missing']) {
+    for (const toolName of ['disabled', 'withdrawn', 'missing', 'indirect', 'script_only']) {
       const verdict = guard({ toolName, parentToolCallId }, context());
-      assert.ok(verdict && typeof verdict === 'object' && 'block' in verdict && verdict.block === true);
+      assert.ok(verdict && typeof verdict === 'object' && 'block' in verdict && verdict.block === true,
+        `${toolName} should be blocked for parentToolCallId=${String(parentToolCallId)}`);
     }
-    assert.equal(guard({ toolName: 'indirect', parentToolCallId }, context()), undefined);
   }
-  active.push('disabled');
+  active.push('disabled', 'indirect');
   assert.equal(guard({ toolName: 'disabled' }, context()), undefined);
+  assert.equal(guard({ toolName: 'indirect' }, context()), undefined);
+  const directScriptOnly = guard({ toolName: 'script_only' }, context());
+  assert.ok(directScriptOnly && typeof directScriptOnly === 'object' && 'block' in directScriptOnly && directScriptOnly.block === true);
 });

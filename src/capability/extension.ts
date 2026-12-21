@@ -77,9 +77,11 @@ import { projectedNamespaceRefs, registeredToolGuidance, toolNamespaceInstructio
 import { capabilityPruneNoticeText } from './compaction-context.ts';
 import { recordCompactionPruning } from './pruning.ts';
 import { appendDiscoveryRecord, discoveryRecords } from "./discovery-record.ts";
-import { installNativeDiscoveryBoundary } from "./native-discovery.ts";
+import { installNativeDiscoveryBoundary, mcpServerOf } from "./native-discovery.ts";
 import { createEligibleToolCatalog, retainSelectedToolMembers, retainReachableSelectedTools, supplySelectedToolInterfaces } from "./tool-catalog.ts";
-import { activateToolNames, codemodeAvailable, toolReachability } from "./activation.ts";
+import { activateToolNames, codemodeAvailable, surfaceReachability } from "./activation.ts";
+import { mcpSurfaceLedger, resolveBaseToolSurface, resolveEffectiveToolSurface } from "./tool-surface.ts";
+import { effectiveCodemodeMode } from "./codemode-mode.ts";
 import {
   activateToolTargets,
   activeToolsAfterCollections,
@@ -213,7 +215,7 @@ export default function capabilityExtension(
     invalidateBranch();
     manager.dispose();
   });
-  const declaredTools = installNativeDiscoveryBoundary(pi, configFor);
+  const { declaredTools, isActiveCodemodeCall } = installNativeDiscoveryBoundary(pi, configFor);
   /**
    * Publish the configured blacklist on this surface as the `startup` source.
    * The root sets it once per session; a child surface reads the root's policy
@@ -427,10 +429,42 @@ export default function capabilityExtension(
     // This entry owns declaration/activation; the shared admission view owns the
     // common rule (scope, MCP selection, blacklist).
     const tool = pi.getAllTools().find((entry) => entry.name === event.toolName);
-    if (!tool || (!pi.getActiveTools().includes(event.toolName) && !["codemode", "deferred"].includes(tool.exposure ?? ""))) {
+    if (!tool) {
       return { block: true, reason: `Tool ${event.toolName} is unavailable in this session; retained declarations do not enable execution.` };
     }
-    const admission = createToolAdmission(pi, ctx.sessionManager.getBranch());
+    const branch = ctx.sessionManager.getBranch();
+    const active = new Set(pi.getActiveTools());
+    const codemodeActive = active.has('codemode');
+    const codemodeMode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
+    const ledger = mcpSurfaceLedger(pi);
+    const surface = resolveEffectiveToolSurface(tool, { ledger, codemodeActive, codemodeMode });
+    const fromCodemode = isActiveCodemodeCall(event.parentToolCallId);
+    const admission = createToolAdmission(pi, branch);
+
+    if (!fromCodemode) {
+      if (!surface.direct) {
+        return {
+          block: true,
+          reason: surface.codemode
+            ? `Tool ${event.toolName} is only callable through Codemode scripts; run it via codemode (inspect its interface with api("${event.toolName}") or describe("${event.toolName}")).`
+            : `Tool ${event.toolName} is unavailable in this session; retained declarations do not enable execution.`,
+        };
+      }
+      if (!active.has(event.toolName)) {
+        return { block: true, reason: `Tool ${event.toolName} is unavailable in this session; retained declarations do not enable execution.` };
+      }
+    } else {
+      if (!surface.codemode) {
+        return { block: true, reason: `Tool ${event.toolName} cannot be called from Codemode scripts; call it directly instead.` };
+      }
+      if (!active.has(event.toolName)) {
+        const server = tool.name.startsWith('mcp__') ? mcpServerOf(tool) : undefined;
+        if (server === undefined || !admission.admitsPendingTool(event.toolName, server)) {
+          return { block: true, reason: `Tool ${event.toolName} is unavailable in this session; retained declarations do not enable execution.` };
+        }
+      }
+    }
+
     if (admission.blocked(event.toolName)) {
       return { block: true, reason: `Tool ${event.toolName} is blacklisted in this session.` };
     }
@@ -609,10 +643,12 @@ export default function capabilityExtension(
       const active = new Set(pi.getActiveTools());
       const admission = createToolAdmission(pi, branch, catalog);
       const reachability = { codemodeAvailable: codemodeAvailable(pi) };
+      const ledger = mcpSurfaceLedger(pi);
       return {
         branchEpoch,
         active: catalog.tools.filter(tool => active.has(tool.name) && admission.admits(tool.name)),
-        activatable: catalog.tools.filter(tool => !active.has(tool.name) && toolReachability(tool.exposure, reachability) === null),
+        activatable: catalog.tools.filter(tool => !active.has(tool.name)
+          && surfaceReachability(resolveBaseToolSurface(tool, ledger), reachability) === null),
       };
     },
     activate(ctx, request) {
@@ -916,8 +952,9 @@ function retainSelectedTools(
 function retainReachableTools(pi: ExtensionAPI, result: CapabilityDiscoveryResult): CapabilityDiscoveryResult {
   if (result.status === "failed") return result;
   const context = { codemodeAvailable: codemodeAvailable(pi) };
+  const ledger = mcpSurfaceLedger(pi);
   const retained = retainReachableSelectedTools(
-    result, pi, (tool) => toolReachability(tool.exposure, context) === null,
+    result, pi, (tool) => surfaceReachability(resolveBaseToolSurface(tool, ledger), context) === null,
   );
   const names = [...new Set(retained.dropped)];
   if (names.length === 0) return result;

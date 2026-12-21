@@ -91,8 +91,8 @@ function selected(
         ...keep(hit, fields),
         ...liveInstructions,
         ref: category === 'skills' && hit.filePath ? hit.filePath : hit.ref,
-        ...(members ? { tools: members.filter(allowed).map((tool) => keep(tool, ['ref', 'name', 'description', 'exposure'])) } : {}),
-        ...(!members && tools ? keep(hit, ['exposure', 'tool', 'server']) : {}),
+        ...(members ? { tools: members.filter(allowed).map((tool) => keep(tool, ['ref', 'name', 'description'])) } : {}),
+        ...(!members && tools ? keep(hit, ['tool', 'server']) : {}),
       });
     }
   }

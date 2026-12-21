@@ -66,24 +66,30 @@ test('old native Codemode catalogs are removed from request declarations, not fr
   assert.match(JSON.stringify(messages[0]), /PRIVATE_OLD_CATALOG/, 'projection never rewrites stored history');
 });
 
-test('only mode hides direct exposure, not active codemode or deferred declarations', () => {
+test('only mode hides direct and codemode-only declarations, keeping active codemode and deferred declarations', () => {
   const { pi, definitions } = registrationFixture('only');
-  const declaredTools = installCapabilityCodemode(pi, () => () => true, () => () => true);
+  const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true);
   const names = ['codemode', 'direct_tool', 'script_tool', 'deferred_tool'];
+  const exposure = (name: string) => name === 'codemode' ? 'model-only' as const
+    : name === 'direct_tool' ? 'direct' as const : name === 'script_tool' ? 'codemode' as const : 'deferred' as const;
   const tools: AgentTool[] = names.map((name) => ({
     name, label: name, description: name, parameters: { type: 'object', properties: {} },
     execute: async () => ({ content: [], details: undefined }),
   }));
-  const exposure = (name: string) => name === 'codemode' ? 'model-only' as const
-    : name === 'direct_tool' ? 'direct' as const : name === 'script_tool' ? 'codemode' as const : 'deferred' as const;
+  for (const tool of tools) {
+    if (tool.name !== 'codemode') {
+      pi.registerTool({ ...tool, exposure: exposure(tool.name) } as unknown as ToolDefinition);
+    }
+  }
   pi.setActiveTools(names);
   definitions.get('codemode')!.prepareLoadout!({
     declared: tools, callable: tools.slice(1), registered: tools,
     getExposure: exposure, getNamespace: () => undefined, getPromptGuidelines: () => [],
   });
-  assert.deepEqual([...declaredTools()], ['codemode', 'script_tool', 'deferred_tool']);
+  assert.deepEqual([...declaredTools()], ['codemode', 'deferred_tool']);
   pi.setActiveTools(names.slice(1));
-  assert.deepEqual([...declaredTools()], names.slice(1), 'inactive Codemode cannot hide declarations');
+  assert.deepEqual([...declaredTools()], ['direct_tool', 'deferred_tool'],
+    'inactive Codemode restores direct_tool while script_tool stays non-direct');
 });
 
 test('a Codemode admission aborted after wake-up passes the free worker to the next script', { timeout: 10000 }, async () => {
@@ -317,19 +323,34 @@ function bigFixture() {
   return { definitions, ctx };
 }
 
-test('sandbox ALL_TOOLS is a short plain listing while describeTool keeps the full declaration', async () => {
+test('sandbox ALL_TOOLS is a short plain listing while describe keeps the full declaration', async () => {
   const { definitions, ctx } = bigFixture();
   const result = await definitions.get('codemode')!.execute('catalog', { code: `
     const listed = ALL_TOOLS.map((tool) => ({ name: tool.name, description: tool.description }));
-    const full = await describeTool('big_tool');
-    const namespace = await describeNamespace('fixture');
-    return JSON.stringify({ listed, full, namespace });
+    const full = await describe('big_tool');
+    const namespace = await describe('fixture');
+    return JSON.stringify({
+      listed,
+      full,
+      namespace,
+      hasLegacyDescribeTool: typeof describeTool,
+      hasLegacyDescribeNamespace: typeof describeNamespace,
+    });
   ` }, undefined, undefined, ctx);
   const value = returnedValue(result) as {
     listed: { name: string; description: string }[];
-    full: string;
-    namespace: { name: string; aliases: string[]; description: string; instructions: string; tools: string[] };
+    full: { kind: string; name: string; declaration: string };
+    namespace: {
+      kind: string;
+      name: string;
+      namespace: { name: string; aliases: string[]; description: string; instructions: string };
+      tools: string[];
+    };
+    hasLegacyDescribeTool: string;
+    hasLegacyDescribeNamespace: string;
   };
+  assert.equal(value.hasLegacyDescribeTool, 'undefined');
+  assert.equal(value.hasLegacyDescribeNamespace, 'undefined');
   assert.deepEqual(value.listed.map((tool) => tool.name), ['big_tool', 'second_tool']);
   for (const entry of value.listed) {
     assert.ok(entry.description.length <= 200, `ALL_TOOLS description is long: ${entry.description.length}`);
@@ -338,16 +359,20 @@ test('sandbox ALL_TOOLS is a short plain listing while describeTool keeps the fu
   assert.equal(value.listed[0]!.description, 'Search the big fixture index.');
   assert.equal(value.listed[1]!.description, 'Read one big fixture document.');
 
-  assert.match(value.full, /Search the big fixture index\./);
-  assert.match(value.full, /declare const tools/);
-  assert.match(value.full, /BIG_PARAMETER_GUIDANCE/);
-  assert.match(value.full, /BIG_PROMPT_GUIDELINE/, 'describeTool keeps prompt guidelines');
+  assert.equal(value.full.kind, 'tool');
+  assert.equal(value.full.name, 'big_tool');
+  assert.match(value.full.declaration, /Search the big fixture index\./);
+  assert.match(value.full.declaration, /declare const tools/);
+  assert.match(value.full.declaration, /BIG_PARAMETER_GUIDANCE/);
+  assert.match(value.full.declaration, /BIG_PROMPT_GUIDELINE/, 'describe keeps prompt guidelines');
 
-  assert.deepEqual(value.namespace.tools, ['big_tool', 'second_tool']);
+  assert.equal(value.namespace.kind, 'namespace');
   assert.equal(value.namespace.name, 'fixture_ns');
-  assert.equal(value.namespace.description, 'Fixture namespace');
+  assert.deepEqual(value.namespace.tools, ['big_tool', 'second_tool']);
+  assert.equal(value.namespace.namespace.name, 'fixture_ns');
+  assert.equal(value.namespace.namespace.description, 'Fixture namespace');
   assert.doesNotMatch(JSON.stringify(value.namespace), /BIG_PARAMETER_GUIDANCE|declare const tools|properties/,
-    'describeNamespace lists members without their schemas');
+    'describe(namespace) lists members without their schemas');
 });
 
 test('Codemode exposes cancellable sleep without exposing general timer APIs', async () => {
@@ -523,8 +548,9 @@ test('codemode reach claims no servers instead of every active tool', () => {
   const reachesTools = definitions.get('codemode')!.reachesTools!;
   for (const code of [
     'return ALL_TOOLS.map((tool) => tool.name);',
-    'return await describeTool("mcp__fixture_server__inspect");',
-    'return await describeNamespace("fixture_server");',
+    'return await describe("mcp__fixture_server__inspect");',
+    'return await describe("fixture_server");',
+    'return await api("mcp__fixture_server__inspect");',
     'return await tools.mcp__fixture_server__inspect({});',
   ]) {
     const reach = reachesTools({ code });

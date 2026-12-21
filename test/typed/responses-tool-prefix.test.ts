@@ -57,8 +57,8 @@ test("compact only when a native declaration or Codemode query path supplies the
   const queried = capabilityModelResult(result, { declared: new Set(), queryable: new Set(["create", "list"]) });
   assert.equal(queried.tools[0]!.tools, undefined, "a plain Codemode-only group keeps names out of the compact result");
   assert.equal(queried.tools[0]!.toolCount, 2, "the member count survives the query-path compaction");
-  assert.equal(queried.tools[0]!.parameters, undefined, "schemas still move behind describeTool");
-  assert.match(String(queried.tools[0]!.interface), /describeTool/);
+  assert.equal(queried.tools[0]!.parameters, undefined, "schemas still move behind api()/describe()");
+  assert.match(String(queried.tools[0]!.interface), /api\(\.\.\.\) or describe\(name\)/);
 
   const lazy = capabilityModelResult(result, { declared: new Set(), queryable: new Set(["create", "list"]), lazyNames: new Set(["create", "list"]) });
   assert.deepEqual(lazy.tools[0]!.tools?.map((member) => member.name), ["create", "list"], "a lazily projected group keeps the member names");

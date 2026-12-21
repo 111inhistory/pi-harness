@@ -50,7 +50,24 @@ function assemble(tools: FakeTool[], active: string[]) {
   const entries: { customType: string; data?: unknown }[] = [];
   const registry = [...tools];
   const pi = {
-    registerTool(tool: ToolDefinition) { definitions.set(tool.name, tool); },
+    registerTool(tool: ToolDefinition) {
+      definitions.set(tool.name, tool);
+      const idx = registry.findIndex((entry) => entry.name === tool.name);
+      const ext = tool as {
+        exposure?: string;
+        namespace?: FakeTool["namespace"];
+        sourceInfo?: FakeTool["sourceInfo"];
+      };
+      const record: FakeTool = {
+        name: tool.name,
+        description: tool.description,
+        ...(ext.exposure !== undefined ? { exposure: ext.exposure } : {}),
+        ...(ext.namespace !== undefined ? { namespace: ext.namespace } : {}),
+        ...(ext.sourceInfo !== undefined ? { sourceInfo: ext.sourceInfo } : {}),
+      };
+      if (idx >= 0) registry[idx] = record;
+      else registry.push(record);
+    },
     registerCommand() {},
     on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); return () => {}; },
     getAllTools: () => registry,
@@ -110,6 +127,7 @@ function context(branch: readonly unknown[]): ExtensionContext {
     cwd: "/tmp/project",
     sessionManager: { getBranch: () => branch, getSessionId: () => "session-1" },
     isProjectTrusted: () => true,
+    ui: { notify() {}, addAutocompleteProvider() {} },
   } as unknown as ExtensionContext;
 }
 
@@ -207,29 +225,14 @@ test("base membership is availability, not request memory or a child denial", as
 
 test("Codemode's callable catalog follows the same manual gate", async () => {
   const name = "mcp__demo__deploy";
-  const callable = (assembly: ReturnType<typeof assemble>) => {
-    const codemode = assembly.definitions.get("codemode");
-    assert.ok(codemode?.prepareLoadout);
-    const tool = {
-      name, label: name, description: "Deploy through the demo MCP server",
-      parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }),
-    };
-    const declared = {
-      name: "codemode", label: "codemode", description: "codemode",
-      parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }),
-    };
-    const changes = codemode.prepareLoadout({
-      declared: [declared, tool], registered: [declared, tool], callable: [declared, tool],
-      getExposure: () => "codemode", getNamespace: () => undefined, getPromptGuidelines: () => [],
-    });
-    return changes?.descriptions?.["codemode"] ?? "";
-  };
+  const denied = assemble(tools, ["codemode", name]);
+  await denied.run("session_start", {}, context([]));
+  const deniedPayload = await denied.startTurn(context([]));
+  assert.doesNotMatch(deniedPayload.systemPromptOptions.sections["codemode"] ?? "", /demo MCP server/);
 
-  const denied = assemble(tools, [name]);
-  await denied.startTurn(context([]));
-  assert.doesNotMatch(callable(denied), /demo MCP server/);
-
-  const allowed = assemble(tools, [name]);
-  await allowed.startTurn(context(manualBranch([name], ["mcp__demo__*"])));
-  assert.match(callable(allowed), /demo MCP server/);
+  const branch = manualBranch([name], ["mcp__demo__*"]);
+  const allowed = assemble(tools, ["codemode", name]);
+  await allowed.run("session_start", {}, context(branch));
+  const allowedPayload = await allowed.startTurn(context(branch));
+  assert.match(allowedPayload.systemPromptOptions.sections["codemode"] ?? "", /demo MCP server/);
 });

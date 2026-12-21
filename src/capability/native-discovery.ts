@@ -8,7 +8,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { getCurrentTools } from '@earendil-works/pi-ai';
 import { createToolAdmission, isMcpExecutionTool, isNativeDiscoveryTool } from './admission.ts';
-import { installCapabilityCodemode } from './codemode.ts';
+import { installCapabilityCodemode, type CapabilityCodemodePort } from './codemode.ts';
 import { setIndependentDeclarations } from './declaration-visibility.ts';
 import { projectDiscoveryDeclarations } from './declarations.ts';
 import {
@@ -47,7 +47,7 @@ export function mcpServerOf(tool: {
 export function installNativeDiscoveryBoundary(
   pi: ExtensionAPI,
   configFor: HarnessConfigProvider = () => DEFAULT_HARNESS_CONFIG,
-): () => ReadonlySet<string> {
+): CapabilityCodemodePort {
   let currentContext: ExtensionContext | undefined;
   pi.on('session_start', (_event, ctx) => { currentContext = ctx; });
   pi.on('session_shutdown', () => { currentContext = undefined; });
@@ -68,7 +68,7 @@ export function installNativeDiscoveryBoundary(
   // One admission view per operation: the scope chain and the branch records
   // are resolved once, then every tool in that operation reuses the answer.
   const admissionFor = (ctx: ExtensionContext) => createToolAdmission(pi, ctx.sessionManager.getBranch());
-  const declaredTools = installCapabilityCodemode(
+  const codemode = installCapabilityCodemode(
     pi,
     (ctx) => admissionFor(ctx).admits,
     () => currentContext === undefined
@@ -76,20 +76,35 @@ export function installNativeDiscoveryBoundary(
       : admissionFor(currentContext).admits,
     configFor,
     (ctx) => admissionFor(ctx).admitsPendingServer,
+    (ctx) => admissionFor(ctx).admitsPendingTool,
   );
   // The native loadout owns the real declaration mask (hidden declarations plus
   // lazy schemas). Publish it so permission changes can remove a tool at once
   // when it has no independent declaration left.
-  setIndependentDeclarations(pi, declaredTools);
+  setIndependentDeclarations(pi, codemode.declaredTools);
 
   pi.on('tool_call', (event, ctx) => {
     if (isNativeDiscoveryTool(event.toolName)) {
       return { block: true, reason: `${event.toolName} is disabled; use capability.` };
     }
     const admission = admissionFor(ctx);
-    if (isMcpExecutionTool(event.toolName) &&
-        (!admission.declares(event.toolName) || !pi.getActiveTools().includes(event.toolName))) {
-      return { block: true, reason: 'This MCP tool has not been selected and activated by Capability on this branch.' };
+    if (isMcpExecutionTool(event.toolName)) {
+      const active = pi.getActiveTools().includes(event.toolName);
+      if (!admission.declares(event.toolName) || !active) {
+        const fromCodemode = codemode.isActiveCodemodeCall(event.parentToolCallId);
+        if (fromCodemode && event.toolName.startsWith('mcp__')) {
+          const registered = pi.getAllTools().find((entry) => entry.name === event.toolName);
+          const server = registered === undefined ? undefined : mcpServerOf(registered);
+          if (
+            registered !== undefined
+            && server !== undefined
+            && admission.admitsPendingTool(event.toolName, server)
+          ) {
+            return undefined;
+          }
+        }
+        return { block: true, reason: 'This MCP tool has not been selected and activated by Capability on this branch.' };
+      }
     }
     if (event.toolName === 'read_mcp_resource' && !admission.admitsServer(event.input['server'])) {
       return { block: true, reason: 'Reading resources requires a selected, enabled MCP server permitted in the current scope.' };
@@ -120,7 +135,7 @@ export function installNativeDiscoveryBoundary(
       () => pi.getAllTools().find(tool => tool.name === 'codemode')?.description);
     return { messages };
   });
-  return declaredTools;
+  return codemode;
 }
 
 function executionTool<TParams extends ToolDefinition['parameters'], TDetails, TState>(

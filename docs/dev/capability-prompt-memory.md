@@ -45,7 +45,7 @@ Main 和普通 Fresh／Inherited Subagent 在原生压缩成功后，若 `capabi
 
 `extensions/capability.ts` 入口安装原生发现边界与 MCP 执行后端。它替换原生 MCP 发现入口，但不替换传输或认证。配套入口禁用原生 `tool_search`、全局资源列表以及默认的 `<mcp_servers>` 注入。
 
-Codemode 依然可用于执行与组合。其沙箱不注册 `searchTools`。`ALL_TOOLS`、`describeTool` 与 `describeNamespace` 仅能看到当前已启用且受允许的工具。`ALL_TOOLS` 包含简要描述；`describeTool` 在被请求时返回完整接口。沙箱保持其启动时捕获的工具快照，因此新激活的工具需要一次新的 Codemode 调用。目录查询不等待 MCP 后端；宿主不添加主动 MCP 重连。实际的嵌套调用依然走 Pi 的工具流水线。通用的 MCP 资源读取需要所选服务器命名空间中当前已启用且受允许的成员。
+Codemode 由 Harness 独立宿主注册与维护，用于执行、组合调用与受控模块加载。其沙箱不注册 `searchTools`；`ALL_TOOLS`、`api(...)` 与 `describe(name)` 仅能看到当前已启用且受允许的工具、namespace、过滤后的 pending namespace 与已准入预置模块。`ALL_TOOLS` 包含简要描述；`api(...)` 与 `describe(name)` 按需返回完整接口（并在命中已准入 pending namespace 时于当前取消信号、deadline 和代次围栏内等待就绪）。实际的嵌套调用走 Pi 工具流水线并受活跃 Codemode 调用标识与 `ToolSurface` 约束。通用的 MCP 资源读取要求目标服务器具有当前已启用且受允许的入选工具。模型侧 `<capabilities>` 不再包含原始 Pi `exposure` 字段。
 
 旧版原生 Codemode 声明可能在其描述中嵌入目录。请求投影会将这些描述替换为已注册的安全 Codemode 描述。这种迁移从请求中移除了原生元数据，但不会改写用户文本或已存储的历史记录。这可能会使旧的缓存前缀失效。正常的发现更新保留下文所述的前缀行为。
 

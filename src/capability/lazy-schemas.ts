@@ -3,7 +3,7 @@
  *
  * A user may withhold parameter and return schemas from the model while Codemode
  * runs in `only` mode. The model still sees member names and can read one
- * interface through Codemode's `describeTool` / `describeNamespace`. Two inputs
+ * interface through Codemode's `api()` / `describe()`. Two inputs
  * request that projection:
  *
  * - configured `capability.lazySchemas` refs, a default policy: whole MCP

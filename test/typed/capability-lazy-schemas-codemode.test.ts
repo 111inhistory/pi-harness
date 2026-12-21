@@ -34,70 +34,108 @@ function tool(name: string): AgentTool {
   };
 }
 
+function registerFixtureTools(
+  pi: ExtensionAPI,
+  tools: readonly AgentTool[],
+  getExposure: (name: string) => 'direct' | 'model-only' | 'codemode' | 'deferred' | 'hidden',
+  getNamespace: (name: string) => { name: string; aliases?: string[] } | undefined,
+  getPromptGuidelines: (name: string) => string[],
+): void {
+  for (const entry of tools) {
+    pi.registerTool({
+      ...entry,
+      exposure: getExposure(entry.name),
+      namespace: getNamespace(entry.name),
+      promptGuidelines: getPromptGuidelines(entry.name),
+    } as unknown as ToolDefinition);
+  }
+}
+
+function runBeforeAgentStart(handlers: Map<string, unknown[]>, pi: ExtensionAPI, ctx: ExtensionContext): string | undefined {
+  const event = {
+    systemPromptOptions: {
+      skills: [],
+      selectedTools: pi.getActiveTools(),
+      sections: {} as Record<string, string | undefined>,
+    },
+  };
+  for (const handler of handlers.get('before_agent_start') ?? []) {
+    (handler as (event: unknown, ctx: ExtensionContext) => void)(event, ctx);
+  }
+  return event.systemPromptOptions.sections['codemode'];
+}
+
 const namespaceOf = (name: string) => name.startsWith('mcp__docs')
   ? { name: 'mcp__docs', aliases: ['docs'] }
   : { name: 'mcp__other', aliases: ['other'] };
 
 test('only mode + lazySchemas hides matched groups from the Codemode directory and declarations', () => {
   const { pi, definitions, handlers } = registrationFixture('only');
-  const declaredTools = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
+  const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
   const docs = tool('mcp__docs__search');
   const other = tool('mcp__other__run');
   const tools = [docs, other];
+  registerFixtureTools(
+    pi,
+    tools,
+    () => 'codemode',
+    (name) => namespaceOf(name),
+    (name) => (name === 'mcp__docs__search' ? ['LAZY_GUIDE'] : ['PEER_GUIDE']),
+  );
   pi.setActiveTools(['codemode', 'mcp__docs__search', 'mcp__other__run']);
   const changes = definitions.get('codemode')!.prepareLoadout!({
     declared: tools, callable: tools, registered: tools,
     getExposure: () => 'codemode', getNamespace: (name) => namespaceOf(name),
-    getPromptGuidelines: (name) => name === 'mcp__docs__search' ? ['LAZY_GUIDE'] : ['PEER_GUIDE'],
+    getPromptGuidelines: (name) => (name === 'mcp__docs__search' ? ['LAZY_GUIDE'] : ['PEER_GUIDE']),
   });
+  const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('mcp__docs__search'), 'the lazy member declaration is suppressed');
-  assert.equal(changes?.hiddenDeclarations?.includes('mcp__other__run'), false, 'a non-lazy member is untouched');
-  const description = String(changes?.descriptions?.['codemode'] ?? '');
-  assert.match(description, /mcp__docs__search/, 'the withheld member name stays in the directory');
-  assert.match(description, /mcp__docs__search description/, 'the withheld member description stays in the directory');
-  assert.doesNotMatch(description, /mcp__docs__search\(args:/, 'the withheld member schema is not inlined');
-  assert.doesNotMatch(description, /LAZY_GUIDE/, 'the withheld guideline stays in the guidance section');
-  assert.match(description, /mcp__other__run\(args:/, 'the non-lazy active member keeps its declaration');
-  assert.match(description, /PEER_GUIDE/, 'a non-withheld member keeps its inline guidelines');
+  assert.ok(changes?.hiddenDeclarations?.includes('mcp__other__run'), 'codemode-only member is also suppressed from native declarations');
+  assert.match(section, /mcp__docs__search/, 'the withheld member name stays in the directory');
+  assert.match(section, /mcp__docs__search description/, 'the withheld member description stays in the directory');
+  assert.doesNotMatch(section, /mcp__docs__search\(args:/, 'the withheld member schema is not inlined');
+  assert.doesNotMatch(section, /LAZY_GUIDE/, 'the withheld guideline stays in the guidance section');
+  assert.match(section, /mcp__other__run\(args:/, 'the non-lazy active member keeps its declaration');
+  assert.match(section, /PEER_GUIDE/, 'a non-withheld member keeps its inline guidelines');
 
   const declared = new Set(declaredTools());
   assert.equal(declared.has('mcp__docs__search'), false, 'declared set excludes the lazy member');
-  assert.equal(declared.has('mcp__other__run'), true, 'declared set keeps the non-lazy member');
+  assert.equal(declared.has('mcp__other__run'), false, 'declared set excludes codemode-only member');
 });
 
 test('a tool:// ref withholds exactly one tool and leaves its peers declared and listed', () => {
   const { pi, definitions, handlers } = registrationFixture('only');
-  const declaredTools = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://fixture-report']));
+  const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://fixture-report']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
   const report = tool('fixture-report');
   const peer = tool('fixture-other');
+  registerFixtureTools(pi, [report, peer], () => 'deferred', () => undefined, () => []);
   pi.setActiveTools(['codemode', 'fixture-report', 'fixture-other']);
   const changes = definitions.get('codemode')!.prepareLoadout!({
     declared: [report, peer], callable: [report, peer], registered: [report, peer],
-    getExposure: () => 'codemode', getNamespace: () => undefined, getPromptGuidelines: () => [],
+    getExposure: () => 'deferred', getNamespace: () => undefined, getPromptGuidelines: () => [],
   });
+  const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('fixture-report'), 'only the exact tool ref is withheld');
-  assert.equal(changes?.hiddenDeclarations?.includes('fixture-other'), false, 'a peer is untouched');
-  const description = String(changes?.descriptions?.['codemode'] ?? '');
-  assert.match(description, /fixture-report/, 'the exact tool name stays in the directory');
-  assert.match(description, /fixture-report description/, 'the exact tool description stays in the directory');
-  assert.doesNotMatch(description, /fixture_report\(args:/, 'the exact tool schema is not inlined');
-  assert.match(description, /fixture_other\(args:/, 'the peer keeps its declaration');
+  assert.equal(changes?.hiddenDeclarations?.includes('fixture-other') ?? false, false, 'a peer is untouched');
+  assert.match(section, /fixture-report/, 'the exact tool name stays in the directory');
+  assert.match(section, /fixture-report description/, 'the exact tool description stays in the directory');
+  assert.doesNotMatch(section, /fixture_report\(args:/, 'the exact tool schema is not inlined');
+  assert.match(section, /fixture_other\(args:/, 'the peer keeps its declaration');
   assert.equal(declaredTools().has('fixture-report'), false);
   assert.equal(declaredTools().has('fixture-other'), true);
 });
 
 test('a recorded per-tool no-schema mode withholds exactly that tool without config refs', () => {
   const { pi, definitions, handlers } = registrationFixture('only');
-  const declaredTools = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig([]));
-  // Branch shape only: the tool-access view owns replaying these records.
+  const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig([]));
   const branch = [
     { type: 'custom', customType: 'capability-tool-base', data: { version: 1, baseline: ['fixture-report', 'fixture-other'] } },
     { type: 'custom', customType: 'capability-tool-base', data: { version: 1, noSchema: ['fixture-report'] } },
@@ -107,25 +145,26 @@ test('a recorded per-tool no-schema mode withholds exactly that tool without con
 
   const report = tool('fixture-report');
   const peer = tool('fixture-other');
+  registerFixtureTools(pi, [report, peer], () => 'deferred', () => undefined, () => []);
   pi.setActiveTools(['codemode', 'fixture-report', 'fixture-other']);
   const changes = definitions.get('codemode')!.prepareLoadout!({
     declared: [report, peer], callable: [report, peer], registered: [report, peer],
-    getExposure: () => 'codemode', getNamespace: () => undefined, getPromptGuidelines: () => [],
+    getExposure: () => 'deferred', getNamespace: () => undefined, getPromptGuidelines: () => [],
   });
+  const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
   assert.ok(changes?.hiddenDeclarations?.includes('fixture-report'), 'the recorded mode withholds the tool');
-  assert.equal(changes?.hiddenDeclarations?.includes('fixture-other'), false, 'a peer without a record is untouched');
-  const description = String(changes?.descriptions?.['codemode'] ?? '');
-  assert.match(description, /fixture-report/, 'the recorded tool name stays in the directory');
-  assert.doesNotMatch(description, /fixture_report\(args:/, 'the recorded tool schema is not inlined');
-  assert.match(description, /fixture_other\(args:/);
+  assert.equal(changes?.hiddenDeclarations?.includes('fixture-other') ?? false, false, 'a peer without a record is untouched');
+  assert.match(section, /fixture-report/, 'the recorded tool name stays in the directory');
+  assert.doesNotMatch(section, /fixture_report\(args:/, 'the recorded tool schema is not inlined');
+  assert.match(section, /fixture_other\(args:/);
   assert.equal(declaredTools().has('fixture-report'), false);
   assert.equal(declaredTools().has('fixture-other'), true);
 });
 
 test('the Codemode declaration itself can never be withheld', () => {
   const { pi, definitions, handlers } = registrationFixture('only');
-  const declaredTools = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://codemode']));
+  const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['tool://codemode']));
   const branch = [
     { type: 'custom', customType: 'capability-tool-base', data: { version: 1, baseline: ['codemode'] } },
     { type: 'custom', customType: 'capability-tool-base', data: { version: 1, noSchema: ['codemode'] } },
@@ -140,33 +179,32 @@ test('the Codemode declaration itself can never be withheld', () => {
     getExposure: () => 'model-only', getNamespace: () => undefined, getPromptGuidelines: () => [],
   });
 
-  assert.equal(changes?.hiddenDeclarations?.includes('codemode'), false,
+  assert.equal(changes?.hiddenDeclarations?.includes('codemode') ?? false, false,
     'the sole execution entry keeps its native declaration');
   assert.equal(declaredTools().has('codemode'), true);
 });
 
 test('lazySchemas is inert when Codemode is not in only mode', () => {
   const { pi, definitions, handlers } = registrationFixture('on');
-  const declaredTools = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
+  const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
   const docs = tool('mcp__docs__search');
+  registerFixtureTools(pi, [docs], () => 'deferred', (name) => namespaceOf(name), () => []);
   pi.setActiveTools(['codemode', 'mcp__docs__search']);
   const changes = definitions.get('codemode')!.prepareLoadout!({
     declared: [docs], callable: [docs], registered: [docs],
-    getExposure: () => 'codemode', getNamespace: (name) => namespaceOf(name), getPromptGuidelines: () => [],
+    getExposure: () => 'deferred', getNamespace: (name) => namespaceOf(name), getPromptGuidelines: () => [],
   });
+  const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
-  assert.equal(changes?.hiddenDeclarations?.includes('mcp__docs__search'), false, 'on mode keeps the native declaration behaviour');
-  assert.match(String(changes?.descriptions?.['codemode'] ?? ''), /mcp__docs__search/);
+  assert.equal(changes?.hiddenDeclarations?.includes('mcp__docs__search') ?? false, false, 'on mode keeps the native declaration behaviour');
+  assert.match(section, /mcp__docs__search/);
   assert.equal(declaredTools().has('mcp__docs__search'), true);
 });
 
 test('a withheld entry without an inline declaration never consumes the next entry', () => {
-  // The SDK can list an entry's heading/description without inlining its
-  // declaration under the inline budget. Stripping must stop at that entry's
-  // own boundary, and a namespace heading between entries is not a tool entry.
   const headingOnly = `### \`fixture_report\` (\`fixture-report\`)
 fixture-report description
 

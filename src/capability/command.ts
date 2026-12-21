@@ -306,7 +306,7 @@ function renderWrite(targets: readonly string[], result: ToolWriteResult): strin
   pushSection(lines, 'Excluded from this selection', result.excluded.map((name) => `  – ${name}`));
   pushSection(lines, 'Schema on demand requested (lazy)', result.noSchema.map((name) => `  · ${name}`));
   pushSection(lines, 'Schema-backed requested (no-lazy)', result.schema.map((name) => `  · ${name}`));
-  pushSection(lines, 'Schema withheld now (describeTool on demand)', result.schemaWithheld.map((name) => `  ◌ ${name}`));
+  pushSection(lines, 'Schema withheld now (api/describe on demand)', result.schemaWithheld.map((name) => `  ◌ ${name}`));
   pushSection(lines, 'Activated', result.activated.map((name) => `  ● ${name}`));
   pushSection(lines, 'Already active', result.alreadyActive.map((name) => `  · ${name}`));
   pushSection(lines, recorded ? 'Already recorded' : 'Already set', result.alreadySet.map((target) => `  · ${target}`));

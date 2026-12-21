@@ -149,7 +149,7 @@ test('full SDK: blacklisted tools stay unreachable until the user overrides the 
 
     const unreachableScript = `
       if (ALL_TOOLS.some(t => t.name === 'manual_fixture')) throw Error('manual tool leaked into ALL_TOOLS');
-      if (await describeTool('manual_fixture')) throw Error('manual tool leaked into describeTool');
+      if (await describe('manual_fixture')) throw Error('manual tool leaked into describe');
       let refused = 0;
       try { await tools.manual_fixture({}); } catch { refused++; }
       if (refused !== 1) throw Error('manual tool was callable from a script');

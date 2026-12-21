@@ -2,9 +2,38 @@ import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_MAX_LINES, createCodemodeExtension, getAgentDir, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from '@earendil-works/pi-coding-agent';
-import { CodemodeSandbox, parseCodemodeSource, renderToolSample, type CodemodeErrorKind, type CodemodeTool, type CodemodeJsonSchema, toCodemodeIdentifier } from '@earendil-works/pi-codemode';
-import { codemodeSection, discover } from '@earendil-works/pi-codemode/discovery';
+import {
+  DEFAULT_MAX_LINES,
+  getAgentDir,
+  type ExtensionAPI,
+  type ExtensionContext,
+  type ExtensionToolContext,
+  type PendingNamespace,
+  type ToolInfo,
+  type ToolNamespace,
+} from '@earendil-works/pi-coding-agent';
+import {
+  CODEMODE_SOURCE_GRAMMAR,
+  CodemodeSandbox,
+  describeToolOutput,
+  findToolNamed,
+  parseCodemodeSource,
+  pendingNamespaceOf,
+  renderToolSample,
+  toCodemodeIdentifier,
+  type CodemodeErrorKind,
+  type CodemodeJsonSchema,
+  type CodemodeTool,
+} from '@earendil-works/pi-codemode';
+import {
+  CODEMODE_DESCRIPTION,
+  codemodeSection,
+  discover,
+  namedNamespaces,
+  type DiscoveryCatalog,
+  type DiscoveryNamespace,
+  type DiscoveryTool,
+} from '@earendil-works/pi-codemode/discovery';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
 import { combineModelUsage } from '../model-usage.ts';
@@ -13,9 +42,21 @@ import { promptString } from '../prompt-text.ts';
 import { planNoSchema } from './lazy-schemas.ts';
 import { effectiveCodemodeMode } from './codemode-mode.ts';
 import { createToolAccessView } from './tool-access-view.ts';
+import {
+  mcpServerOrder,
+  mcpSurfaceLedger,
+  resolveEffectiveToolSurface,
+  type McpSurfaceLedger,
+} from './tool-surface.ts';
 import { clipText } from '../text-output.ts';
-import { ModuleRegistry, staticModuleSpecifiers } from './module-loader.ts';
+import { ModuleRegistry, staticModuleSpecifiers, type ModuleDescriptor } from './module-loader.ts';
 import { injectModuleRuntime } from './module-runtime.ts';
+import {
+  CODEMODE_PARAMETERS,
+  codemodeRenderers,
+  type CodemodeProgressCall,
+  type CodemodeRenderableDetails,
+} from './codemode-renderer.ts';
 
 const codemodeScope = promptString('native-discovery.json', 'codemodeScope');
 const codemodeWorkflowReuse = promptString('native-discovery.json', 'codemodeWorkflowReuse');
@@ -51,7 +92,15 @@ export interface CodemodeToolDetails {
   readonly error?: CodemodeScriptErrorDetail;
 }
 
+export interface CapabilityCodemodePort {
+  readonly declaredTools: () => ReadonlySet<string>;
+  readonly isActiveCodemodeCall: (toolCallId: string | undefined) => boolean;
+}
+
 const STORE = 'codemode-store';
+const PENDING_WAIT_MS = 60_000;
+const MISSING_TOOL_LIST = 10;
+
 let workers = 0;
 const workerWaiters: (() => void)[] = [];
 
@@ -60,7 +109,11 @@ function workerMaximum(): number {
   return Number.isSafeInteger(configured) && configured > 0 ? configured : 2;
 }
 
-async function reserveWorker(signal: AbortSignal | undefined, deadline: number): Promise<() => void> {
+async function reserveWorker(
+  signal: AbortSignal | undefined,
+  generationSignal: AbortSignal,
+  deadline: number,
+): Promise<() => void> {
   while (workers >= workerMaximum()) {
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -69,6 +122,7 @@ async function reserveWorker(signal: AbortSignal | undefined, deadline: number):
         settled = true;
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
+        generationSignal.removeEventListener('abort', abort);
         const index = workerWaiters.indexOf(wake);
         if (index !== -1) workerWaiters.splice(index, 1);
         if (error) {
@@ -81,14 +135,15 @@ async function reserveWorker(signal: AbortSignal | undefined, deadline: number):
       const timer = setTimeout(() => finish(new Error('Codemode worker admission timed out.')), Math.max(0, deadline - performance.now()));
       workerWaiters.push(wake);
       signal?.addEventListener('abort', abort, { once: true });
-      if (signal?.aborted) abort();
+      generationSignal.addEventListener('abort', abort, { once: true });
+      if (signal?.aborted || generationSignal.aborted) abort();
     });
   }
-  if (signal?.aborted || performance.now() >= deadline) {
+  if (signal?.aborted || generationSignal.aborted || performance.now() >= deadline) {
     // Admission was handed to this waiter. If it cannot consume the free slot,
     // pass that wake-up on rather than strand the next waiter until its deadline.
     workerWaiters[0]?.();
-    if (signal?.aborted) throw new DOMException('Codemode aborted before starting.', 'AbortError');
+    if (signal?.aborted || generationSignal.aborted) throw new DOMException('Codemode aborted before starting.', 'AbortError');
     throw new Error('Codemode worker admission timed out.');
   }
   workers++;
@@ -96,10 +151,17 @@ async function reserveWorker(signal: AbortSignal | undefined, deadline: number):
 }
 
 /** Wait inside Codemode without exposing a general timer/event-loop API. */
-function sleepForCodemode(msValue: unknown, signal: AbortSignal | undefined, deadline: number): Promise<void> {
+function sleepForCodemode(
+  msValue: unknown,
+  signal: AbortSignal | undefined,
+  execSignal: AbortSignal,
+  deadline: number,
+): Promise<void> {
   const ms = typeof msValue === 'number' ? msValue : Number(msValue);
   const maxDelay = 2_147_483_647;
-  if (!Number.isFinite(ms) || ms < 0 || ms > maxDelay) throw new Error(`sleep(ms) expects a duration from 0 to ${maxDelay} milliseconds.`);
+  if (!Number.isFinite(ms) || ms < 0 || ms > maxDelay) {
+    throw new Error(`sleep(ms) expects a duration from 0 to ${maxDelay} milliseconds.`);
+  }
   return new Promise<void>((resolve, reject) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
@@ -111,13 +173,15 @@ function sleepForCodemode(msValue: unknown, signal: AbortSignal | undefined, dea
       if (timer !== undefined) clearTimeout(timer);
       if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
       signal?.removeEventListener('abort', abort);
+      execSignal.removeEventListener('abort', abort);
       if (error !== undefined) reject(error);
       else resolve();
     };
-    if (signal?.aborted) return abort();
+    if (signal?.aborted || execSignal.aborted) return abort();
     const remaining = deadline - performance.now();
     if (remaining <= 0) return finish(new Error('Codemode sleep exceeded its deadline.'));
     signal?.addEventListener('abort', abort, { once: true });
+    execSignal.addEventListener('abort', abort, { once: true });
     if (remaining < ms) {
       deadlineTimer = setTimeout(() => finish(new Error('Codemode sleep exceeded its deadline.')), remaining);
     } else {
@@ -143,8 +207,12 @@ function textOf(value: AgentToolResult<unknown>): string {
 }
 
 function declaration(tool: AgentTool, guidelines: readonly string[] = []): Omit<CodemodeTool, 'execute'> {
-  return { name: tool.name, description: [tool.description, ...guidelines].join('\n'), inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
-    outputSchema: (tool.outputSchema as unknown as CodemodeJsonSchema | undefined) ?? { type: 'string' } };
+  return {
+    name: tool.name,
+    description: [tool.description, ...guidelines].join('\n'),
+    inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
+    outputSchema: (tool.outputSchema as unknown as CodemodeJsonSchema | undefined) ?? { type: 'string' },
+  };
 }
 
 function argsOf(value: unknown): unknown[] {
@@ -215,14 +283,14 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
             if (typeof options !== 'object' || Array.isArray(options)) {
               throw new Error('models.generateImages() expects an options object.');
             }
-            for (const [key, value] of Object.entries(options)) {
+            for (const [key, val] of Object.entries(options)) {
               if (key !== 'aspectRatio' && key !== 'size') {
                 throw new Error(`models.generateImages() does not accept options.${key}.`);
               }
-              if (typeof value !== 'string' || value.trim().length === 0) {
+              if (typeof val !== 'string' || val.trim().length === 0) {
                 throw new Error(`models.generateImages() options.${key} must be a non-empty string.`);
               }
-              imageOptions[key] = value.trim();
+              imageOptions[key] = val.trim();
             }
           }
           const result = await registry.generateImages(model, context as ImagesContext, {
@@ -237,9 +305,12 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
   ];
 }
 
-function scopeDescription(description: string): string {
-  const scoped = description.replace(/^.*searchTools.*$/gm, () => codemodeScope);
-  return `${scoped}\n${codemodeWorkflowReuse}`;
+function buildCodemodeDescription(): string {
+  const base = `${CODEMODE_DESCRIPTION}\n\`models\`: classifiers and image generation via \`models.getAvailableOfType()\`, \`models.classify()\`, \`models.generateImages()\`.`;
+  return `${base}\n${codemodeScope}\n${codemodeWorkflowReuse}`
+    .split('\n')
+    .filter((line) => !/\bsearchTools\b/.test(line))
+    .join('\n');
 }
 
 /**
@@ -304,7 +375,7 @@ export function withoutWithheldDeclarations(
 /**
  * The sandbox only reads a tool's name and description: `ALL_TOOLS` lists
  * `{ name, description }` and declarations are rendered host-side for
- * `describeTool`. One plain line keeps that catalog small; the parameter schema
+ * `describe()`. One plain line keeps that catalog small; the parameter schema
  * and prompt guidelines stay in the full declaration.
  */
 function summary(tool: AgentTool): string {
@@ -312,87 +383,457 @@ function summary(tool: AgentTool): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-/**
- * Pi 1.10 renders the Codemode catalog in a dedicated system-prompt section.
- * Rebuild that section from the harness-filtered catalog so Capability
- * permissions also apply to deferred tools and MCP namespaces.
- */
+function resourceNameKeys(name: string): readonly string[] {
+  const trimmed = name.trim();
+  if (trimmed === '') return [];
+  const exactLower = trimmed.toLowerCase();
+  const idLower = toCodemodeIdentifier(trimmed).toLowerCase();
+  return exactLower === idLower ? [exactLower] : [exactLower, idLower];
+}
+
+function mcpServerNameOf(
+  name: string,
+  namespace?: { readonly name: string; readonly aliases?: readonly string[] },
+): string {
+  if (namespace?.aliases?.[0]) return namespace.aliases[0];
+  if (namespace?.name.startsWith('mcp__')) return namespace.name.slice('mcp__'.length);
+  if (name.startsWith('mcp__')) {
+    const rest = name.slice('mcp__'.length);
+    const sep = rest.indexOf('__');
+    return sep > 0 ? rest.slice(0, sep) : rest;
+  }
+  return namespace?.name ?? name;
+}
+
+function isCoreTool(name: string, sourceInfo?: { readonly source?: string }): boolean {
+  return sourceInfo?.source === 'builtin' || name === 'codemode' || name === 'capability';
+}
+
+function filterPendingNamespaces(
+  pendingList: readonly PendingNamespace[],
+  permits: (name: string) => boolean,
+  pendingAllowed: (server: string) => boolean,
+): readonly PendingNamespace[] {
+  return pendingList.filter((pending) => {
+    const names = [pending.namespace.name, ...(pending.namespace.aliases ?? [])];
+    if (pending.namespace.name.startsWith('mcp__')) {
+      return pendingAllowed(mcpServerNameOf(pending.namespace.name, pending.namespace));
+    }
+    return names.some((name) => permits(name));
+  });
+}
+
 function scopedCodemodeSection(
   pi: ExtensionAPI,
-  registered: readonly {
-    readonly name: string;
-    readonly description: string;
-    readonly parameters: unknown;
-    readonly outputSchema?: unknown;
-  }[],
   permits: (name: string) => boolean,
   active: ReadonlySet<string>,
   mode: 'on' | 'only',
   withheld: ReadonlySet<string>,
-  exposureOf: (name: string) => string = (name) => pi.getAllTools().find((entry) => entry.name === name)?.exposure ?? 'direct',
-  namespaceOf: (name: string) => { readonly name: string; readonly description?: string; readonly aliases?: readonly string[] } | undefined =
-    (name) => pi.getAllTools().find((entry) => entry.name === name)?.namespace,
-  guidelinesOf: (name: string) => readonly string[] = (name) => pi.getAllTools().find((entry) => entry.name === name)?.promptGuidelines ?? [],
-  pendingAllowed: (server: string) => boolean = (_server: string) => true,
+  ledger: McpSurfaceLedger | undefined,
+  pendingAllowed: (server: string) => boolean,
 ): string | undefined {
-  const exposures = new Map(registered.map((tool) => [tool.name, exposureOf(tool.name)]));
-  const namespaces = new Map(registered.flatMap((tool) => {
-    const namespace = namespaceOf(tool.name);
-    return namespace === undefined ? [] : [[tool.name, namespace] as const];
-  }));
-  const guidelines = new Map(registered.map((tool) => [tool.name, guidelinesOf(tool.name)]));
+  const registered = pi.getAllTools();
+  const surfaces = new Map(registered.map((tool) => [
+    tool.name,
+    resolveEffectiveToolSurface(tool, {
+      ledger,
+      codemodeActive: true,
+      codemodeMode: mode,
+      schemaWithheld: withheld.has(tool.name),
+    }),
+  ]));
   const tools = registered.filter((tool) => {
-    const exposure = exposures.get(tool.name) ?? 'direct';
-    // A lazy tool is intentionally withheld from the native declaration, but
-    // its name and prose remain in the Codemode directory as the query hint.
+    if (tool.name === 'codemode') return false;
+    const surface = surfaces.get(tool.name)!;
+    if (!surface.codemode) return false;
     if (!permits(tool.name) && !withheld.has(tool.name)) return false;
-    return exposure === 'codemode' || exposure === 'deferred'
-      || (mode === 'only' && exposure === 'direct' && active.has(tool.name));
+    return surface.discovery === 'namespace'
+      || surface.discovery === 'search'
+      || (surface.discovery === 'native' && !surface.direct && active.has(tool.name));
   });
-  const catalog = tools.map((tool) => ({
+
+  // Deterministic name reservation for sections.codemode: core -> extension -> MCP (config order).
+  const claimed = new Set<string>();
+  for (const tool of registered.filter((entry) => isCoreTool(entry.name, entry.sourceInfo)).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const key of resourceNameKeys(tool.name)) claimed.add(key);
+  }
+  const admittedTools: typeof tools = [];
+  const namespaces = new Map<string, DiscoveryNamespace>();
+  const rejectedNamespaces = new Set<string>();
+  const claimNamespace = (ns: ToolNamespace, pending = false): boolean => {
+    if (namespaces.has(ns.name)) return true;
+    if (rejectedNamespaces.has(ns.name)) return false;
+    const keys = [ns.name, ...(ns.aliases ?? [])].flatMap(resourceNameKeys);
+    if (keys.some((key) => claimed.has(key))) {
+      rejectedNamespaces.add(ns.name);
+      return false;
+    }
+    for (const key of keys) claimed.add(key);
+    namespaces.set(ns.name, pending ? { ...ns, pending: true } : ns);
+    return true;
+  };
+
+  const orderedTools = [...tools].sort((a, b) => {
+    const aMcp = a.name.startsWith('mcp__');
+    const bMcp = b.name.startsWith('mcp__');
+    if (aMcp !== bMcp) return aMcp ? 1 : -1;
+    if (!aMcp) return a.name.localeCompare(b.name);
+    const aOrder = mcpServerOrder(ledger, mcpServerNameOf(a.name, a.namespace));
+    const bOrder = mcpServerOrder(ledger, mcpServerNameOf(b.name, b.namespace));
+    if (aOrder !== bOrder) return aOrder - bOrder;
+    return a.name.localeCompare(b.name);
+  });
+
+  const pendingList = filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], permits, pendingAllowed);
+  const mcpPending = pendingList
+    .filter((entry) => entry.namespace.name.startsWith('mcp__'))
+    .sort((a, b) => {
+      const aSrv = mcpServerNameOf(a.namespace.name, a.namespace);
+      const bSrv = mcpServerNameOf(b.namespace.name, b.namespace);
+      const orderDiff = mcpServerOrder(ledger, aSrv) - mcpServerOrder(ledger, bSrv);
+      return orderDiff !== 0 ? orderDiff : a.namespace.name.localeCompare(b.namespace.name);
+    });
+  const nonMcpPending = pendingList
+    .filter((entry) => !entry.namespace.name.startsWith('mcp__'))
+    .sort((a, b) => a.namespace.name.localeCompare(b.namespace.name));
+
+  // Extension tools & non-MCP pending first, then MCP tools + MCP pending interleaved by config order.
+  for (const tool of orderedTools.filter((entry) => !entry.name.startsWith('mcp__'))) {
+    if (tool.namespace && !claimNamespace(tool.namespace)) continue;
+    admittedTools.push(tool);
+  }
+  for (const pending of nonMcpPending) {
+    claimNamespace(pending.namespace, true);
+  }
+
+  type McpItem =
+    | { readonly kind: 'pending'; readonly order: number; readonly sortKey: string; readonly pending: PendingNamespace }
+    | { readonly kind: 'tool'; readonly order: number; readonly sortKey: string; readonly tool: (typeof tools)[number] };
+  const mcpItems: McpItem[] = [
+    ...mcpPending.map((pending): McpItem => ({
+      kind: 'pending',
+      order: mcpServerOrder(ledger, mcpServerNameOf(pending.namespace.name, pending.namespace)),
+      sortKey: pending.namespace.name,
+      pending,
+    })),
+    ...orderedTools.filter((entry) => entry.name.startsWith('mcp__')).map((tool): McpItem => ({
+      kind: 'tool',
+      order: mcpServerOrder(ledger, mcpServerNameOf(tool.name, tool.namespace)),
+      sortKey: tool.name,
+      tool,
+    })),
+  ].sort((a, b) => (a.order !== b.order ? a.order - b.order : a.sortKey.localeCompare(b.sortKey)));
+
+  for (const item of mcpItems) {
+    if (item.kind === 'pending') {
+      claimNamespace(item.pending.namespace, true);
+    } else {
+      if (item.tool.namespace && !claimNamespace(item.tool.namespace)) continue;
+      admittedTools.push(item.tool);
+    }
+  }
+
+  const guidelines = new Map(admittedTools.map((tool) => [tool.name, tool.promptGuidelines ?? []]));
+  const catalog = admittedTools.map((tool) => ({
     name: tool.name,
     description: [tool.description, ...(guidelines.get(tool.name) ?? [])].join('\n'),
     inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
     outputSchema: (tool.outputSchema ?? { type: 'string' }) as unknown as CodemodeJsonSchema,
-    ...(namespaces.get(tool.name) === undefined ? {} : { namespace: namespaces.get(tool.name)!.name }),
+    ...(tool.namespace === undefined ? {} : { namespace: tool.namespace.name }),
   }));
-  const inline = new Set(tools.filter((tool) => {
-    const exposure = exposures.get(tool.name) ?? 'direct';
-    return mode === 'only' && exposure === 'direct' && active.has(tool.name);
-  }).map((tool) => tool.name));
-  const pendingNamespaces = (pi.getPendingNamespaces?.() ?? []).filter((pending) => {
-    const names = [pending.namespace.name, ...(pending.namespace.aliases ?? [])];
-    if (pending.namespace.name.startsWith('mcp__')) {
-      const server = pending.namespace.aliases?.[0] ?? pending.namespace.name.slice('mcp__'.length);
-      return pendingAllowed(server);
-    }
-    return names.some((name) => permits(name));
-  });
+  const inline = new Set(
+    admittedTools
+      .filter((tool) => {
+        const surface = surfaces.get(tool.name)!;
+        return surface.discovery === 'native' && !surface.direct && active.has(tool.name);
+      })
+      .map((tool) => tool.name),
+  );
   const section = codemodeSection(
-    { tools: catalog, namespaces: [...new Map([
-      ...tools.flatMap((tool) => {
-      const namespace = namespaces.get(tool.name);
-      return namespace ? [[namespace.name, namespace] as const] : [];
-      }),
-      ...pendingNamespaces.map((pending) => [pending.namespace.name, { ...pending.namespace, pending: true }] as const),
-    ]).values()] },
-    // The harness needs the names and prose for every admitted member so a
-    // no-schema entry can remain discoverable after its declaration is removed.
+    { tools: catalog, namespaces: [...namespaces.values()] },
     Number.MAX_SAFE_INTEGER,
     inline,
   );
-  return section === undefined ? undefined : withoutWithheldDeclarations(section, withheld,
-    guidelines);
+  return section === undefined ? undefined : withoutWithheldDeclarations(section, withheld, guidelines);
+}
+
+type ClaimedResource =
+  | { readonly kind: 'tool'; readonly owner: string; readonly visible: boolean; readonly tool: AgentTool; readonly declaration: string }
+  | { readonly kind: 'namespace'; readonly owner: string; readonly visible: boolean; readonly namespace: ToolNamespace; readonly tools: string[] }
+  | { readonly kind: 'module'; readonly owner: string; readonly visible: boolean; readonly module: ModuleDescriptor };
+
+interface UnifiedCatalogSnapshot {
+  readonly discoveryCatalog: DiscoveryCatalog;
+  readonly claimed: ReadonlyMap<string, ClaimedResource>;
+  readonly modules: readonly ModuleDescriptor[];
+  readonly permittedPending: readonly PendingNamespace[];
+}
+
+function buildUnifiedCatalog(options: {
+  readonly allRegistered: readonly ToolInfo[];
+  readonly ctxTools: readonly AgentTool[];
+  readonly active: ReadonlySet<string>;
+  readonly admits: (name: string) => boolean;
+  readonly pendingAllowed: (server: string) => boolean;
+  readonly pendingToolAllowed: (name: string, server: string) => boolean;
+  readonly ledger: McpSurfaceLedger | undefined;
+  readonly codemodeMode: 'on' | 'only';
+  readonly modules: readonly ModuleDescriptor[];
+  readonly pendingList: readonly PendingNamespace[];
+  readonly settledPendingNames: ReadonlySet<string>;
+}): UnifiedCatalogSnapshot {
+  const registeredByName = new Map(options.allRegistered.map((entry) => [entry.name, entry]));
+  const ctxToolsByName = new Map(options.ctxTools.map((entry) => [entry.name, entry]));
+
+  // Include ctx.tools (and any newly arrived tools under settled permitted pending namespaces).
+  const candidateTools = new Map<string, { readonly tool: AgentTool; readonly info?: ToolInfo | undefined }>();
+  for (const tool of options.ctxTools) {
+    candidateTools.set(tool.name, { tool, info: registeredByName.get(tool.name) });
+  }
+
+  const claimed = new Map<string, ClaimedResource>();
+  const rejectedNamespaces = new Set<string>();
+  const registeredNamespaces = new Map<string, { readonly namespace: ToolNamespace; readonly tools: string[] }>();
+  const catalogTools: DiscoveryTool[] = [];
+  const admittedModules: ModuleDescriptor[] = [];
+  const permittedPending: PendingNamespace[] = [];
+
+  const canClaimAll = (keys: readonly string[]): boolean => keys.every((key) => !claimed.has(key));
+
+  const tryClaimNamespace = (ns: ToolNamespace, pending = false): boolean => {
+    if (registeredNamespaces.has(ns.name)) return true;
+    if (rejectedNamespaces.has(ns.name)) return false;
+    const keys = [ns.name, ...(ns.aliases ?? [])].flatMap(resourceNameKeys);
+    if (!canClaimAll(keys)) {
+      rejectedNamespaces.add(ns.name);
+      return false;
+    }
+    const entry: ClaimedResource = {
+      kind: 'namespace',
+      owner: ns.name,
+      visible: true,
+      namespace: pending ? { ...ns, pending: true } as ToolNamespace : ns,
+      tools: [],
+    };
+    registeredNamespaces.set(ns.name, { namespace: entry.namespace, tools: entry.tools });
+    for (const key of keys) claimed.set(key, entry);
+    return true;
+  };
+
+  const isToolCallable = (tool: AgentTool, info: ToolInfo | undefined): boolean => {
+    if (tool.name === 'codemode') return false;
+    const surface = resolveEffectiveToolSurface(
+      info ?? { name: tool.name, exposure: 'direct' },
+      { ledger: options.ledger, codemodeActive: options.active.has('codemode'), codemodeMode: options.codemodeMode },
+    );
+    if (!surface.codemode) return false;
+    const nsName = info?.namespace?.name;
+    const fromSettledPending = nsName !== undefined && options.settledPendingNames.has(nsName);
+    if (!options.active.has(tool.name) && !fromSettledPending) return false;
+    if (options.admits(tool.name)) return true;
+    return fromSettledPending && tool.name.startsWith('mcp__')
+      && options.pendingToolAllowed(tool.name, mcpServerNameOf(tool.name, info?.namespace));
+  };
+
+  const tryClaimTool = (tool: AgentTool, info: ToolInfo | undefined, visible: boolean): void => {
+    const ns = info?.namespace;
+    let nsName: string | undefined;
+    if (ns && visible) {
+      if (!tryClaimNamespace(ns)) return;
+      nsName = ns.name;
+    }
+    const keys = resourceNameKeys(tool.name);
+    if (!canClaimAll(keys)) return;
+    const guidelines = info?.promptGuidelines ?? [];
+    const decl = declaration(tool, guidelines);
+    const entry: ClaimedResource = {
+      kind: 'tool',
+      owner: tool.name,
+      visible,
+      tool,
+      declaration: renderToolSample(decl),
+    };
+    for (const key of keys) claimed.set(key, entry);
+    if (visible) {
+      catalogTools.push({
+        name: tool.name,
+        description: decl.description ?? '',
+        ...(decl.inputSchema === undefined ? {} : { inputSchema: decl.inputSchema }),
+        ...(decl.outputSchema === undefined ? {} : { outputSchema: decl.outputSchema }),
+        ...(nsName === undefined ? {} : { namespace: nsName }),
+      });
+      if (nsName !== undefined) {
+        registeredNamespaces.get(nsName)?.tools.push(tool.name);
+      }
+    }
+  };
+
+  // 1. Harness core tools (always claim names; visible only if callable).
+  const coreNames = new Set<string>(['codemode', 'capability']);
+  for (const reg of options.allRegistered) {
+    if (isCoreTool(reg.name, reg.sourceInfo)) coreNames.add(reg.name);
+  }
+  for (const name of [...coreNames].sort((a, b) => a.localeCompare(b))) {
+    const candidate = candidateTools.get(name);
+    const reg = registeredByName.get(name);
+    const callable = candidate !== undefined && isToolCallable(candidate.tool, candidate.info);
+    if (candidate !== undefined) {
+      tryClaimTool(candidate.tool, candidate.info, callable);
+    } else {
+      const sentinel: AgentTool = {
+        name,
+        label: name,
+        description: reg?.description ?? name,
+        parameters: (reg?.parameters ?? { type: 'object', properties: {} }) as AgentTool['parameters'],
+        execute: async () => ({ content: [], details: undefined }),
+      };
+      tryClaimTool(sentinel, reg, false);
+    }
+  }
+
+  // 2. Package preset modules, then 3. agentDir modules.
+  const claimModule = (mod: ModuleDescriptor): void => {
+    const keys = resourceNameKeys(mod.id);
+    if (!canClaimAll(keys)) return;
+    const entry: ClaimedResource = { kind: 'module', owner: mod.id, visible: true, module: mod };
+    for (const key of keys) claimed.set(key, entry);
+    admittedModules.push(mod);
+  };
+  for (const mod of options.modules.filter((m) => m.kind === 'package').sort((a, b) => a.id.localeCompare(b.id))) {
+    claimModule(mod);
+  }
+  for (const mod of options.modules.filter((m) => m.kind === 'agent').sort((a, b) => a.id.localeCompare(b.id))) {
+    claimModule(mod);
+  }
+
+  // 4. Extension tools & non-MCP pending namespaces (sorted by name).
+  const extensionTools = [...candidateTools.values()]
+    .filter(({ tool, info }) => !coreNames.has(tool.name) && !tool.name.startsWith('mcp__') && isToolCallable(tool, info))
+    .sort((a, b) => a.tool.name.localeCompare(b.tool.name));
+  for (const { tool, info } of extensionTools) {
+    tryClaimTool(tool, info, true);
+  }
+  const activePendingList = options.pendingList.filter(
+    (pending) => !options.settledPendingNames.has(pending.namespace.name),
+  );
+  const filteredPending = filterPendingNamespaces(activePendingList, options.admits, options.pendingAllowed);
+  for (const pending of filteredPending.filter((p) => !p.namespace.name.startsWith('mcp__')).sort((a, b) => a.namespace.name.localeCompare(b.namespace.name))) {
+    if (tryClaimNamespace(pending.namespace, true)) permittedPending.push(pending);
+  }
+
+  // 5. MCP namespaces & MCP tools (sorted by deterministic config order, then name).
+  type McpEntry =
+    | { readonly kind: 'pending'; readonly order: number; readonly sortKey: string; readonly pending: PendingNamespace }
+    | { readonly kind: 'tool'; readonly order: number; readonly sortKey: string; readonly tool: AgentTool; readonly info: ToolInfo | undefined };
+  const mcpEntries: McpEntry[] = [
+    ...filteredPending
+      .filter((p) => p.namespace.name.startsWith('mcp__'))
+      .map((pending): McpEntry => ({
+        kind: 'pending',
+        order: mcpServerOrder(options.ledger, mcpServerNameOf(pending.namespace.name, pending.namespace)),
+        sortKey: pending.namespace.name,
+        pending,
+      })),
+    ...[...candidateTools.values()]
+      .filter(({ tool, info }) => !coreNames.has(tool.name) && tool.name.startsWith('mcp__') && isToolCallable(tool, info))
+      .map(({ tool, info }): McpEntry => ({
+        kind: 'tool',
+        order: mcpServerOrder(options.ledger, mcpServerNameOf(tool.name, info?.namespace)),
+        sortKey: tool.name,
+        tool,
+        info,
+      })),
+  ].sort((a, b) => (a.order !== b.order ? a.order - b.order : a.sortKey.localeCompare(b.sortKey)));
+
+  for (const entry of mcpEntries) {
+    if (entry.kind === 'pending') {
+      if (tryClaimNamespace(entry.pending.namespace, true)) permittedPending.push(entry.pending);
+    } else {
+      tryClaimTool(entry.tool, entry.info, true);
+    }
+  }
+
+  const namespaces: DiscoveryNamespace[] = [...registeredNamespaces.values()].map(({ namespace }) => namespace);
+  return {
+    discoveryCatalog: { tools: catalogTools, namespaces },
+    claimed,
+    modules: admittedModules,
+    permittedPending,
+  };
+}
+
+function lookupClaimed(claimed: ReadonlyMap<string, ClaimedResource>, name: string): ClaimedResource | undefined {
+  for (const key of resourceNameKeys(name)) {
+    const found = claimed.get(key);
+    if (found?.visible) return found;
+  }
+  return undefined;
+}
+
+function matchingPendingNames(catalog: DiscoveryCatalog, rawName: string): string[] {
+  const exactLower = rawName.trim().toLowerCase();
+  const keys = new Set(resourceNameKeys(rawName));
+  const wanted: string[] = [];
+  for (const ns of catalog.namespaces) {
+    if (ns.pending !== true) continue;
+    const nsKeys = [ns.name, ...(ns.aliases ?? [])].flatMap(resourceNameKeys);
+    const matches = nsKeys.some(
+      (key) => keys.has(key)
+        || exactLower.startsWith(`${key}.`)
+        || [...keys].some((candidate) => candidate.startsWith(`${key}__`)),
+    );
+    if (matches) wanted.push(ns.name);
+  }
+  return wanted;
+}
+
+async function waitForPendingEntries(
+  entries: readonly PendingNamespace[],
+  callSignal: AbortSignal | undefined,
+  execSignal: AbortSignal,
+  deadline: number,
+): Promise<void> {
+  if (entries.length === 0) return;
+  if (callSignal?.aborted || execSignal.aborted) {
+    throw new DOMException('Codemode pending wait aborted.', 'AbortError');
+  }
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) {
+    throw new Error('Codemode pending namespace wait exceeded deadline.');
+  }
+  const waitMs = Math.min(PENDING_WAIT_MS, remaining);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(new DOMException('Codemode pending wait aborted.', 'AbortError'));
+      callSignal?.addEventListener('abort', onAbort, { once: true });
+      execSignal.addEventListener('abort', onAbort, { once: true });
+    });
+    const waitPromise = Promise.race([
+      Promise.allSettled(entries.map((entry) => entry.ready)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, waitMs);
+      }),
+    ]);
+    await Promise.race([waitPromise, abortPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) {
+      callSignal?.removeEventListener('abort', onAbort);
+      execSignal.removeEventListener('abort', onAbort);
+    }
+  }
 }
 
 /**
- * Keep Pi's Codemode declaration/loadout/renderers, but use its public sandbox
- * with an explicit global list. The built-in executor always installs searchTools;
- * this adapter never registers it. ALL_TOOLS and description helpers see only the
- * current active, permitted tools, not Pi's complete deferred registry.
+ * Harness-owned Codemode host.
  *
- * Both admission ports return one per-name predicate per operation, so the
- * caller resolves its view once and the loops below reuse it.
+ * Registers the `codemode` tool directly via `pi.registerTool`, drives
+ * `sections.codemode` and `prepareLoadout` from `ToolSurface`, enforces
+ * deterministic resource-name priority across core tools, modules, extension
+ * tools and MCP servers, and exposes active invocation tracking + generation
+ * fencing so top-level vs nested boundaries are enforceable.
  */
 export function installCapabilityCodemode(
   pi: ExtensionAPI,
@@ -400,390 +841,596 @@ export function installCapabilityCodemode(
   permitsDeclarationFor: () => (name: string) => boolean,
   configFor: HarnessConfigProvider = () => DEFAULT_HARNESS_CONFIG,
   pendingAllowedFor: (ctx: ExtensionContext) => (server: string) => boolean = () => () => true,
-): () => ReadonlySet<string> {
+  pendingToolAllowedFor: (ctx: ExtensionToolContext) => (name: string, server: string) => boolean = (ctx) => (_name, server) => pendingAllowedFor(ctx)(server),
+): CapabilityCodemodePort {
   let hiddenDeclarations = new Set<string>();
   let preserveCustomPrompt = false;
-  // Lazy-schema projection needs the effective harness config, which is loaded
-  // from a context. Track the current one so prepareLoadout can read the refs
-  // without an extra parameter on this entry point.
   let currentContext: ExtensionContext | undefined;
+  let generation = 0;
+  const generationAbortControllers = new Set<AbortController>();
+  const activeCodemodeCalls = new Set<string>();
+
+  const invalidateGeneration = (): void => {
+    generation += 1;
+    const error = new DOMException('Codemode session generation changed.', 'AbortError');
+    for (const controller of generationAbortControllers) controller.abort(error);
+    generationAbortControllers.clear();
+  };
+
   pi.on('session_start', (_event, ctx) => { currentContext = ctx; });
-  pi.on('before_agent_start', (_event, ctx) => { currentContext = ctx; });
+  pi.on('session_before_switch', invalidateGeneration);
+  pi.on('session_before_fork', invalidateGeneration);
+  pi.on('session_before_tree', invalidateGeneration);
+  pi.on('session_shutdown', () => {
+    invalidateGeneration();
+    currentContext = undefined;
+  });
+
   const branchOf = (): readonly unknown[] | null => {
     const manager = currentContext?.sessionManager;
     return manager === undefined || typeof manager.getBranch !== 'function' ? null : manager.getBranch();
   };
-  // The effective mode is the preset's recorded branch override when present,
-  // otherwise the Settings value. Passing it to the native Codemode tool makes
-  // `only` mode (and therefore the lazy projection) take effect from the next
-  // loadout after a preset applies one, without a public settings write.
-  const modeOptions = {
-    get mode(): 'on' | 'only' | undefined {
-      if (currentContext === undefined) return undefined;
-      return effectiveCodemodeMode(branchOf(), pi.getSettings?.()?.codemode?.mode);
-    },
+
+  const computeWithheld = (
+    branch: readonly unknown[] | null,
+    active: ReadonlySet<string>,
+    tools: readonly { readonly name: string; readonly exposure?: string | undefined; readonly namespace?: { readonly name: string; readonly aliases?: readonly string[] } | undefined }[],
+  ): ReadonlySet<string> => {
+    const config = currentContext ? configFor(currentContext) : DEFAULT_HARNESS_CONFIG;
+    const view = createToolAccessView(pi, branch, tools);
+    const plan = planNoSchema({
+      host: pi,
+      branch,
+      refs: config.capability.lazySchemas,
+      selection: { mode: view.schemaMode },
+      tools,
+    });
+    return new Set([...plan.withheld].filter((name) => active.has(name)));
   };
-  createCodemodeExtension(modeOptions as unknown as Parameters<typeof createCodemodeExtension>[0])({
-    ...pi,
-    registerTool(definition) {
-      // This factory registers one known tool; erase the API's unrelated generic
-      // registrations without casting executable results or tool contexts.
-      const native = definition as ToolDefinition;
-      pi.registerTool({
-        ...native,
-        description: scopeDescription(native.description),
-        prepareLoadout(loadout) {
-          // `loadout.declared` is the loadout being prepared; `getActiveTools()`
-          // still reports the previous set while this hook runs.
-          const active = new Set(loadout.declared.map((tool) => tool.name));
-          const admits = permitsDeclarationFor();
-          // No-schema projection: one plan per loadout combines configured refs
-          // with the branch's recorded per-tool modes. Withheld tools keep their
-          // name and description in the Codemode directory only; they lose the
-          // inlined declaration, their native declaration and the directory copy
-          // of their guidelines (projected once by the tool guidance path). The
-          // sandbox still declares them, so describeTool/executeTool keep working.
-          const branch = branchOf();
-          const config = currentContext ? configFor(currentContext) : DEFAULT_HARNESS_CONFIG;
-          const catalog = loadout.registered.map((tool) => ({
-            name: tool.name, exposure: loadout.getExposure(tool.name), namespace: loadout.getNamespace(tool.name),
-          }));
-          const view = createToolAccessView(pi, branch, catalog);
-          const plan = planNoSchema({ host: pi, branch, refs: config.capability.lazySchemas,
-            selection: { mode: view.schemaMode }, tools: catalog });
-          const lazy = new Set([...plan.withheld].filter((name) => active.has(name)));
-          // Withheld entries keep their name and description in the directory,
-          // but their guidelines are projected once by the tool guidance path.
-          // Omitting the bullets here preserves the original description text
-          // instead of duplicating the guidance in two prompt sections.
-          const scoped = {
-            ...loadout,
-            callable: loadout.callable.filter((tool) => active.has(tool.name) && admits(tool.name)),
-            getPromptGuidelines: (name: string) => (lazy.has(name) ? [] : loadout.getPromptGuidelines(name)),
-          };
-          const changes = native.prepareLoadout?.(scoped);
-          hiddenDeclarations = new Set([...(changes?.hiddenDeclarations ?? []), ...lazy]);
-          const section = scopedCodemodeSection(pi, loadout.registered, admits, active,
-            effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode) ?? 'on', lazy,
-            loadout.getExposure, loadout.getNamespace, loadout.getPromptGuidelines,
-            currentContext === undefined ? () => false : pendingAllowedFor(currentContext));
-          const descriptions = {
-            ...(changes?.descriptions ?? {}),
-            ...(section === undefined ? {} : {
-              codemode: withoutWithheldDeclarations(`${native.description}\n\n${section}`, lazy),
-            }),
-          };
-          if (changes === undefined && lazy.size === 0 && section === undefined) return undefined;
-          return { ...(changes ?? {}), hiddenDeclarations: [...hiddenDeclarations], ...(descriptions === undefined ? {} : { descriptions }) };
-        },
-        // Pi uses this from the MCP `tool_call` handler to wait for the servers a call
-        // may reach. A script's sandbox sees the already-active local catalog, so
-        // neither listing (ALL_TOOLS, describeTool, describeNamespace) nor a lookup
-        // needs an outer wait, and claiming every active tool would stall on unrelated
-        // MCP servers. Nested calls still wait natively for their own server: the
-        // sandbox executes them through `ctx.executeTool`, whose `tool_call` event is
-        // handled by the MCP extension for the tool's owner before it runs.
-        reachesTools: () => [],
-        async execute(toolCallId, input, signal, onUpdate, ctx) {
-          const config = configFor(ctx);
-          const started = performance.now();
-          const parsed = parseCodemodeSource((input as { code: string }).code);
-          const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
-          const active = new Set(pi.getActiveTools());
-          const admits = permitsFor(ctx);
-          const tools = ctx.tools.filter((tool) => tool.name !== 'codemode' && active.has(tool.name) && admits(tool.name));
-          const declarations = new Map(tools.map((tool) => [tool.name, renderToolSample(declaration(tool,
-            pi.getAllTools().find((entry) => entry.name === tool.name)?.promptGuidelines))]));
-          const summaries = new Map(tools.map((tool) => [tool.name, summary(tool)]));
-          const agentModules = path.join(getAgentDir(), 'codemode-modules');
-          const reservedNames = new Set<string>(tools.map((tool) => tool.name));
-          reservedNames.add('codemode');
-          for (const tool of tools) {
-            const namespace = pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace;
-            if (namespace) {
-              reservedNames.add(namespace.name);
-              for (const alias of namespace.aliases ?? []) reservedNames.add(alias);
-            }
+
+  pi.registerTool({
+    name: 'codemode',
+    label: 'codemode',
+    exposure: 'model-only',
+    defaultActive: false,
+    description: buildCodemodeDescription(),
+    promptSnippet: 'Run JavaScript that calls other tools',
+    promptGuidelines: [
+      'Use codemode to batch independent tool calls (Promise.allSettled), chain them, or filter large output, instead of many separate calls.',
+    ],
+    parameters: CODEMODE_PARAMETERS,
+    constrainedSampling: { type: 'grammar', variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } },
+    reachesTools: () => [],
+    ...codemodeRenderers,
+    prepareLoadout(loadout) {
+      const branch = branchOf();
+      const active = new Set(loadout.declared.map((tool) => tool.name));
+      const admits = permitsDeclarationFor();
+      const effectiveMode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
+      const ledger = mcpSurfaceLedger(pi);
+      const catalog = loadout.registered.map((tool) => ({
+        name: tool.name,
+        exposure: loadout.getExposure(tool.name),
+        namespace: loadout.getNamespace(tool.name),
+      }));
+      const lazy = computeWithheld(branch, active, catalog);
+      const codemodeActive = active.has('codemode');
+
+      const hidden: string[] = [];
+      const descriptions: Record<string, string> = {};
+      for (const tool of loadout.declared) {
+        const surface = resolveEffectiveToolSurface(
+          {
+            name: tool.name,
+            exposure: loadout.getExposure(tool.name),
+            namespace: loadout.getNamespace(tool.name),
+          },
+          {
+            ledger,
+            codemodeActive,
+            codemodeMode: effectiveMode,
+            schemaWithheld: lazy.has(tool.name),
+          },
+        );
+        if (!surface.direct || surface.schema === 'on-demand') {
+          hidden.push(tool.name);
+          continue;
+        }
+        if (effectiveMode !== 'only' && surface.codemode && admits(tool.name)) {
+          const output = describeToolOutput(tool.name, (tool.outputSchema ?? { type: 'string' }) as CodemodeJsonSchema);
+          if (output !== undefined) {
+            descriptions[tool.name] = `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${output}.`;
           }
-          const needsWorkspaceCwd = moduleSpecifiers.some((specifier) => specifier.startsWith('.'));
-          if (needsWorkspaceCwd && (typeof ctx.cwd !== 'string' || ctx.cwd.length === 0)) {
-            throw new Error('Codemode workspace modules require a session cwd.');
+        }
+      }
+      hiddenDeclarations = new Set(hidden);
+      if (hidden.length === 0 && Object.keys(descriptions).length === 0) return undefined;
+      return {
+        ...(hidden.length === 0 ? {} : { hiddenDeclarations: hidden }),
+        ...(Object.keys(descriptions).length === 0 ? {} : { descriptions }),
+      };
+    },
+    async execute(toolCallId, input, signal, onUpdate, ctx): Promise<AgentToolResult<CodemodeRenderableDetails>> {
+      const expectedGeneration = generation;
+      const generationController = new AbortController();
+      generationAbortControllers.add(generationController);
+      if (generation !== expectedGeneration) {
+        generationController.abort(new DOMException('Codemode session generation changed.', 'AbortError'));
+      }
+      const execController = new AbortController();
+      const onGenAbort = () => execController.abort(generationController.signal.reason);
+      generationController.signal.addEventListener('abort', onGenAbort, { once: true });
+      let callerListenerAttached = false;
+      const onCallerAbort = () => execController.abort(signal?.reason ?? new DOMException('Codemode execution was aborted.', 'AbortError'));
+
+      try {
+        const config = configFor(ctx);
+        const started = performance.now();
+        const parsed = parseCodemodeSource(input.code);
+        const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
+        const active = new Set(pi.getActiveTools());
+        const admits = permitsFor(ctx);
+        const pendingAllowed = pendingAllowedFor(ctx);
+        const ledger = mcpSurfaceLedger(pi);
+        const branch = ctx.sessionManager.getBranch();
+        const codemodeMode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
+        const allRegistered = pi.getAllTools();
+        const registeredByName = new Map(allRegistered.map((entry) => [entry.name, entry]));
+        const surfaceOfTool = (tool: { readonly name: string }) => resolveEffectiveToolSurface(
+          registeredByName.get(tool.name) ?? { name: tool.name, exposure: 'direct' },
+          { ledger, codemodeActive: active.has('codemode'), codemodeMode },
+        );
+
+        const tools = ctx.tools.filter((tool) =>
+          tool.name !== 'codemode'
+          && active.has(tool.name)
+          && admits(tool.name)
+          && surfaceOfTool(tool).codemode === true,
+        );
+        const summaries = new Map(tools.map((tool) => [tool.name, summary(tool)]));
+
+        const coreBlocked = new Set<string>(['codemode', 'capability']);
+        for (const reg of allRegistered) {
+          if (isCoreTool(reg.name, reg.sourceInfo)) {
+            coreBlocked.add(reg.name);
+            for (const key of resourceNameKeys(reg.name)) coreBlocked.add(key);
           }
-          const packageModules = path.join(harnessPackageDir, 'codemode-modules');
-          const moduleRegistry = new ModuleRegistry({
-            ...(typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? { workspaceRoot: ctx.cwd, cwd: ctx.cwd } : {}),
-            agentDir: agentModules,
-            packageDir: packageModules,
-          });
-          moduleRegistry.registerDirectory(packageModules, 'package', reservedNames);
-          moduleRegistry.registerDirectory(agentModules, 'agent', new Set([...reservedNames, ...moduleRegistry.list().map((module) => module.id)]));
-          const script = moduleSpecifiers.length === 0
-            ? parsed.code
-            : injectModuleRuntime(parsed.code, moduleRegistry.prepareMany(moduleSpecifiers));
-          const discoveryCatalog = {
-            tools: tools.map((tool) => ({
-              name: tool.name,
-              description: tool.description,
-              inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
-              outputSchema: (tool.outputSchema ?? { type: 'string' }) as unknown as CodemodeJsonSchema,
-              ...(pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace === undefined ? {} : {
-                namespace: pi.getAllTools().find((entry) => entry.name === tool.name)!.namespace!.name,
-              }),
-            })),
-            namespaces: [...new Map(tools.flatMap((tool) => {
-              const namespace = pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace;
-              return namespace === undefined ? [] : [[namespace.name, namespace] as const];
-            })).values()],
-          };
-          const calls: { id: string; name: string; args: string; status: 'running' | CodemodeNestedCallStatus; durationMs?: number; error?: string }[] = [];
-          const publish = () => onUpdate?.({ content: [], details: { calls: calls.map((call) => ({ ...call })) } });
-          let usage: Usage | undefined;
-          const addUsage = (next: Usage | undefined) => {
-            if (!next) return;
-            usage = combineModelUsage(usage, next);
-          };
-          const deadline = parsed.options.timeoutMs === undefined ? Infinity : started + parsed.options.timeoutMs;
-          let reservation: (() => void) | undefined = await reserveWorker(signal, Math.min(deadline, started + 60000));
-          let sandbox: CodemodeSandbox | undefined;
+        }
+
+        const needsWorkspaceCwd = moduleSpecifiers.some((specifier) => specifier.startsWith('.'));
+        if (needsWorkspaceCwd && (typeof ctx.cwd !== 'string' || ctx.cwd.length === 0)) {
+          throw new Error('Codemode workspace modules require a session cwd.');
+        }
+
+        const agentModules = path.join(getAgentDir(), 'codemode-modules');
+        const packageModules = path.join(harnessPackageDir, 'codemode-modules');
+        const moduleRegistry = new ModuleRegistry({
+          ...(typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? { workspaceRoot: ctx.cwd, cwd: ctx.cwd } : {}),
+          agentDir: agentModules,
+          packageDir: packageModules,
+        });
+        moduleRegistry.registerDirectory(packageModules, 'package', coreBlocked, { onConflict: 'skip' });
+        const agentBlocked = new Set<string>(coreBlocked);
+        for (const mod of moduleRegistry.list()) {
+          agentBlocked.add(mod.id);
+          for (const key of resourceNameKeys(mod.id)) agentBlocked.add(key);
+        }
+        moduleRegistry.registerDirectory(agentModules, 'agent', agentBlocked, { onConflict: 'skip' });
+
+        const script = moduleSpecifiers.length === 0
+          ? parsed.code
+          : injectModuleRuntime(parsed.code, moduleRegistry.prepareMany(moduleSpecifiers));
+
+        const initialPending = pi.getPendingNamespaces?.() ?? [];
+        const settledPendingNames = new Set<string>();
+        const buildSnapshot = () => buildUnifiedCatalog({
+          allRegistered: pi.getAllTools(),
+          ctxTools: ctx.tools,
+          active: new Set(pi.getActiveTools()),
+          admits: permitsFor(ctx),
+          pendingAllowed: pendingAllowedFor(ctx),
+          pendingToolAllowed: pendingToolAllowedFor(ctx),
+          ledger: mcpSurfaceLedger(pi),
+          codemodeMode,
+          modules: moduleRegistry.list(),
+          pendingList: initialPending,
+          settledPendingNames,
+        });
+
+        let snapshot = buildSnapshot();
+        const permittedPending = snapshot.permittedPending;
+        const permittedPendingNames = permittedPending.map((p) => p.namespace.name);
+        const pendingOutcomes = new Map<string, { readonly ok: true } | { readonly ok: false; readonly reason: string }>();
+        for (const entry of permittedPending) {
+          entry.ready.then(
+            () => {
+              settledPendingNames.add(entry.namespace.name);
+              pendingOutcomes.set(entry.namespace.name, { ok: true });
+            },
+            (error) => {
+              settledPendingNames.add(entry.namespace.name);
+              pendingOutcomes.set(entry.namespace.name, {
+                ok: false,
+                reason: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+        }
+        let builtAtSettled = pendingOutcomes.size;
+        const currentSnapshot = (): UnifiedCatalogSnapshot => {
+          if (builtAtSettled !== pendingOutcomes.size) {
+            snapshot = buildSnapshot();
+            builtAtSettled = pendingOutcomes.size;
+          }
+          return snapshot;
+        };
+
+        const calls: { id: string; name: string; args: string; status: 'running' | CodemodeNestedCallStatus; durationMs?: number; error?: string }[] = [];
+        const publish = () => onUpdate?.({
+          content: [],
+          details: { calls: calls.map((call): CodemodeProgressCall => ({ ...call })) },
+        });
+        let usage: Usage | undefined;
+        const addUsage = (next: Usage | undefined) => {
+          if (!next) return;
+          usage = combineModelUsage(usage, next);
+        };
+        const deadline = parsed.options.timeoutMs === undefined ? Infinity : started + parsed.options.timeoutMs;
+
+        const runNestedToolCall = async (
+          row: (typeof calls)[number],
+          tool: AgentTool,
+          args: unknown,
+          nestedSignal: AbortSignal,
+          callStartedAt: number,
+        ): Promise<unknown> => {
+          if (generation !== expectedGeneration || execController.signal.aborted) {
+            throw new DOMException('Codemode execution was invalidated.', 'AbortError');
+          }
+          row.name = tool.name;
           try {
-            sandbox = new CodemodeSandbox({
-              timeoutMs: Math.max(1, deadline - performance.now()),
-              memoryLimitBytes: config.codemode.memoryLimitBytes,
-              acquireWorker: () => {
-                if (!reservation) throw new Error('Codemode worker reservation was already consumed.');
-                const release = reservation; reservation = undefined; return release;
+            const outcome = await ctx.executeTool(tool.name, args, { signal: nestedSignal });
+            row.id = outcome.toolCall.id;
+            row.status = outcome.isError ? 'error' : 'ok';
+            if (tool.outputSchema && outcome.result.structuredContent !== undefined) return outcome.result.structuredContent;
+            const text = textOf(outcome.result);
+            if (outcome.isError) throw new Error(text || `Tool ${tool.name} failed.`);
+            return text;
+          } catch (error) {
+            row.status = nestedSignal.aborted || execController.signal.aborted ? 'cancelled' : 'error';
+            row.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+            throw error;
+          } finally {
+            row.durationMs = performance.now() - callStartedAt;
+            publish();
+          }
+        };
+
+        const pendingUnavailableMessage = (name: string, entry: PendingNamespace): string => {
+          const nsName = entry.namespace.name;
+          const outcome = pendingOutcomes.get(nsName);
+          if (outcome === undefined) {
+            return `Tool "${name}" is not available: ${nsName} is still connecting after a minute`;
+          }
+          if (!outcome.ok) {
+            return `Tool "${name}" is not available: ${nsName} failed to connect: ${outcome.reason}`;
+          }
+          const members = ctx.tools.filter((t) => t.name.startsWith(`${nsName}__`)).map((t) => t.name);
+          if (members.length === 0) return `Tool "${name}" is not available: ${nsName} has no tools`;
+          const listed = members.slice(0, MISSING_TOOL_LIST).join(', ') + (members.length > MISSING_TOOL_LIST ? ', ...' : '');
+          return `Tool "${name}" is not available: ${nsName} has no such tool. Its tools: ${listed}`;
+        };
+
+        let reservation: (() => void) | undefined = await reserveWorker(
+          signal,
+          generationController.signal,
+          Math.min(deadline, started + 60_000),
+        );
+        if (signal?.aborted) onCallerAbort();
+        else if (signal) {
+          signal.addEventListener('abort', onCallerAbort, { once: true });
+          callerListenerAttached = true;
+        }
+        if (generation !== expectedGeneration) onGenAbort();
+        let sandbox: CodemodeSandbox | undefined;
+        activeCodemodeCalls.add(toolCallId);
+        try {
+          sandbox = new CodemodeSandbox({
+            timeoutMs: Math.max(1, deadline - performance.now()),
+            memoryLimitBytes: config.codemode.memoryLimitBytes,
+            acquireWorker: () => {
+              if (!reservation) throw new Error('Codemode worker reservation was already consumed.');
+              const release = reservation;
+              reservation = undefined;
+              return release;
+            },
+            tools: tools.map((tool) => ({
+              ...declaration(tool),
+              description: summaries.get(tool.name) ?? '',
+              async execute(args, { signal: nestedSignal }) {
+                const callStartedAt = performance.now();
+                const row: (typeof calls)[number] = {
+                  id: `${toolCallId}/?`,
+                  name: tool.name,
+                  args: (JSON.stringify(args) ?? 'undefined').slice(0, 200),
+                  status: 'running',
+                };
+                calls.push(row);
+                publish();
+                return runNestedToolCall(row, tool, args, nestedSignal, callStartedAt);
               },
-              tools: tools.map((tool) => ({
-                ...declaration(tool),
-                description: summaries.get(tool.name) ?? '',
-                async execute(args, { signal: nestedSignal }) {
-                  const row = { id: `${toolCallId}/?`, name: tool.name, args: (JSON.stringify(args) ?? 'undefined').slice(0, 200), status: 'running' } as (typeof calls)[number];
-                  calls.push(row); publish();
-                  const start = performance.now();
-                  try {
-                    const outcome = await ctx.executeTool(tool.name, args, { signal: nestedSignal });
-                    row.id = outcome.toolCall.id;
-                    row.status = outcome.isError ? 'error' : 'ok';
-                    if (tool.outputSchema && outcome.result.structuredContent !== undefined) return outcome.result.structuredContent;
-                    const text = textOf(outcome.result);
-                    if (outcome.isError) throw new Error(text || `Tool ${tool.name} failed.`);
-                    return text;
-                  } catch (error) {
-                    row.status = nestedSignal.aborted ? 'cancelled' : 'error';
-                    row.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-                    throw error;
-                  } finally { row.durationMs = performance.now() - start; publish(); }
-                },
-              })),
-              globals: [
-                { name: 'api', spread: true, execute(value) {
+            })),
+            globals: [
+              {
+                name: 'api',
+                spread: true,
+                async execute(value, { signal: callSignal }) {
                   const args = argsOf(value);
-                  const modules = moduleRegistry.list();
-                  const moduleText = (module: (typeof modules)[number]): string =>
-                    `// module (${module.kind})\nimportModule(${JSON.stringify(module.id)})`;
-                  const moduleMatches = (query: string): readonly (typeof modules)[number][] => {
+                  const pendingNames = namedNamespaces(currentSnapshot().discoveryCatalog, 'api', args)
+                    .filter((ns) => ns.pending === true)
+                    .map((ns) => ns.name);
+                  const entries = permittedPending.filter((p) => pendingNames.includes(p.namespace.name));
+                  await waitForPendingEntries(entries, callSignal, execController.signal, deadline);
+                  if (generation !== expectedGeneration || execController.signal.aborted) {
+                    throw new DOMException('Codemode execution was invalidated.', 'AbortError');
+                  }
+                  const snap = currentSnapshot();
+                  const modules = snap.modules;
+                  const moduleText = (mod: ModuleDescriptor): string =>
+                    `// module (${mod.kind})${mod.description ? ` — ${mod.description}` : ''}\nimportModule(${JSON.stringify(mod.id)})`;
+                  const moduleMatches = (query: string): readonly ModuleDescriptor[] => {
                     const normalized = query.toLocaleLowerCase();
-                    return modules.filter((module) => module.id.toLocaleLowerCase().includes(normalized)
-                      || module.kind.toLocaleLowerCase().includes(normalized));
+                    return modules.filter((mod) =>
+                      mod.id.toLocaleLowerCase().includes(normalized)
+                      || mod.kind.toLocaleLowerCase().includes(normalized)
+                      || (mod.description?.toLocaleLowerCase().includes(normalized) ?? false),
+                    );
                   };
                   const results = args.map((argument) => {
                     if (typeof argument === 'string') {
-                      const module = modules.find((entry) => entry.id === argument);
-                      return module === undefined ? discover(discoveryCatalog, 'api', [argument]) : moduleText(module);
+                      const claimed = lookupClaimed(snap.claimed, argument);
+                      if (claimed?.kind === 'module') return moduleText(claimed.module);
+                      return discover(snap.discoveryCatalog, 'api', [argument]);
                     }
                     const query = argument !== null && typeof argument === 'object'
-                      ? (argument as { query?: unknown }).query : undefined;
+                      ? (argument as { query?: unknown }).query
+                      : undefined;
                     if (typeof query === 'string') {
                       const matches = moduleMatches(query);
-                      const discovered = discover(discoveryCatalog, 'api', [argument]);
+                      const discovered = discover(snap.discoveryCatalog, 'api', [argument]);
                       if (matches.length === 0) return discovered;
                       const moduleResult = `// module matches for ${JSON.stringify(query)}\n${matches.map(moduleText).join('\n')}`;
                       const discoveredText = String(discovered);
                       return /nothing matches/.test(discoveredText) ? moduleResult : `${discoveredText}\n\n${moduleResult}`;
                     }
-                    return discover(discoveryCatalog, 'api', [argument]);
+                    return discover(snap.discoveryCatalog, 'api', [argument]);
                   });
                   return results.join('\n\n');
-                } },
-                { name: 'describeTool', spread: true, execute(value) {
-                  const name = String(argsOf(value)[0]);
-                  const tool = tools.find((entry) => entry.name === name || toCodemodeIdentifier(entry.name) === name);
-                  return tool ? declarations.get(tool.name) : undefined;
-                } },
-                // Names and namespace metadata only; member schemas stay in describeTool.
-                { name: 'describeNamespace', spread: true, execute(value) {
-                  const name = String(argsOf(value)[0]);
-                  const members = tools.filter((tool) => {
-                    const ns = pi.getAllTools().find((entry) => entry.name === tool.name)?.namespace;
-                    return ns && [ns.name, ...(ns.aliases ?? [])].some((alias) => alias === name || toCodemodeIdentifier(alias) === toCodemodeIdentifier(name));
-                  });
-                  if (!members.length) return undefined;
-                  const ns = pi.getAllTools().find((entry) => entry.name === members[0]!.name)?.namespace;
-                  return { ...ns, tools: members.map((tool) => tool.name) };
-                } },
-                { name: 'describe', spread: true, execute(value) {
-                  const name = String(argsOf(value)[0]);
-                  const tool = tools.find((entry) => entry.name === name || toCodemodeIdentifier(entry.name) === name);
-                  if (tool) return { kind: 'tool', name: tool.name, declaration: declarations.get(tool.name) };
-                  const members = tools.filter((entry) => {
-                    const ns = pi.getAllTools().find((candidate) => candidate.name === entry.name)?.namespace;
-                    return ns && [ns.name, ...(ns.aliases ?? [])].some((alias) => alias === name || toCodemodeIdentifier(alias) === toCodemodeIdentifier(name));
-                  });
-                  if (members.length) {
-                    const namespace = pi.getAllTools().find((entry) => entry.name === members[0]!.name)?.namespace;
-                    return { kind: 'namespace', name: namespace?.name ?? name, namespace, tools: members.map((entry) => entry.name) };
+                },
+              },
+              {
+                name: 'describe',
+                spread: true,
+                async execute(value, { signal: callSignal }) {
+                  const rawName = argsOf(value)[0];
+                  if (typeof rawName !== 'string' || rawName.trim() === '') return undefined;
+                  const pendingNames = matchingPendingNames(currentSnapshot().discoveryCatalog, rawName);
+                  const entries = permittedPending.filter((p) => pendingNames.includes(p.namespace.name));
+                  await waitForPendingEntries(entries, callSignal, execController.signal, deadline);
+                  if (generation !== expectedGeneration || execController.signal.aborted) {
+                    throw new DOMException('Codemode execution was invalidated.', 'AbortError');
                   }
-                  const module = moduleRegistry.list().find((entry) => entry.id === name);
-                  return module ? { kind: 'module', name: module.id, sourceKind: module.kind } : undefined;
-                } },
-                { name: 'sleep', spread: true, async execute(value, { signal: sleepSignal }) {
+                  const entry = lookupClaimed(currentSnapshot().claimed, rawName);
+                  if (!entry) return undefined;
+                  switch (entry.kind) {
+                    case 'tool':
+                      return { kind: 'tool', name: entry.tool.name, declaration: entry.declaration };
+                    case 'namespace':
+                      return { kind: 'namespace', name: entry.namespace.name, namespace: entry.namespace, tools: [...entry.tools] };
+                    case 'module':
+                      return {
+                        kind: 'module',
+                        name: entry.module.id,
+                        sourceKind: entry.module.kind,
+                        ...(entry.module.description ? { description: entry.module.description } : {}),
+                      };
+                  }
+                },
+              },
+              {
+                name: 'sleep',
+                spread: true,
+                async execute(value, { signal: sleepSignal }) {
                   const [ms] = argsOf(value);
-                  await sleepForCodemode(ms, sleepSignal, deadline);
+                  await sleepForCodemode(ms, sleepSignal, execController.signal, deadline);
                   return undefined;
-                } },
-                ...modelGlobals(ctx, addUsage),
-              ],
-            });
-            const result = await sandbox.execute(script, { ...(signal ? { signal } : {}), store: readStore(ctx) });
-            if (result.ok && (Object.keys(result.storeWrites.set).length || result.storeWrites.delete.length)) pi.appendEntry(STORE, result.storeWrites);
-            const output = result.output.filter((item) => item.type === 'text').map((item) => item.text);
-            if (result.ok && result.value !== undefined) output.push(typeof result.value === 'string' ? result.value : JSON.stringify(result.value));
-            if (!result.ok) output.push(`Script error: ${result.error.message}`);
-            let text = output.join('\n');
-            // Keep the historical four-bytes-per-token estimate, but apply it as a
-            // UTF-8 byte budget together with Pi's line budget.
-            const maxOutputTokens = parsed.options.maxOutputTokens ?? config.codemode.defaultMaxOutputTokens;
-            const maxBytes = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, maxOutputTokens * 4));
-            const clipped = clipText(text, { maxLines: DEFAULT_MAX_LINES, maxBytes }, 'head-tail');
-            let fullOutputPath: string | undefined;
-            if (clipped.truncated) {
-              fullOutputPath = path.join(await mkdtemp(path.join(tmpdir(), 'pi-codemode-')), 'output.txt');
-              await writeFile(fullOutputPath, text, { mode: 0o600 });
-              text = `${clipped.text}\n\n[Full output: ${fullOutputPath}]`;
-            }
-            return {
-              content: [
-                { type: 'text' as const, text: `Script ${result.ok ? 'completed' : 'failed'}\nWall time ${((performance.now() - started) / 1000).toFixed(3)} seconds\nOutput:\n${text}` },
-                ...result.output.filter((item) => item.type === 'image').map(({ type, data, mimeType }) => ({ type, data, mimeType })),
-              ],
-              details: {
-                calls: calls.map((call): CodemodeNestedCallDetail => ({
-                  id: call.id,
-                  name: call.name,
-                  args: call.args,
-                  status: call.status === 'running' ? 'cancelled' : call.status,
-                  ...(call.durationMs === undefined ? {} : { durationMs: call.durationMs }),
-                  ...(call.error === undefined ? {} : { error: call.error }),
-                })),
-                ok: result.ok,
-                durationMs: Math.max(0, Math.round(performance.now() - started)),
-                truncated: clipped.truncated,
-                ...(fullOutputPath ? { fullOutputPath } : {}),
-                ...(!result.ok
-                  ? { error: { kind: result.error.kind, ...(result.error.name ? { name: result.error.name } : {}) } }
-                  : {}),
-              } satisfies CodemodeToolDetails,
-              // The published result takes its own fixed-shape snapshot: a model
-              // call that settles after the script cannot keep adding into it.
-              ...(usage ? { usage } : {}),
-              ...(result.ok ? {} : { isError: true }),
-            };
-          } finally {
-            try { await sandbox?.close(); } finally { reservation?.(); }
+                },
+              },
+              ...modelGlobals(ctx, addUsage),
+            ],
+          });
+
+          const result = await sandbox.execute(script, {
+            signal: execController.signal,
+            store: readStore(ctx),
+            pendingNamespaces: permittedPendingNames,
+            executePending: async (name, args, { signal: callSignal }) => {
+              const pendingName = pendingNamespaceOf(name, permittedPendingNames);
+              const entry = pendingName === undefined
+                ? undefined
+                : permittedPending.find((candidate) => candidate.namespace.name === pendingName);
+              const callStartedAt = performance.now();
+              const row: (typeof calls)[number] = {
+                id: `${toolCallId}/?`,
+                name,
+                args: (JSON.stringify(args) ?? 'undefined').slice(0, 200),
+                status: 'running',
+              };
+              calls.push(row);
+              publish();
+              let tool: AgentTool | undefined;
+              try {
+                if (entry === undefined) throw new Error(`Tool "${name}" is not available.`);
+                await waitForPendingEntries([entry], callSignal, execController.signal, deadline);
+                if (generation !== expectedGeneration || execController.signal.aborted) {
+                  throw new DOMException('Codemode execution was invalidated.', 'AbortError');
+                }
+                const candidates = ctx.tools.filter((candidate) => candidate.name.startsWith(`${entry.namespace.name}__`));
+                tool = findToolNamed(candidates, name);
+                if (!tool) throw new Error(pendingUnavailableMessage(name, entry));
+                const reg = pi.getAllTools().find((candidate) => candidate.name === tool!.name);
+                const surface = resolveEffectiveToolSurface(
+                  reg ?? { name: tool.name, exposure: 'direct' },
+                  { ledger: mcpSurfaceLedger(pi), codemodeActive: true, codemodeMode },
+                );
+                const server = mcpServerNameOf(tool.name, reg?.namespace);
+                const admitted = permitsFor(ctx)(tool.name)
+                  || (tool.name.startsWith('mcp__') && pendingToolAllowedFor(ctx)(tool.name, server));
+                if (!admitted || !surface.codemode) {
+                  throw new Error(`Tool "${tool.name}" is not available in this session.`);
+                }
+              } catch (error) {
+                row.durationMs = performance.now() - callStartedAt;
+                row.status = callSignal.aborted || execController.signal.aborted ? 'cancelled' : 'error';
+                row.error = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+                publish();
+                throw error;
+              }
+              return runNestedToolCall(row, tool, args, callSignal, callStartedAt);
+            },
+          });
+
+          if (
+            result.ok
+            && generation === expectedGeneration
+            && !execController.signal.aborted
+            && (Object.keys(result.storeWrites.set).length > 0 || result.storeWrites.delete.length > 0)
+          ) {
+            pi.appendEntry(STORE, result.storeWrites);
           }
-        },
-      });
+
+          const output = result.output.filter((item) => item.type === 'text').map((item) => item.text);
+          if (result.ok && result.value !== undefined) {
+            output.push(typeof result.value === 'string' ? result.value : JSON.stringify(result.value));
+          }
+          if (!result.ok) output.push(`Script error: ${result.error.message}`);
+          let text = output.join('\n');
+          const maxOutputTokens = parsed.options.maxOutputTokens ?? config.codemode.defaultMaxOutputTokens;
+          const maxBytes = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, maxOutputTokens * 4));
+          const clipped = clipText(text, { maxLines: DEFAULT_MAX_LINES, maxBytes }, 'head-tail');
+          let fullOutputPath: string | undefined;
+          if (clipped.truncated) {
+            fullOutputPath = path.join(await mkdtemp(path.join(tmpdir(), 'pi-codemode-')), 'output.txt');
+            await writeFile(fullOutputPath, text, { mode: 0o600 });
+            text = `${clipped.text}\n\n[Full output: ${fullOutputPath}]`;
+          }
+
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Script ${result.ok ? 'completed' : 'failed'}\nWall time ${((performance.now() - started) / 1000).toFixed(3)} seconds\nOutput:\n${text}`,
+              },
+              ...result.output.filter((item) => item.type === 'image').map(({ type, data, mimeType }) => ({ type, data, mimeType })),
+            ],
+            details: {
+              calls: calls.map((call): CodemodeNestedCallDetail => ({
+                id: call.id,
+                name: call.name,
+                args: call.args,
+                status: call.status === 'running' ? 'cancelled' : call.status,
+                ...(call.durationMs === undefined ? {} : { durationMs: call.durationMs }),
+                ...(call.error === undefined ? {} : { error: call.error }),
+              })),
+              ok: result.ok,
+              durationMs: Math.max(0, Math.round(performance.now() - started)),
+              truncated: clipped.truncated,
+              ...(fullOutputPath ? { fullOutputPath } : {}),
+              ...(!result.ok
+                ? { error: { kind: result.error.kind, ...(result.error.name ? { name: result.error.name } : {}) } }
+                : {}),
+            } satisfies CodemodeToolDetails,
+            ...(usage ? { usage } : {}),
+            ...(result.ok ? {} : { isError: true }),
+          };
+        } finally {
+          activeCodemodeCalls.delete(toolCallId);
+          try { await sandbox?.close(); } finally { reservation?.(); }
+        }
+      } finally {
+        if (callerListenerAttached) signal?.removeEventListener('abort', onCallerAbort);
+        generationController.signal.removeEventListener('abort', onGenAbort);
+        generationAbortControllers.delete(generationController);
+      }
     },
   });
+
   pi.on('before_agent_start', (event, ctx) => {
     currentContext = ctx;
     preserveCustomPrompt = event.systemPromptOptions.customPrompt !== undefined
       || event.systemPromptOptions.forceSystemPrompt !== undefined;
-    const branch = branchOf();
-    const config = configFor(ctx);
-    const catalog = pi.getAllTools().map((tool) => ({
-      name: tool.name, exposure: tool.exposure ?? 'direct', namespace: tool.namespace,
-    }));
-    const view = createToolAccessView(pi, branch, catalog);
-    const plan = planNoSchema({ host: pi, branch, refs: config.capability.lazySchemas,
-      selection: { mode: view.schemaMode }, tools: catalog });
-    const active = new Set(pi.getActiveTools());
-    const lazy = new Set([...plan.withheld].filter((name) => active.has(name)));
-    if (lazy.size === 0) return;
-    // The native Pi 1.10 handler writes this section after this extension's
-    // handler. Intercept that assignment so the SDK-owned catalog remains the
-    // source of truth while lazy schemas are projected out of the declaration
-    // block. This also preserves pending and namespace formatting from Pi.
-    const sections = event.systemPromptOptions.sections as Record<string, string | undefined>;
-    let value = sections.codemode;
-    Object.defineProperty(sections, 'codemode', {
-      configurable: true,
-      enumerable: true,
-      get: () => value,
-      set: (next: string | undefined) => {
-        value = typeof next === 'string' ? withoutWithheldDeclarations(next, lazy,
-          new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []]))) : next;
-      },
-    });
-    if (value !== undefined) value = withoutWithheldDeclarations(value, lazy,
-      new Map(pi.getAllTools().map((tool) => [tool.name, tool.promptGuidelines ?? []])));
-  });
-  pi.on('context_with_system', (event, ctx) => {
-    currentContext = ctx;
     if (preserveCustomPrompt) return;
-    const branch = branchOf();
-    const config = configFor(ctx);
-    const catalog = pi.getAllTools().map((tool) => ({
-      name: tool.name, exposure: tool.exposure ?? 'direct', namespace: tool.namespace,
-    }));
-    const view = createToolAccessView(pi, branch, catalog);
-    const plan = planNoSchema({ host: pi, branch, refs: config.capability.lazySchemas,
-      selection: { mode: view.schemaMode }, tools: catalog });
+
+    const sections = (event.systemPromptOptions.sections ??= {}) as Record<string, string | undefined>;
     const active = new Set(pi.getActiveTools());
-    if (!active.has('codemode')) return;
-    const lazy = new Set([...plan.withheld].filter((name) => active.has(name)));
-    const hasCodemodeSection = event.messages.some((message) =>
-      message.role === 'system' && 'sections' in message && typeof message.sections?.codemode === 'string');
-    if (!hasCodemodeSection) return;
-    const admits = permitsDeclarationFor();
-    const hasActiveDirectTool = [...active].some((name) => name !== 'codemode'
-      && (pi.getAllTools().find((tool) => tool.name === name)?.exposure ?? 'direct') === 'direct'
-      && admits(name));
-    if (lazy.size === 0 && !hasActiveDirectTool) return;
-    const section = scopedCodemodeSection(pi, pi.getAllTools(), admits, active,
-      effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode) ?? 'on', lazy,
-      (name) => pi.getAllTools().find((tool) => tool.name === name)?.exposure ?? 'direct',
-      (name) => pi.getAllTools().find((tool) => tool.name === name)?.namespace,
-      (name) => pi.getAllTools().find((tool) => tool.name === name)?.promptGuidelines ?? [],
-      currentContext === undefined ? () => false : pendingAllowedFor(currentContext));
-    if (section === undefined) return;
-    const messages = event.messages.map((message) => {
-      if (message.role !== 'system' || !('sections' in message) || !message.sections) return message;
-      return { ...message, sections: { ...message.sections, codemode: section } };
-    });
-    return { messages };
-  });
-  // An active codemode/deferred tool can still have a direct declaration.
-  // Reuse the native loadout's actual mask, not the global mode setting. While
-  // lazy schemas are active a matched group is withheld from the declaration
-  // even before the next loadout is prepared, so its interface comes only from
-  // Codemode's describeTool; model-only members are excluded because they cannot
-  // be called from a script and hiding them would strand their entry.
-  return () => {
-    const active = pi.getActiveTools();
-    const codemodeActive = active.includes('codemode');
-    const cfg = currentContext ? configFor(currentContext) : DEFAULT_HARNESS_CONFIG;
+    if (!active.has('codemode')) {
+      delete sections['codemode'];
+      return;
+    }
+
     const branch = branchOf();
-    const catalog = pi.getAllTools();
-    const view = createToolAccessView(pi, branch, catalog);
-    const plan = planNoSchema({ host: pi, branch, refs: cfg.capability.lazySchemas,
-      selection: { mode: view.schemaMode }, tools: catalog });
-    const lazy = new Set(active.filter((name) => plan.withheld.has(name)));
-    const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode) ?? 'on';
-    return new Set(active.filter((name) => {
-      const registered = pi.getAllTools().find((tool) => tool.name === name);
-      const hiddenByOnlyMode = registered !== undefined && codemodeActive && mode === 'only' && registered.exposure === 'direct';
-      return !hiddenByOnlyMode && (!codemodeActive || !hiddenDeclarations.has(name)) && !lazy.has(name);
+    const allTools = pi.getAllTools();
+    const catalog = allTools.map((tool) => ({
+      name: tool.name,
+      exposure: tool.exposure ?? 'direct',
+      namespace: tool.namespace,
     }));
+    const lazy = computeWithheld(branch, active, catalog);
+    const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
+    const ledger = mcpSurfaceLedger(pi);
+    const section = scopedCodemodeSection(
+      pi,
+      permitsDeclarationFor(),
+      active,
+      mode,
+      lazy,
+      ledger,
+      pendingAllowedFor(ctx),
+    );
+    if (section === undefined) {
+      delete sections['codemode'];
+    } else {
+      sections['codemode'] = section;
+    }
+  });
+
+  return {
+    declaredTools: () => {
+      const active = pi.getActiveTools();
+      const activeSet = new Set(active);
+      const codemodeActive = activeSet.has('codemode');
+      const branch = branchOf();
+      const catalog = pi.getAllTools();
+      const lazy = computeWithheld(branch, activeSet, catalog);
+      const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
+      const ledger = mcpSurfaceLedger(pi);
+      const byName = new Map(catalog.map((tool) => [tool.name, tool]));
+      return new Set(active.filter((name) => {
+        if (lazy.has(name)) return false;
+        const registered = byName.get(name);
+        if (registered === undefined) {
+          return !codemodeActive || !hiddenDeclarations.has(name);
+        }
+        const surface = resolveEffectiveToolSurface(registered, {
+          ledger,
+          codemodeActive,
+          codemodeMode: mode,
+          schemaWithheld: lazy.has(name),
+        });
+        return surface.direct && (!codemodeActive || !hiddenDeclarations.has(name));
+      }));
+    },
+    isActiveCodemodeCall: (toolCallId: string | undefined): boolean =>
+      toolCallId !== undefined && activeCodemodeCalls.has(toolCallId),
   };
 }

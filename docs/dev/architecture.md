@@ -154,7 +154,7 @@ Capability 通过共享执行句柄创建内部 SDK 会话，不要求公开 Sub
 
 Capability 的内部端口提供本会话的工具快照、显式激活和后台检索。显式工具和后台检索共用检索、发布前权限复核和先记录再激活的流程。后台检索绑定分支代次；树导航、Fork、会话切换或关闭撤销发布权，当前轮结束不撤销。同一 Capability 实例只接受一个后台检索；显式 `capability` 调用取消在途后台检索。取消后的后台槽等内部会话清理完成才释放。完成结果只提交新增 ref，提交不主动启动 Main 轮次。
 
-Capability 与 Subagent 共用 `provider-session.ts` 的能力判断。Responses、Anthropic 与 Chat Completions 的工具和消息编码使用 Pi 原生 provider；Chat Completions 只有在两个明确的 compat 位开启时采用新增工具协议，同名 schema 替换仍可能重建前缀。详情见[Provider 传输行为](provider-transports.md)。Capability 沿用捕获的 thinking level。检索会话保留非 manual 的继承声明，由 tool-call hook 和无父执行句柄的占位工具阻止执行；同时按 `capability.lazySchemas` 将命中组的声明一并排除，避免内部检索重发大型 schema。生效 Codemode 模式由 `capability/codemode-mode.ts` 读取分支上的预设覆盖（回退到 Pi 设置），只改变声明投影，不改变启用集合或授权。Main 与普通 Subagent 在成功压缩后淘汰本窗口未使用的发现成员，重建工具 checkpoint，并在当前请求的指引快照中提供本次淘汰通知；内部检索与 `/btw` 不独立执行淘汰。
+Capability 与 Subagent 共用 `provider-session.ts` 的能力判断。Responses、Anthropic 与 Chat Completions 的工具和消息编码使用 Pi 原生 provider；Chat Completions 只有在两个明确的 compat 位开启时采用新增工具协议，同名 schema 替换仍可能重建前缀。详情见[Provider 传输行为](provider-transports.md)。Capability 沿用捕获的 thinking level。检索会话保留非 manual 的继承声明，由 tool-call hook 和无父执行句柄的占位工具阻止执行；同时按 `capability.lazySchemas` 将命中组的声明一并排除，避免内部检索重发大型 schema。生效 Codemode 模式由 `capability/codemode-mode.ts` 读取分支上的预设覆盖（回退到 Pi 设置），并在 Codemode 激活且模式为 `only` 时将纳入投影的普通 `direct`/`both` 工具收紧为 `codemode-only`（同时隐藏其独立声明并在顶层调用边界拒绝直接调用），不改变启用集合、基础黑名单或 `direct-only` 工具权限。Main 与普通 Subagent 在成功压缩后淘汰本窗口未使用的发现成员，重建工具 checkpoint，并在当前请求的指引快照中提供本次淘汰通知；内部检索与 `/btw` 不独立执行淘汰。
 
 Inherited 与检索会话保留独立本地 Session ID，Responses 请求仅替换原生默认 `prompt_cache_key` 为继承标识；既有自定义 key 与最终 payload hook 优先。`harness-cache-identity` 原生 custom 条目保存分支缓存标识，支持嵌套继承、恢复和续跑。Fresh 默认沿用自己的标识。观察器仅将有效非空字符串 key 写入 lineage；请求暂时使用 `cacheRetention: none` 或最终 payload 缺少 key 不改变继承身份。仅显式记录或安装 `key: null` 才持续禁用，最终 payload hook 仍可覆盖当前请求。Main 通过共享 ModelRuntime 桥观察本会话所有 provider payload hooks 完成后的最终 key，并写入当前分支；会话导航、关闭与已中止请求的围栏阻止晚到写入。观察范围限定于所属会话，摘要和其他会话不计入 Main 请求。
 
@@ -174,7 +174,11 @@ Inherited 与检索会话保留独立本地 Session ID，Responses 请求仅替�
 
 Harness 用 `result-rendering.ts` 为没有专用结果渲染器的工具提供统一折叠，包括 Capability、Subagent 控制工具和动态 MCP 工具；已有专用渲染器保持不变。折叠按 10 个终端视觉行计数，不让单行长 JSON 绕过限制；通过原生展开键查看全部已交付内容。全屏模式下，工具结果复用 SDK 的左键切换，Subagent 的 `agent-delivery` 通知通过 `MouseRegion` 支持同样的展开／收起。通知按消息保存显示状态，重绘不重置，展开键切换时以全局状态为准；滚轮和拖动继续交给原生界面。标题保留发送者、状态和轮次。GUI 只展示模型可见的 `content`，不展示完整 `details`；渲染不改写模型输入或历史记录。接口已由原生声明或当前启用的 Codemode 查询入口提供时，模型正文只返回资源引用、名称、数量和接口入口，不重复整组参数；两种入口都不存在时保留调用所需接口。是否已声明依据原生 Codemode `prepareLoadout` 返回的逐工具隐藏列表判断，不按全局 `codemode.mode` 推断。再次选中已激活工具时，正文省略重复接口。部分交付通过有界的 `partialReason` 说明原因，完整诊断保留在 details 中。
 
-Codemode 的 `ALL_TOOLS` 只包含名称和短描述。`describeTool` 按需返回完整参数和指导，`describeNamespace` 返回 namespace 元数据与成员名。目录查询不等待 MCP 就绪；实际嵌套调用继续经过原生 `tool_call` 管线，由原生后端等待对应服务器。沙箱在执行开始时固定工具集合，期间新启用的工具从下一次 Codemode 调用使用。
+Codemode 由 Harness 独立宿主（`src/capability/codemode.ts`、`src/capability/codemode-renderer.ts`、`src/capability/tool-surface.ts`）直接注册并维护 `sections.codemode`、调用面准入与公开 TUI 渲染，复用 `@earendil-works/pi-codemode` 的沙盒、解析与声明渲染纯函数，不再包装 Pi 原生 `createCodemodeExtension()`。`installCapabilityMcp` 在 Pi 擦除 MCP `exposure: "codemode"` 前经共享事件总线保存原始配置 ledger 与确定性服务器顺序。
+
+Codemode 沙箱仅注入当前准入且 `surface.codemode === true` 的工具。`ALL_TOOLS` 只包含名称和短描述；统一发现入口 `api(...)` 与 `describe(name)` 只查询当前准入的工具、namespace、过滤后的 pending namespace 与已注册预置模块，并按固定优先级（Harness 核心工具 → 包内预置模块 → `agentDir/codemode-modules` → extension 工具／namespace → 按配置顺序排列的 MCP namespace／工具）拒绝低优先级重名冲突，不覆盖也不自动改名。命中已准入 pending namespace 的命名查询与命名调用在当前取消信号、deadline 和代次围栏内等待就绪；未准入 pending namespace 不可见也不可达。
+
+受控模块加载（`src/capability/module-loader.ts`、`src/capability/module-runtime.ts`）在进入沙盒前解析静态字符串字面量的 `importModule(...)` 依赖图、校验路径与大小／深度／循环限制，并在沙盒内同步返回缓存的 `module.exports` 对象；模块只提供代码，不授予额外工具权限。`sleep(ms)` 绑定当前执行取消信号、deadline 与代次围栏。顶层调用与活跃 Codemode 嵌套调用通过宿主维护的活跃 `toolCallId` 集合严格区分：非 Codemode 嵌套调用不能获得 `codemode-only` 权限，模型侧 `<capabilities>` 与发现结果不再暴露原始 Pi `exposure` 枚举。
 
 宿主不从 Skill 文本猜测禁止事项、前置条件、静默失败、绑定关系或执行优先级，也不按未命中词项推断能力缺口。Skill 返回元数据和绝对入口路径，由 Agent 使用原生 `read` 阅读并理解正文。`src/capability/result.ts` 移除模型可见结果中的排序诊断；`src/capability/prompt.ts` 投影分支发现记忆。
 

@@ -62,7 +62,7 @@ export interface HarnessConfig {
      * Explicit `mcp://<server>` or `namespace://<name>` refs whose tool schemas
      * are projected lazily only while Codemode is active in `only` mode. Member
      * names stay visible; parameter and return schemas move behind Codemode's
-     * `describeTool`. Default `[]` keeps every native declaration unchanged.
+     * `api()` / `describe()`. Default `[]` keeps every native declaration unchanged.
      */
     readonly lazySchemas: readonly string[];
     readonly budget: BudgetProfile;

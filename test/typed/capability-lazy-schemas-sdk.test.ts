@@ -61,14 +61,15 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     let plainOnly = false;
     let directScript = false;
     let scriptCode = `
-          const d = await describeTool('mcp__big__search');
-          const raw = await describeTool('fixture-report');
-          const callable = await describeTool('fixture_report');
-          const ns = await describeNamespace('mcp__big');
-          if (!ns || !ns.tools || !ns.tools.includes('mcp__big__search')) throw Error('describeNamespace missing member');
+          const d = await describe('mcp__big__search');
+          const raw = await describe('fixture-report');
+          const callable = await describe('fixture_report');
+          const ns = await describe('mcp__big');
+          const apiDoc = await api('mcp__big__search');
+          if (!ns || ns.kind !== 'namespace' || !ns.tools || !ns.tools.includes('mcp__big__search')) throw Error('describe namespace missing member');
           const out = await tools.mcp__big__search({ q: 'x', options: { mode: 'exact' } });
           const report = await tools.fixture_report({ title: 'Selected document' });
-          return { status: 'LAZY_OK', mcp: d, raw, callable, out, report };
+          return { status: 'LAZY_OK', mcp: d, raw, callable, apiDoc, out, report };
         `;
     runtime.streamSimple = (_model, context) => {
       const stream = new AssistantMessageEventStream();
@@ -219,10 +220,58 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     assert.deepEqual(group?.tools?.map((member) => member.name), ['mcp__big__search'], 'the member name is retained');
     assert.equal(group?.parameters, undefined, 'the group schema is not repeated');
 
-    // describeTool returns the full interface and the script can call it.
+    // describe() returns the full interface and the script can call it.
     const executed = session.messages.findLast((message) => message.role === 'toolResult' && message.toolName === 'codemode');
     assert.ok(executed?.role === 'toolResult');
     assert.equal(executed.isError, false, JSON.stringify(executed.content));
+    const executedBody = executed.content.find((part) => part.type === 'text');
+    assert.ok(executedBody?.type === 'text');
+    const output = JSON.parse(executedBody.text.split('Output:\n')[1]!) as {
+      status: string;
+      mcp: { kind: string; name: string; declaration: string };
+      raw: { kind: string; name: string; declaration: string };
+      callable: { kind: string; name: string; declaration: string };
+      apiDoc: string;
+      out: { structuredContent: { total: number; document: string } };
+      report: string;
+    };
+    assert.equal(output.status, 'LAZY_OK');
+    assert.equal(output.mcp.kind, 'tool');
+    assert.equal(output.mcp.name, 'mcp__big__search');
+    assert.match(output.mcp.declaration, /Search the large service/);
+    assert.match(output.mcp.declaration, /mcp__big__search\(args:/);
+    assert.match(output.mcp.declaration, /The required document query\./);
+    assert.match(output.mcp.declaration, /\bq: string/, 'required input remains required');
+    assert.doesNotMatch(output.mcp.declaration, /\bq\?:/);
+    assert.match(output.mcp.declaration, /options\?: \{ mode: "exact" \| "prefix"; \}/,
+      'optional local-ref input is expanded into the callable type');
+    assert.match(output.mcp.declaration, /total: number/, 'the MCP structured output schema remains available');
+    assert.match(output.mcp.declaration, /document\?: string/);
+    assert.match(output.apiDoc, /mcp__big__search/);
+    assert.match(output.apiDoc, /Search the large service/);
+    assert.deepEqual(output.raw, output.callable, 'raw and script-visible identifiers describe the same tool');
+    assert.equal(output.raw.kind, 'tool');
+    assert.match(output.raw.declaration, /Build a selected document report\./);
+    assert.match(output.raw.declaration, /REPORT_GUIDELINE: keep the document title\./);
+    assert.match(output.raw.declaration, /fixture_report\(args: \{ title: string; verbose\?: boolean; \}\)/);
+    assert.match(output.raw.declaration, /Promise<string>/,
+      'a tool without a structured output schema is described as the text the sandbox returns');
+    assert.deepEqual(output.out.structuredContent, { total: 1, document: 'Selected document' });
+    assert.equal(output.report, 'Report: Selected document');
+    assert.deepEqual(calls, [{ server: 'big', arguments: { q: 'x', options: { mode: 'exact' } } }],
+      'the described MCP arguments reach the actual server');
+    assert.deepEqual(reports, [{ title: 'Selected document' }],
+      'the advertised identifier executes the selected extension tool');
+
+    // A follow-up discovery must not re-send the lazy member's full schema to its
+    // internal retrieval model. The inherited declaration was hidden from the
+    // parent request, so the child must apply the same lazy mask.
+    await session.prompt('Discover again to confirm the lazy schema is not re-inherited');
+    assert.ok(internalToolNames.length >= 2, 'the second discovery ran an internal retrieval session');
+    for (const names of internalToolNames) {
+      assert.ok(!names.includes('mcp__big__search'),
+        'no Capability internal retrieval request may re-declare the lazy member');
+    }
     const directory = requests.map(directoryOf).find((text) => /fixture[_-]report/.test(text)) ?? '';
     assert.match(directory, /fixture[_-]report/,
       'the selected report name stays in the Codemode directory');
@@ -241,44 +290,6 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     assert.ok(guidanceCounts.every((count) => count <= 1),
       'the withheld guideline is never duplicated in one request');
     assert.ok(guidanceCounts.includes(1), 'the withheld guideline is still projected once');
-    const executedBody = executed.content.find((part) => part.type === 'text');
-    assert.ok(executedBody?.type === 'text');
-    const output = JSON.parse(executedBody.text.split('Output:\n')[1]!) as {
-      status: string; mcp: string; raw: string; callable: string;
-      out: { structuredContent: { total: number; document: string } }; report: string;
-    };
-    assert.equal(output.status, 'LAZY_OK');
-    assert.match(output.mcp, /Search the large service/);
-    assert.match(output.mcp, /mcp__big__search\(args:/);
-    assert.match(output.mcp, /The required document query\./);
-    assert.match(output.mcp, /\bq: string/, 'required input remains required');
-    assert.doesNotMatch(output.mcp, /\bq\?:/);
-    assert.match(output.mcp, /options\?: \{ mode: "exact" \| "prefix"; \}/,
-      'optional local-ref input is expanded into the callable type');
-    assert.match(output.mcp, /total: number/, 'the MCP structured output schema remains available');
-    assert.match(output.mcp, /document\?: string/);
-    assert.equal(output.raw, output.callable, 'raw and script-visible identifiers describe the same tool');
-    assert.match(output.raw, /Build a selected document report\./);
-    assert.match(output.raw, /REPORT_GUIDELINE: keep the document title\./);
-    assert.match(output.raw, /fixture_report\(args: \{ title: string; verbose\?: boolean; \}\)/);
-    assert.match(output.raw, /Promise<string>/,
-      'a tool without a structured output schema is described as the text the sandbox returns');
-    assert.deepEqual(output.out.structuredContent, { total: 1, document: 'Selected document' });
-    assert.equal(output.report, 'Report: Selected document');
-    assert.deepEqual(calls, [{ server: 'big', arguments: { q: 'x', options: { mode: 'exact' } } }],
-      'the described MCP arguments reach the actual server');
-    assert.deepEqual(reports, [{ title: 'Selected document' }],
-      'the advertised identifier executes the selected extension tool');
-
-    // A follow-up discovery must not re-send the lazy member's full schema to its
-    // internal retrieval model. The inherited declaration was hidden from the
-    // parent request, so the child must apply the same lazy mask.
-    await session.prompt('Discover again to confirm the lazy schema is not re-inherited');
-    assert.ok(internalToolNames.length >= 2, 'the second discovery ran an internal retrieval session');
-    for (const names of internalToolNames) {
-      assert.ok(!names.includes('mcp__big__search'),
-        'no Capability internal retrieval request may re-declare the lazy member');
-    }
 
     // Per-tool suffix modifiers through the real command: an explicit no-lazy
     // override restores the inlined interface, an explicit lazy override withholds
