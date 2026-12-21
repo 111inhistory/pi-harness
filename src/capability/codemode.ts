@@ -9,8 +9,6 @@ import {
   type ExtensionContext,
   type ExtensionToolContext,
   type PendingNamespace,
-  type ToolInfo,
-  type ToolNamespace,
 } from '@earendil-works/pi-coding-agent';
 import {
   CODEMODE_SOURCE_GRAMMAR,
@@ -19,8 +17,8 @@ import {
   findToolNamed,
   parseCodemodeSource,
   pendingNamespaceOf,
-  renderToolSample,
   toCodemodeIdentifier,
+  renderToolSample,
   type CodemodeErrorKind,
   type CodemodeJsonSchema,
   type CodemodeTool,
@@ -31,8 +29,6 @@ import {
   discover,
   namedNamespaces,
   type DiscoveryCatalog,
-  type DiscoveryNamespace,
-  type DiscoveryTool,
 } from '@earendil-works/pi-codemode/discovery';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
@@ -43,14 +39,20 @@ import { planNoSchema } from './lazy-schemas.ts';
 import { effectiveCodemodeMode } from './codemode-mode.ts';
 import { createToolAccessView } from './tool-access-view.ts';
 import {
-  mcpServerOrder,
   mcpSurfaceLedger,
   resolveEffectiveToolSurface,
-  type McpSurfaceLedger,
 } from './tool-surface.ts';
 import { clipText } from '../text-output.ts';
 import { ModuleRegistry, staticModuleSpecifiers, type ModuleDescriptor } from './module-loader.ts';
 import { injectModuleRuntime } from './module-runtime.ts';
+import {
+  buildCodemodeCatalog,
+  declaration,
+  filterPendingNamespaces,
+  lookupClaimed,
+  promptCodemodeCatalog,
+  resourceNameKeys,
+} from './codemode-catalog.ts';
 import {
   CODEMODE_PARAMETERS,
   codemodeRenderers,
@@ -204,15 +206,6 @@ function readStore(ctx: ExtensionToolContext): Record<string, unknown> {
 
 function textOf(value: AgentToolResult<unknown>): string {
   return value.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
-}
-
-function declaration(tool: AgentTool, guidelines: readonly string[] = []): Omit<CodemodeTool, 'execute'> {
-  return {
-    name: tool.name,
-    description: [tool.description, ...guidelines].join('\n'),
-    inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
-    outputSchema: (tool.outputSchema as unknown as CodemodeJsonSchema | undefined) ?? { type: 'string' },
-  };
 }
 
 function argsOf(value: unknown): unknown[] {
@@ -383,391 +376,17 @@ function summary(tool: AgentTool): string {
   return line.length > 200 ? `${line.slice(0, 199)}…` : line;
 }
 
-function resourceNameKeys(name: string): readonly string[] {
-  const trimmed = name.trim();
-  if (trimmed === '') return [];
-  const exactLower = trimmed.toLowerCase();
-  const idLower = toCodemodeIdentifier(trimmed).toLowerCase();
-  return exactLower === idLower ? [exactLower] : [exactLower, idLower];
-}
-
-function mcpServerNameOf(
-  name: string,
-  namespace?: { readonly name: string; readonly aliases?: readonly string[] },
-): string {
-  if (namespace?.aliases?.[0]) return namespace.aliases[0];
-  if (namespace?.name.startsWith('mcp__')) return namespace.name.slice('mcp__'.length);
-  if (name.startsWith('mcp__')) {
-    const rest = name.slice('mcp__'.length);
-    const sep = rest.indexOf('__');
-    return sep > 0 ? rest.slice(0, sep) : rest;
-  }
-  return namespace?.name ?? name;
-}
-
-function isCoreTool(name: string, sourceInfo?: { readonly source?: string }): boolean {
-  return sourceInfo?.source === 'builtin' || name === 'codemode' || name === 'capability';
-}
-
-function filterPendingNamespaces(
-  pendingList: readonly PendingNamespace[],
-  permits: (name: string) => boolean,
-  pendingAllowed: (server: string) => boolean,
-): readonly PendingNamespace[] {
-  return pendingList.filter((pending) => {
-    const names = [pending.namespace.name, ...(pending.namespace.aliases ?? [])];
-    if (pending.namespace.name.startsWith('mcp__')) {
-      return pendingAllowed(mcpServerNameOf(pending.namespace.name, pending.namespace));
-    }
-    return names.some((name) => permits(name));
+function preparePresetModules(workspaceCwd?: string): ModuleRegistry {
+  const agentModules = path.join(getAgentDir(), 'codemode-modules');
+  const packageModules = path.join(harnessPackageDir, 'codemode-modules');
+  const moduleRegistry = new ModuleRegistry({
+    ...(workspaceCwd === undefined ? {} : { workspaceRoot: workspaceCwd, cwd: workspaceCwd }),
+    agentDir: agentModules,
+    packageDir: packageModules,
   });
-}
-
-function scopedCodemodeSection(
-  pi: ExtensionAPI,
-  permits: (name: string) => boolean,
-  active: ReadonlySet<string>,
-  mode: 'on' | 'only',
-  withheld: ReadonlySet<string>,
-  ledger: McpSurfaceLedger | undefined,
-  pendingAllowed: (server: string) => boolean,
-): string | undefined {
-  const registered = pi.getAllTools();
-  const surfaces = new Map(registered.map((tool) => [
-    tool.name,
-    resolveEffectiveToolSurface(tool, {
-      ledger,
-      codemodeActive: true,
-      codemodeMode: mode,
-      schemaWithheld: withheld.has(tool.name),
-    }),
-  ]));
-  const tools = registered.filter((tool) => {
-    if (tool.name === 'codemode') return false;
-    const surface = surfaces.get(tool.name)!;
-    if (!surface.codemode) return false;
-    if (!permits(tool.name) && !withheld.has(tool.name)) return false;
-    return surface.discovery === 'namespace'
-      || surface.discovery === 'search'
-      || (surface.discovery === 'native' && !surface.direct && active.has(tool.name));
-  });
-
-  // Deterministic name reservation for sections.codemode: core -> extension -> MCP (config order).
-  const claimed = new Set<string>();
-  for (const tool of registered.filter((entry) => isCoreTool(entry.name, entry.sourceInfo)).sort((a, b) => a.name.localeCompare(b.name))) {
-    for (const key of resourceNameKeys(tool.name)) claimed.add(key);
-  }
-  const admittedTools: typeof tools = [];
-  const namespaces = new Map<string, DiscoveryNamespace>();
-  const rejectedNamespaces = new Set<string>();
-  const claimNamespace = (ns: ToolNamespace, pending = false): boolean => {
-    if (namespaces.has(ns.name)) return true;
-    if (rejectedNamespaces.has(ns.name)) return false;
-    const keys = [ns.name, ...(ns.aliases ?? [])].flatMap(resourceNameKeys);
-    if (keys.some((key) => claimed.has(key))) {
-      rejectedNamespaces.add(ns.name);
-      return false;
-    }
-    for (const key of keys) claimed.add(key);
-    namespaces.set(ns.name, pending ? { ...ns, pending: true } : ns);
-    return true;
-  };
-
-  const orderedTools = [...tools].sort((a, b) => {
-    const aMcp = a.name.startsWith('mcp__');
-    const bMcp = b.name.startsWith('mcp__');
-    if (aMcp !== bMcp) return aMcp ? 1 : -1;
-    if (!aMcp) return a.name.localeCompare(b.name);
-    const aOrder = mcpServerOrder(ledger, mcpServerNameOf(a.name, a.namespace));
-    const bOrder = mcpServerOrder(ledger, mcpServerNameOf(b.name, b.namespace));
-    if (aOrder !== bOrder) return aOrder - bOrder;
-    return a.name.localeCompare(b.name);
-  });
-
-  const pendingList = filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], permits, pendingAllowed);
-  const mcpPending = pendingList
-    .filter((entry) => entry.namespace.name.startsWith('mcp__'))
-    .sort((a, b) => {
-      const aSrv = mcpServerNameOf(a.namespace.name, a.namespace);
-      const bSrv = mcpServerNameOf(b.namespace.name, b.namespace);
-      const orderDiff = mcpServerOrder(ledger, aSrv) - mcpServerOrder(ledger, bSrv);
-      return orderDiff !== 0 ? orderDiff : a.namespace.name.localeCompare(b.namespace.name);
-    });
-  const nonMcpPending = pendingList
-    .filter((entry) => !entry.namespace.name.startsWith('mcp__'))
-    .sort((a, b) => a.namespace.name.localeCompare(b.namespace.name));
-
-  // Extension tools & non-MCP pending first, then MCP tools + MCP pending interleaved by config order.
-  for (const tool of orderedTools.filter((entry) => !entry.name.startsWith('mcp__'))) {
-    if (tool.namespace && !claimNamespace(tool.namespace)) continue;
-    admittedTools.push(tool);
-  }
-  for (const pending of nonMcpPending) {
-    claimNamespace(pending.namespace, true);
-  }
-
-  type McpItem =
-    | { readonly kind: 'pending'; readonly order: number; readonly sortKey: string; readonly pending: PendingNamespace }
-    | { readonly kind: 'tool'; readonly order: number; readonly sortKey: string; readonly tool: (typeof tools)[number] };
-  const mcpItems: McpItem[] = [
-    ...mcpPending.map((pending): McpItem => ({
-      kind: 'pending',
-      order: mcpServerOrder(ledger, mcpServerNameOf(pending.namespace.name, pending.namespace)),
-      sortKey: pending.namespace.name,
-      pending,
-    })),
-    ...orderedTools.filter((entry) => entry.name.startsWith('mcp__')).map((tool): McpItem => ({
-      kind: 'tool',
-      order: mcpServerOrder(ledger, mcpServerNameOf(tool.name, tool.namespace)),
-      sortKey: tool.name,
-      tool,
-    })),
-  ].sort((a, b) => (a.order !== b.order ? a.order - b.order : a.sortKey.localeCompare(b.sortKey)));
-
-  for (const item of mcpItems) {
-    if (item.kind === 'pending') {
-      claimNamespace(item.pending.namespace, true);
-    } else {
-      if (item.tool.namespace && !claimNamespace(item.tool.namespace)) continue;
-      admittedTools.push(item.tool);
-    }
-  }
-
-  const guidelines = new Map(admittedTools.map((tool) => [tool.name, tool.promptGuidelines ?? []]));
-  const catalog = admittedTools.map((tool) => ({
-    name: tool.name,
-    description: [tool.description, ...(guidelines.get(tool.name) ?? [])].join('\n'),
-    inputSchema: tool.parameters as unknown as CodemodeJsonSchema,
-    outputSchema: (tool.outputSchema ?? { type: 'string' }) as unknown as CodemodeJsonSchema,
-    ...(tool.namespace === undefined ? {} : { namespace: tool.namespace.name }),
-  }));
-  const inline = new Set(
-    admittedTools
-      .filter((tool) => {
-        const surface = surfaces.get(tool.name)!;
-        return surface.discovery === 'native' && !surface.direct && active.has(tool.name);
-      })
-      .map((tool) => tool.name),
-  );
-  const section = codemodeSection(
-    { tools: catalog, namespaces: [...namespaces.values()] },
-    Number.MAX_SAFE_INTEGER,
-    inline,
-  );
-  return section === undefined ? undefined : withoutWithheldDeclarations(section, withheld, guidelines);
-}
-
-type ClaimedResource =
-  | { readonly kind: 'tool'; readonly owner: string; readonly visible: boolean; readonly tool: AgentTool; readonly declaration: string }
-  | { readonly kind: 'namespace'; readonly owner: string; readonly visible: boolean; readonly namespace: ToolNamespace; readonly tools: string[] }
-  | { readonly kind: 'module'; readonly owner: string; readonly visible: boolean; readonly module: ModuleDescriptor };
-
-interface UnifiedCatalogSnapshot {
-  readonly discoveryCatalog: DiscoveryCatalog;
-  readonly claimed: ReadonlyMap<string, ClaimedResource>;
-  readonly modules: readonly ModuleDescriptor[];
-  readonly permittedPending: readonly PendingNamespace[];
-}
-
-function buildUnifiedCatalog(options: {
-  readonly allRegistered: readonly ToolInfo[];
-  readonly ctxTools: readonly AgentTool[];
-  readonly active: ReadonlySet<string>;
-  readonly admits: (name: string) => boolean;
-  readonly pendingAllowed: (server: string) => boolean;
-  readonly pendingToolAllowed: (name: string, server: string) => boolean;
-  readonly ledger: McpSurfaceLedger | undefined;
-  readonly codemodeMode: 'on' | 'only';
-  readonly modules: readonly ModuleDescriptor[];
-  readonly pendingList: readonly PendingNamespace[];
-  readonly settledPendingNames: ReadonlySet<string>;
-}): UnifiedCatalogSnapshot {
-  const registeredByName = new Map(options.allRegistered.map((entry) => [entry.name, entry]));
-  const ctxToolsByName = new Map(options.ctxTools.map((entry) => [entry.name, entry]));
-
-  // Include ctx.tools (and any newly arrived tools under settled permitted pending namespaces).
-  const candidateTools = new Map<string, { readonly tool: AgentTool; readonly info?: ToolInfo | undefined }>();
-  for (const tool of options.ctxTools) {
-    candidateTools.set(tool.name, { tool, info: registeredByName.get(tool.name) });
-  }
-
-  const claimed = new Map<string, ClaimedResource>();
-  const rejectedNamespaces = new Set<string>();
-  const registeredNamespaces = new Map<string, { readonly namespace: ToolNamespace; readonly tools: string[] }>();
-  const catalogTools: DiscoveryTool[] = [];
-  const admittedModules: ModuleDescriptor[] = [];
-  const permittedPending: PendingNamespace[] = [];
-
-  const canClaimAll = (keys: readonly string[]): boolean => keys.every((key) => !claimed.has(key));
-
-  const tryClaimNamespace = (ns: ToolNamespace, pending = false): boolean => {
-    if (registeredNamespaces.has(ns.name)) return true;
-    if (rejectedNamespaces.has(ns.name)) return false;
-    const keys = [ns.name, ...(ns.aliases ?? [])].flatMap(resourceNameKeys);
-    if (!canClaimAll(keys)) {
-      rejectedNamespaces.add(ns.name);
-      return false;
-    }
-    const entry: ClaimedResource = {
-      kind: 'namespace',
-      owner: ns.name,
-      visible: true,
-      namespace: pending ? { ...ns, pending: true } as ToolNamespace : ns,
-      tools: [],
-    };
-    registeredNamespaces.set(ns.name, { namespace: entry.namespace, tools: entry.tools });
-    for (const key of keys) claimed.set(key, entry);
-    return true;
-  };
-
-  const isToolCallable = (tool: AgentTool, info: ToolInfo | undefined): boolean => {
-    if (tool.name === 'codemode') return false;
-    const surface = resolveEffectiveToolSurface(
-      info ?? { name: tool.name, exposure: 'direct' },
-      { ledger: options.ledger, codemodeActive: options.active.has('codemode'), codemodeMode: options.codemodeMode },
-    );
-    if (!surface.codemode) return false;
-    const nsName = info?.namespace?.name;
-    const fromSettledPending = nsName !== undefined && options.settledPendingNames.has(nsName);
-    if (!options.active.has(tool.name) && !fromSettledPending) return false;
-    if (options.admits(tool.name)) return true;
-    return fromSettledPending && tool.name.startsWith('mcp__')
-      && options.pendingToolAllowed(tool.name, mcpServerNameOf(tool.name, info?.namespace));
-  };
-
-  const tryClaimTool = (tool: AgentTool, info: ToolInfo | undefined, visible: boolean): void => {
-    const ns = info?.namespace;
-    let nsName: string | undefined;
-    if (ns && visible) {
-      if (!tryClaimNamespace(ns)) return;
-      nsName = ns.name;
-    }
-    const keys = resourceNameKeys(tool.name);
-    if (!canClaimAll(keys)) return;
-    const guidelines = info?.promptGuidelines ?? [];
-    const decl = declaration(tool, guidelines);
-    const entry: ClaimedResource = {
-      kind: 'tool',
-      owner: tool.name,
-      visible,
-      tool,
-      declaration: renderToolSample(decl),
-    };
-    for (const key of keys) claimed.set(key, entry);
-    if (visible) {
-      catalogTools.push({
-        name: tool.name,
-        description: decl.description ?? '',
-        ...(decl.inputSchema === undefined ? {} : { inputSchema: decl.inputSchema }),
-        ...(decl.outputSchema === undefined ? {} : { outputSchema: decl.outputSchema }),
-        ...(nsName === undefined ? {} : { namespace: nsName }),
-      });
-      if (nsName !== undefined) {
-        registeredNamespaces.get(nsName)?.tools.push(tool.name);
-      }
-    }
-  };
-
-  // 1. Harness core tools (always claim names; visible only if callable).
-  const coreNames = new Set<string>(['codemode', 'capability']);
-  for (const reg of options.allRegistered) {
-    if (isCoreTool(reg.name, reg.sourceInfo)) coreNames.add(reg.name);
-  }
-  for (const name of [...coreNames].sort((a, b) => a.localeCompare(b))) {
-    const candidate = candidateTools.get(name);
-    const reg = registeredByName.get(name);
-    const callable = candidate !== undefined && isToolCallable(candidate.tool, candidate.info);
-    if (candidate !== undefined) {
-      tryClaimTool(candidate.tool, candidate.info, callable);
-    } else {
-      const sentinel: AgentTool = {
-        name,
-        label: name,
-        description: reg?.description ?? name,
-        parameters: (reg?.parameters ?? { type: 'object', properties: {} }) as AgentTool['parameters'],
-        execute: async () => ({ content: [], details: undefined }),
-      };
-      tryClaimTool(sentinel, reg, false);
-    }
-  }
-
-  // 2. Package preset modules, then 3. agentDir modules.
-  const claimModule = (mod: ModuleDescriptor): void => {
-    const keys = resourceNameKeys(mod.id);
-    if (!canClaimAll(keys)) return;
-    const entry: ClaimedResource = { kind: 'module', owner: mod.id, visible: true, module: mod };
-    for (const key of keys) claimed.set(key, entry);
-    admittedModules.push(mod);
-  };
-  for (const mod of options.modules.filter((m) => m.kind === 'package').sort((a, b) => a.id.localeCompare(b.id))) {
-    claimModule(mod);
-  }
-  for (const mod of options.modules.filter((m) => m.kind === 'agent').sort((a, b) => a.id.localeCompare(b.id))) {
-    claimModule(mod);
-  }
-
-  // 4. Extension tools & non-MCP pending namespaces (sorted by name).
-  const extensionTools = [...candidateTools.values()]
-    .filter(({ tool, info }) => !coreNames.has(tool.name) && !tool.name.startsWith('mcp__') && isToolCallable(tool, info))
-    .sort((a, b) => a.tool.name.localeCompare(b.tool.name));
-  for (const { tool, info } of extensionTools) {
-    tryClaimTool(tool, info, true);
-  }
-  const activePendingList = options.pendingList.filter(
-    (pending) => !options.settledPendingNames.has(pending.namespace.name),
-  );
-  const filteredPending = filterPendingNamespaces(activePendingList, options.admits, options.pendingAllowed);
-  for (const pending of filteredPending.filter((p) => !p.namespace.name.startsWith('mcp__')).sort((a, b) => a.namespace.name.localeCompare(b.namespace.name))) {
-    if (tryClaimNamespace(pending.namespace, true)) permittedPending.push(pending);
-  }
-
-  // 5. MCP namespaces & MCP tools (sorted by deterministic config order, then name).
-  type McpEntry =
-    | { readonly kind: 'pending'; readonly order: number; readonly sortKey: string; readonly pending: PendingNamespace }
-    | { readonly kind: 'tool'; readonly order: number; readonly sortKey: string; readonly tool: AgentTool; readonly info: ToolInfo | undefined };
-  const mcpEntries: McpEntry[] = [
-    ...filteredPending
-      .filter((p) => p.namespace.name.startsWith('mcp__'))
-      .map((pending): McpEntry => ({
-        kind: 'pending',
-        order: mcpServerOrder(options.ledger, mcpServerNameOf(pending.namespace.name, pending.namespace)),
-        sortKey: pending.namespace.name,
-        pending,
-      })),
-    ...[...candidateTools.values()]
-      .filter(({ tool, info }) => !coreNames.has(tool.name) && tool.name.startsWith('mcp__') && isToolCallable(tool, info))
-      .map(({ tool, info }): McpEntry => ({
-        kind: 'tool',
-        order: mcpServerOrder(options.ledger, mcpServerNameOf(tool.name, info?.namespace)),
-        sortKey: tool.name,
-        tool,
-        info,
-      })),
-  ].sort((a, b) => (a.order !== b.order ? a.order - b.order : a.sortKey.localeCompare(b.sortKey)));
-
-  for (const entry of mcpEntries) {
-    if (entry.kind === 'pending') {
-      if (tryClaimNamespace(entry.pending.namespace, true)) permittedPending.push(entry.pending);
-    } else {
-      tryClaimTool(entry.tool, entry.info, true);
-    }
-  }
-
-  const namespaces: DiscoveryNamespace[] = [...registeredNamespaces.values()].map(({ namespace }) => namespace);
-  return {
-    discoveryCatalog: { tools: catalogTools, namespaces },
-    claimed,
-    modules: admittedModules,
-    permittedPending,
-  };
-}
-
-function lookupClaimed(claimed: ReadonlyMap<string, ClaimedResource>, name: string): ClaimedResource | undefined {
-  for (const key of resourceNameKeys(name)) {
-    const found = claimed.get(key);
-    if (found?.visible) return found;
-  }
-  return undefined;
+  moduleRegistry.registerDirectory(packageModules, 'package');
+  moduleRegistry.registerDirectory(agentModules, 'agent');
+  return moduleRegistry;
 }
 
 function matchingPendingNames(catalog: DiscoveryCatalog, rawName: string): string[] {
@@ -917,7 +536,7 @@ export function installCapabilityCodemode(
       const codemodeActive = active.has('codemode');
 
       const hidden: string[] = [];
-      const descriptions: Record<string, string> = {};
+      const descriptionTargets: { readonly tool: (typeof loadout.declared)[number]; readonly output: string }[] = [];
       for (const tool of loadout.declared) {
         const surface = resolveEffectiveToolSurface(
           {
@@ -938,9 +557,27 @@ export function installCapabilityCodemode(
         }
         if (effectiveMode !== 'only' && surface.codemode && admits(tool.name)) {
           const output = describeToolOutput(tool.name, (tool.outputSchema ?? { type: 'string' }) as CodemodeJsonSchema);
-          if (output !== undefined) {
-            descriptions[tool.name] = `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${output}.`;
-          }
+          if (output !== undefined) descriptionTargets.push({ tool, output });
+        }
+      }
+      const descriptions: Record<string, string> = {};
+      if (descriptionTargets.length > 0) {
+        const codemodeCatalog = buildCodemodeCatalog({
+          registered: pi.getAllTools(),
+          tools: loadout.registered,
+          active,
+          admits,
+          ledger,
+          codemodeMode: effectiveMode,
+          modules: preparePresetModules().list(),
+          pending: currentContext === undefined ? [] : filterPendingNamespaces(
+            pi.getPendingNamespaces?.() ?? [], admits, pendingAllowedFor(currentContext),
+          ),
+        });
+        const codemodeCallable = new Set(codemodeCatalog.visibleTools.map((tool) => tool.name));
+        for (const { tool, output } of descriptionTargets) {
+          if (!codemodeCallable.has(tool.name)) continue;
+          descriptions[tool.name] = `${tool.description.trim()}\n\nCodemode: \`tools.${toCodemodeIdentifier(tool.name)}(args)\` resolves to ${output}.`;
         }
       }
       hiddenDeclarations = new Set(hidden);
@@ -968,87 +605,50 @@ export function installCapabilityCodemode(
         const started = performance.now();
         const parsed = parseCodemodeSource(input.code);
         const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
-        const active = new Set(pi.getActiveTools());
-        const admits = permitsFor(ctx);
-        const pendingAllowed = pendingAllowedFor(ctx);
+        const initialActive = new Set(pi.getActiveTools());
+        const initialRegistered = pi.getAllTools();
+        const initialCtxTools = [...ctx.tools];
+        const initialAdmits = permitsFor(ctx);
+        const initialPendingAllowed = pendingAllowedFor(ctx);
         const ledger = mcpSurfaceLedger(pi);
         const branch = ctx.sessionManager.getBranch();
         const codemodeMode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
-        const allRegistered = pi.getAllTools();
-        const registeredByName = new Map(allRegistered.map((entry) => [entry.name, entry]));
-        const surfaceOfTool = (tool: { readonly name: string }) => resolveEffectiveToolSurface(
-          registeredByName.get(tool.name) ?? { name: tool.name, exposure: 'direct' },
-          { ledger, codemodeActive: active.has('codemode'), codemodeMode },
-        );
-
-        const tools = ctx.tools.filter((tool) =>
-          tool.name !== 'codemode'
-          && active.has(tool.name)
-          && admits(tool.name)
-          && surfaceOfTool(tool).codemode === true,
-        );
-        const summaries = new Map(tools.map((tool) => [tool.name, summary(tool)]));
-
-        const coreBlocked = new Set<string>(['codemode', 'capability']);
-        for (const reg of allRegistered) {
-          if (isCoreTool(reg.name, reg.sourceInfo)) {
-            coreBlocked.add(reg.name);
-            for (const key of resourceNameKeys(reg.name)) coreBlocked.add(key);
-          }
-        }
 
         const needsWorkspaceCwd = moduleSpecifiers.some((specifier) => specifier.startsWith('.'));
         if (needsWorkspaceCwd && (typeof ctx.cwd !== 'string' || ctx.cwd.length === 0)) {
           throw new Error('Codemode workspace modules require a session cwd.');
         }
+        const moduleRegistry = preparePresetModules(
+          typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? ctx.cwd : undefined,
+        );
+        const modules = moduleRegistry.list();
 
-        const agentModules = path.join(getAgentDir(), 'codemode-modules');
-        const packageModules = path.join(harnessPackageDir, 'codemode-modules');
-        const moduleRegistry = new ModuleRegistry({
-          ...(typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? { workspaceRoot: ctx.cwd, cwd: ctx.cwd } : {}),
-          agentDir: agentModules,
-          packageDir: packageModules,
-        });
-        moduleRegistry.registerDirectory(packageModules, 'package', coreBlocked, { onConflict: 'skip' });
-        const agentBlocked = new Set<string>(coreBlocked);
-        for (const mod of moduleRegistry.list()) {
-          agentBlocked.add(mod.id);
-          for (const key of resourceNameKeys(mod.id)) agentBlocked.add(key);
-        }
-        moduleRegistry.registerDirectory(agentModules, 'agent', agentBlocked, { onConflict: 'skip' });
-
+        const initialPending = pi.getPendingNamespaces?.() ?? [];
+        const pendingCandidates = filterPendingNamespaces(initialPending, initialAdmits, initialPendingAllowed);
+        const pendingOutcomes = new Map<string, { readonly ok: true } | { readonly ok: false; readonly reason: string }>();
+        const initial = {
+          registered: initialRegistered,
+          tools: initialCtxTools,
+          active: initialActive,
+          admits: initialAdmits,
+          ledger,
+          codemodeMode,
+          modules,
+          pending: pendingCandidates,
+        };
+        let snapshot = buildCodemodeCatalog(initial);
+        moduleRegistry.restrictNamedModules(snapshot.modules);
         const script = moduleSpecifiers.length === 0
           ? parsed.code
           : injectModuleRuntime(parsed.code, moduleRegistry.prepareMany(moduleSpecifiers));
-
-        const initialPending = pi.getPendingNamespaces?.() ?? [];
-        const settledPendingNames = new Set<string>();
-        const buildSnapshot = () => buildUnifiedCatalog({
-          allRegistered: pi.getAllTools(),
-          ctxTools: ctx.tools,
-          active: new Set(pi.getActiveTools()),
-          admits: permitsFor(ctx),
-          pendingAllowed: pendingAllowedFor(ctx),
-          pendingToolAllowed: pendingToolAllowedFor(ctx),
-          ledger: mcpSurfaceLedger(pi),
-          codemodeMode,
-          modules: moduleRegistry.list(),
-          pendingList: initialPending,
-          settledPendingNames,
-        });
-
-        let snapshot = buildSnapshot();
         const permittedPending = snapshot.permittedPending;
         const permittedPendingNames = permittedPending.map((p) => p.namespace.name);
-        const pendingOutcomes = new Map<string, { readonly ok: true } | { readonly ok: false; readonly reason: string }>();
         for (const entry of permittedPending) {
           entry.ready.then(
             () => {
-              settledPendingNames.add(entry.namespace.name);
               pendingOutcomes.set(entry.namespace.name, { ok: true });
             },
             (error) => {
-              settledPendingNames.add(entry.namespace.name);
               pendingOutcomes.set(entry.namespace.name, {
                 ok: false,
                 reason: error instanceof Error ? error.message : String(error),
@@ -1056,14 +656,27 @@ export function installCapabilityCodemode(
             },
           );
         }
-        let builtAtSettled = pendingOutcomes.size;
-        const currentSnapshot = (): UnifiedCatalogSnapshot => {
+        let builtAtSettled = 0;
+        const currentSnapshot = () => {
           if (builtAtSettled !== pendingOutcomes.size) {
-            snapshot = buildSnapshot();
+            // Pi's callable set is live. Only read new members of namespaces
+            // admitted at script start; other activations belong to the next call.
+            const ordinary = new Set(initialCtxTools.map((tool) => tool.name));
+            const ready = pi.getAllTools().filter((info) => !ordinary.has(info.name)
+              && info.namespace !== undefined && pendingOutcomes.get(info.namespace.name)?.ok);
+            const readyNames = new Set(ready.map((info) => info.name));
+            snapshot = buildCodemodeCatalog({
+              ...initial,
+              registered: [...initialRegistered, ...ready],
+              tools: [...initialCtxTools, ...ctx.tools.filter((tool) => readyNames.has(tool.name))],
+              ready: { names: readyNames, allows: pendingToolAllowedFor(ctx) },
+              pending: permittedPending.filter((entry) => !pendingOutcomes.has(entry.namespace.name)),
+            });
             builtAtSettled = pendingOutcomes.size;
           }
           return snapshot;
         };
+        const sandboxTools = snapshot.visibleTools.flatMap((entry) => entry.tool === undefined ? [] : [entry.tool]);
 
         const calls: { id: string; name: string; args: string; status: 'running' | CodemodeNestedCallStatus; durationMs?: number; error?: string }[] = [];
         const publish = () => onUpdate?.({
@@ -1106,7 +719,7 @@ export function installCapabilityCodemode(
           }
         };
 
-        const pendingUnavailableMessage = (name: string, entry: PendingNamespace): string => {
+        const pendingUnavailableMessage = (name: string, entry: PendingNamespace, snap: typeof snapshot): string => {
           const nsName = entry.namespace.name;
           const outcome = pendingOutcomes.get(nsName);
           if (outcome === undefined) {
@@ -1115,7 +728,10 @@ export function installCapabilityCodemode(
           if (!outcome.ok) {
             return `Tool "${name}" is not available: ${nsName} failed to connect: ${outcome.reason}`;
           }
-          const members = ctx.tools.filter((t) => t.name.startsWith(`${nsName}__`)).map((t) => t.name);
+          const members = snap.visibleTools
+            .filter((tool) => tool.tool !== undefined
+              && (tool.namespace?.name === nsName || tool.name.startsWith(`${nsName}__`)))
+            .map((tool) => tool.name);
           if (members.length === 0) return `Tool "${name}" is not available: ${nsName} has no tools`;
           const listed = members.slice(0, MISSING_TOOL_LIST).join(', ') + (members.length > MISSING_TOOL_LIST ? ', ...' : '');
           return `Tool "${name}" is not available: ${nsName} has no such tool. Its tools: ${listed}`;
@@ -1144,9 +760,9 @@ export function installCapabilityCodemode(
               reservation = undefined;
               return release;
             },
-            tools: tools.map((tool) => ({
+            tools: sandboxTools.map((tool) => ({
               ...declaration(tool),
-              description: summaries.get(tool.name) ?? '',
+              description: summary(tool),
               async execute(args, { signal: nestedSignal }) {
                 const callStartedAt = performance.now();
                 const row: (typeof calls)[number] = {
@@ -1190,12 +806,18 @@ export function installCapabilityCodemode(
                     if (typeof argument === 'string') {
                       const claimed = lookupClaimed(snap.claimed, argument);
                       if (claimed?.kind === 'module') return moduleText(claimed.module);
+                      // Pi's fuzzy discovery removes the mcp__ prefix. An exact
+                      // catalog match must not also return an unrelated peer.
+                      if (claimed?.kind === 'tool') {
+                        const namespaces = snap.discoveryCatalog.namespaces.filter((ns) => ns.name === claimed.tool.namespace);
+                        return discover({ tools: [claimed.tool], namespaces }, 'api', [claimed.owner]);
+                      }
                       return discover(snap.discoveryCatalog, 'api', [argument]);
                     }
-                    const query = argument !== null && typeof argument === 'object'
+                    const query = argument !== null && typeof argument === 'object' && !('namespace' in argument)
                       ? (argument as { query?: unknown }).query
                       : undefined;
-                    if (typeof query === 'string') {
+                    if (typeof query === 'string' && query.trim() !== '') {
                       const matches = moduleMatches(query);
                       const discovered = discover(snap.discoveryCatalog, 'api', [argument]);
                       if (matches.length === 0) return discovered;
@@ -1224,7 +846,7 @@ export function installCapabilityCodemode(
                   if (!entry) return undefined;
                   switch (entry.kind) {
                     case 'tool':
-                      return { kind: 'tool', name: entry.tool.name, declaration: entry.declaration };
+                      return { kind: 'tool', name: entry.owner, declaration: renderToolSample(entry.tool) };
                     case 'namespace':
                       return { kind: 'namespace', name: entry.namespace.name, namespace: entry.namespace, tools: [...entry.tools] };
                     case 'module':
@@ -1275,20 +897,14 @@ export function installCapabilityCodemode(
                 if (generation !== expectedGeneration || execController.signal.aborted) {
                   throw new DOMException('Codemode execution was invalidated.', 'AbortError');
                 }
-                const candidates = ctx.tools.filter((candidate) => candidate.name.startsWith(`${entry.namespace.name}__`));
+                const snap = currentSnapshot();
+                const candidates = snap.visibleTools.flatMap((candidate) =>
+                  candidate.tool !== undefined
+                  && (candidate.namespace?.name === entry.namespace.name || candidate.name.startsWith(`${entry.namespace.name}__`))
+                    ? [candidate.tool]
+                    : []);
                 tool = findToolNamed(candidates, name);
-                if (!tool) throw new Error(pendingUnavailableMessage(name, entry));
-                const reg = pi.getAllTools().find((candidate) => candidate.name === tool!.name);
-                const surface = resolveEffectiveToolSurface(
-                  reg ?? { name: tool.name, exposure: 'direct' },
-                  { ledger: mcpSurfaceLedger(pi), codemodeActive: true, codemodeMode },
-                );
-                const server = mcpServerNameOf(tool.name, reg?.namespace);
-                const admitted = permitsFor(ctx)(tool.name)
-                  || (tool.name.startsWith('mcp__') && pendingToolAllowedFor(ctx)(tool.name, server));
-                if (!admitted || !surface.codemode) {
-                  throw new Error(`Tool "${tool.name}" is not available in this session.`);
-                }
+                if (!tool) throw new Error(pendingUnavailableMessage(name, entry, snap));
               } catch (error) {
                 row.durationMs = performance.now() - callStartedAt;
                 row.status = callSignal.aborted || execController.signal.aborted ? 'cancelled' : 'error';
@@ -1388,15 +1004,23 @@ export function installCapabilityCodemode(
     const lazy = computeWithheld(branch, active, catalog);
     const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
     const ledger = mcpSurfaceLedger(pi);
-    const section = scopedCodemodeSection(
-      pi,
-      permitsDeclarationFor(),
+    const admits = permitsDeclarationFor();
+    const pendingAllowed = pendingAllowedFor(ctx);
+    const pending = filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], admits, pendingAllowed);
+    const snapshot = buildCodemodeCatalog({
+      registered: allTools,
       active,
-      mode,
-      lazy,
+      admits,
       ledger,
-      pendingAllowedFor(ctx),
-    );
+      codemodeMode: mode,
+      modules: preparePresetModules().list(),
+      pending,
+    });
+    const promptCatalog = promptCodemodeCatalog(snapshot);
+    const rendered = codemodeSection(promptCatalog.catalog, Number.MAX_SAFE_INTEGER, promptCatalog.inline);
+    const section = rendered === undefined
+      ? undefined
+      : withoutWithheldDeclarations(rendered, lazy, promptCatalog.guidelines);
     if (section === undefined) {
       delete sections['codemode'];
     } else {

@@ -55,7 +55,7 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 
 - 禁用原生 `tool_search`，不向模型默认注入 `<mcp_servers>`。
 - 不在 Codemode 沙箱中注册 `searchTools`。仅隐藏说明文字不算禁用。
-- `ALL_TOOLS`、`api(...)` 和 `describe(name)` 只查询当前启用且允许的工具、namespace、过滤后的 pending namespace 与已准入预置模块，不查询完整注册表。
+- `sections.codemode`、`ALL_TOOLS`、`api(...)`、`describe(name)` 和沙箱执行按相同规则筛选资源。未激活的扩展工具不进入 Codemode 目录。预置模块与扩展工具同名时，只有模块能在 Codemode 中使用；工具的原生声明和直接调用资格另行判定。
 - Harness 在 MCP 工具注册时保留原始工具名。判定调用面时按原名依次匹配 `toolExposure` 精确项、按配置顺序排列的通配符、服务器默认值；不从规范化或哈希后的名称反推。`codemode` 映射为 `codemode-only`（仅可从活跃 Codemode 嵌套调用，顶层直接调用在 `tool_call` 边界被拒绝）；`deferred` 与未带 Harness 元数据的第三方扩展工具映射为 `both`（既可直接调用也可从 Codemode 调用）；`model-only` 映射为 `direct-only`（禁止从 Codemode 嵌套调用）；`hidden` 两端均禁止。
 - `codemode.mode === "only"` 为执行策略：当 Codemode 激活时，纳入 Codemode 投影的普通 `direct` 工具的 `surface.direct` 置为 `false`（顶层直接调用被拒绝，仅通过 Codemode 脚本调用），未被投影的 `direct-only` 工具和 `capability` 保持直接可调用。
 - 顶层调用（`parentToolCallId === undefined`）与嵌套调用通过宿主维护的活跃 Codemode 调用标识严格区分；其他工具发起的嵌套调用不能获得 `codemode-only` 权限。
@@ -66,13 +66,13 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 
 激活前会检查每个入选工具在当前会话是否有可用的调用入口：具备直接调用面的工具（如 `direct`、MCP `deferred`）在激活后可直接声明与调用，不依赖 Codemode；`codemode-only` 工具（包括显式 `codemode` 与原始配置为 `codemode` 的 MCP 工具）若当前会话未启用且不符合资格的 Codemode，则不可达，会被拒绝且不写入分支记录。部分入选工具不可达时返回 partial 并把原因按组告知模型、向用户显示汇总 warning；全部工具不可达且无成功 Skill 时失败。可达性检查不扩大为通用事务、自动回滚或历史授权撤销。
 
-`ALL_TOOLS` 只返回工具名和短描述，不展开 TypeScript 接口。`api(...)` 用于按名称或查询词发现当前准入的工具、namespace 与模块说明；`describe(name)` 返回带 `kind`（`tool`／`namespace`／`module`）的结构化声明。命中已准入 pending namespace 的命名查询与命名调用在当前取消信号、deadline 和代次围栏内等待就绪；未准入 pending namespace 不可见也不可达。资源名称按固定优先级（Harness 核心工具 → 包内预置模块 → `agentDir/codemode-modules` → extension 工具／namespace → 按配置顺序排列的 MCP namespace／工具）注册，低优先级冲突直接拒绝，不覆盖也不自动改名。
+`ALL_TOOLS` 只返回工具名和短描述。`api(...)` 按名称或查询词检索当前准入的工具、namespace 与模块；`describe(name)` 返回带 `kind`（`tool`／`namespace`／`module`）的结构化声明。资源按以下顺序占用名称与别名：Harness 核心工具 → 包内预置模块 → `agentDir/codemode-modules` → 扩展工具／namespace → 按配置顺序排列的 MCP namespace／工具。低优先级冲突直接拒绝，不覆盖也不自动改名。
 
 Codemode 脚本支持静态字符串字面量的同步 `importModule(id)`（加载包内模块、`agentDir/codemode-modules` 模块或工作区内相对路径 `.js`/`.mjs` 的 CommonJS 风格 `module.exports` 模块，禁止工作区 symlink、越界路径、绝对路径与循环依赖）以及绑定取消信号、deadline 和代次围栏的 `sleep(ms)`；模块仅提供代码，内部 `tools.*`/`models.*` 调用沿用当前会话权限与调用面。预置模块首部 JSDoc 摘要供 `api()`／`describe()` 返回，完整源码不自动进入系统提示词。模块配置继续使用现有分支级 `store()`／`load()`，仅在脚本成功且代次未失效时追加。
 
 启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，命中组或 `tool://<exact-name>` 单工具的参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
 
-先调用 Capability 选好工具，再运行 Codemode 脚本。如果脚本运行期间才激活新工具，当前脚本不能立即调用；新工具从下一次 Codemode 调用起可用。
+先调用 Capability 选好工具，再运行 Codemode 脚本。脚本运行期间激活的普通工具从下一次调用起可用。对启动时已准入的 pending namespace，按名称查询或调用会在当前取消信号、截止时间和会话代次内等待就绪。就绪后，当前脚本只能访问该 namespace 中通过准入的新成员，报错也只列出这些成员。
 
 该边界不承诺让模型忘记此前已读的用户正文，也不构成文件系统沙箱。基础文件工具仍按当前权限工作。
 
@@ -194,9 +194,7 @@ refs 去空白并去重；未知 ref 使本次提交整体拒绝，但不清除�
 
 ### 工具指引与缓存前缀
 
-**Codemode `only` 不保证缓存命中。** Pi 在此模式下隐藏已激活 `direct` 工具的独立声明。Harness 按当前激活集合生成 Codemode 目录。添加或移除工具可能改变 `codemode` 的声明描述，保留同一个工具名仍可能改变请求的缓存前缀。`[lazy]` 省略完整 schema，但目录仍可能随激活集合变化。实际缓存命中取决于供应商的请求编码与缓存规则。
-
-`only` 控制声明展示。已激活的工具仍在执行集合中。如果供应商转交模型对隐藏工具的直接调用，Pi 仍按当前参数、权限和会话资格执行检查。Harness 不要求调用来自 Codemode。`deferred` 和 `model-only` 工具可保留独立声明。
+**Codemode `only` 不保证缓存命中。** Codemode 激活时，`only` 隐藏纳入投影的普通 `direct` 工具的独立声明，并拒绝顶层直接调用。工具仍在启用集合中，嵌套调用仍需通过当前权限检查。`[lazy]` 只延迟 schema，不改变调用面。工具增减仍可能改变 `sections.codemode` 和请求缓存前缀。实际缓存命中取决于供应商的请求编码与缓存规则。
 
 静态工具指引通过 SDK 原生 `ToolDefinition.promptGuidelines` 提供；Capability 记忆、Preset 指令和动态指引在 `before_agent_start` 写入 `systemPromptOptions.sections`，由 SDK 比较并持久化更新。同 turn 的必要变化在外层工具结果边界合并为带内容的 `harness-context-sync` 消息，经 SDK 编码为 user。中途自动压缩或压缩后续跑会重新提供当前非空状态，即使业务状态未变，也不能漏掉被压缩丢弃的信息。未变的普通工具循环不注入尾部 developer 或 user。
 

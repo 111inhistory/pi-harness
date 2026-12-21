@@ -88,10 +88,10 @@ test('resolveBaseToolSurface covers native, extension, and raw MCP exposure matr
   recordMcpToolRegistration(ledger, { name: 'mcp__srv_cm__read_item', label: 'srv-cm/read-item' });
   recordMcpToolRegistration(ledger, { name: 'mcp__srv_cm__secret_dump', label: 'srv-cm/secret-dump' });
 
-  assert.equal(mcpServerOrder(ledger, 'srv-cm'), 0);
-  assert.equal(mcpServerOrder(ledger, 'mcp__srv_cm'), 0);
-  assert.equal(mcpServerOrder(ledger, 'srv-def'), 1);
-  assert.equal(mcpServerOrder(ledger, 'unknown'), Infinity);
+  assert.equal(mcpServerOrder(ledger, { name: 'mcp__srv_cm__list', namespace: { name: 'mcp__srv_cm', aliases: ['srv-cm'] } }), 0);
+  assert.equal(mcpServerOrder(ledger, { name: 'mcp__srv_cm', namespace: { name: 'mcp__srv_cm' } }), 0);
+  assert.equal(mcpServerOrder(ledger, { name: 'mcp__srv_def__list' }), 1);
+  assert.equal(mcpServerOrder(ledger, { name: 'unknown' }), Infinity);
 
   // Built-in / explicit extension surfaces
   assert.deepEqual(resolveBaseToolSurface({ name: 'read', exposure: 'direct' }, ledger), {

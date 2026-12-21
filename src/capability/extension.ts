@@ -77,10 +77,10 @@ import { projectedNamespaceRefs, registeredToolGuidance, toolNamespaceInstructio
 import { capabilityPruneNoticeText } from './compaction-context.ts';
 import { recordCompactionPruning } from './pruning.ts';
 import { appendDiscoveryRecord, discoveryRecords } from "./discovery-record.ts";
-import { installNativeDiscoveryBoundary, mcpServerOf } from "./native-discovery.ts";
+import { installNativeDiscoveryBoundary } from "./native-discovery.ts";
 import { createEligibleToolCatalog, retainSelectedToolMembers, retainReachableSelectedTools, supplySelectedToolInterfaces } from "./tool-catalog.ts";
 import { activateToolNames, codemodeAvailable, surfaceReachability } from "./activation.ts";
-import { mcpSurfaceLedger, resolveBaseToolSurface, resolveEffectiveToolSurface } from "./tool-surface.ts";
+import { mcpServerOf, mcpSurfaceLedger, resolveBaseToolSurface, resolveEffectiveToolSurface } from "./tool-surface.ts";
 import { effectiveCodemodeMode } from "./codemode-mode.ts";
 import {
   activateToolTargets,

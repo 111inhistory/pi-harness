@@ -342,6 +342,17 @@ export function loadMcpSurfaceConfigFromDisk(
   return merged.map((entry, index) => toSurfaceConfig(entry, index));
 }
 
+export function mcpServerOf(tool: SurfaceToolInput): string | undefined {
+  if (tool.namespace?.aliases?.[0]) return tool.namespace.aliases[0];
+  if (tool.namespace?.name.startsWith('mcp__')) return tool.namespace.name.slice('mcp__'.length);
+  if (tool.name.startsWith('mcp__')) {
+    const rest = tool.name.slice('mcp__'.length);
+    const sep = rest.indexOf('__');
+    return sep > 0 ? rest.slice(0, sep) : undefined;
+  }
+  return undefined;
+}
+
 function findServerForTool(ledger: McpSurfaceLedger, tool: SurfaceToolInput): McpServerSurfaceConfig | undefined {
   for (const alias of tool.namespace?.aliases ?? []) {
     const direct = ledger.servers.get(alias);
@@ -396,12 +407,8 @@ export function rawMcpToolExposure(
   return configuredMcpToolExposure(server, ledger.rawToolNames.get(tool.name));
 }
 
-export function mcpServerOrder(ledger: McpSurfaceLedger | undefined, serverName: string): number {
-  if (ledger === undefined) return Infinity;
-  const direct = ledger.servers.get(serverName);
-  if (direct !== undefined) return direct.order;
-  const byNs = ledger.byNamespace.get(serverName) ?? ledger.byNamespace.get(normalizeMcpNamespace(serverName));
-  return byNs?.order ?? Infinity;
+export function mcpServerOrder(ledger: McpSurfaceLedger | undefined, tool: SurfaceToolInput): number {
+  return ledger === undefined ? Infinity : (findServerForTool(ledger, tool)?.order ?? Infinity);
 }
 
 /**

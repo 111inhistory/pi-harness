@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
   DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-  type AgentSession, type ExtensionAPI,
+  type AgentSession, type ExtensionAPI, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import { getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
+import { getCurrentSystemMessage } from '@earendil-works/pi-ai/utils/transcript';
 import { offlineMcpTransport } from './support/offline-mcp-transport.ts';
 import capabilityExtension from '../../src/capability/extension.ts';
 import { CAPABILITY_STEP_TOOL_NAME } from '../../src/capability/contracts.ts';
@@ -304,3 +305,127 @@ for (const nativeFirst of [false, true]) {
     }
   });
 }
+
+test('real SDK Codemode catalog applies module priority to prompts, declarations, and execution', { timeout: 30_000 }, async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-codemode-catalog-'));
+  const oldAgentDir = process.env['PI_CODING_AGENT_DIR'];
+  const agentDir = path.join(cwd, 'agent');
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  let session: AgentSession | undefined;
+  let pi: ExtensionAPI | undefined;
+  let directory = '';
+  let declared: ReturnType<typeof getCurrentTools> = [];
+  const extensionCalls: string[] = [];
+  const errors: unknown[] = [];
+  try {
+    await mkdir(path.join(agentDir, 'codemode-modules'), { recursive: true });
+    await writeFile(path.join(agentDir, 'codemode-modules', 'shared_mod.js'), [
+      '/** Agent shared module. */',
+      'module.exports = { source: "agent", value() { return "AGENT_MODULE_OK"; } };',
+    ].join('\n'));
+    const runtime = await ModelRuntime.create({ authPath: path.join(cwd, 'auth.json'), modelsPath: null, refreshOnCreate: false });
+    const model = runtime.getModel('openai-codex', 'gpt-6.1-sol');
+    assert.ok(model);
+    runtime.getAuth = async () => ({ auth: { apiKey: 'offline-only' }, env: {} });
+    runtime.hasConfiguredAuth = () => true;
+    const response = (content: unknown[], stopReason: 'stop' | 'toolUse'): AssistantMessage => ({
+      role: 'assistant', api: model.api, provider: model.provider, model: model.id,
+      content, stopReason, timestamp: Date.now(),
+      usage: { input: 1, output: 1, totalTokens: 2, cacheRead: 0, cacheWrite: 0,
+        cost: { input: 0, output: 0, total: 0, cacheRead: 0, cacheWrite: 0 } },
+    } as AssistantMessage);
+    let step = 0;
+    runtime.streamSimple = (_model, context) => {
+      if (++step === 1) {
+        directory = getCurrentSystemMessage(context.messages)?.sections?.['codemode'] ?? '';
+        declared = getCurrentTools(context.messages);
+      }
+      const message = step === 1
+        ? response([{ type: 'toolCall', id: 'call-catalog', name: 'codemode', arguments: { code: `
+            const listed = ALL_TOOLS.map((tool) => tool.name);
+            if (!listed.includes('active_deferred')) throw Error('active peer missing');
+            for (const name of ['shared_mod', 'inactive_codemode', 'inactive_deferred']) {
+              if (listed.includes(name) || name in tools) throw Error('tool leaked: ' + name);
+              const expected = name === 'shared_mod' ? 'module' : undefined;
+              if ((await describe(name))?.kind !== expected) throw Error('wrong resource kind: ' + name);
+            }
+            let blocked = false;
+            try { await tools.shared_mod({}); } catch { blocked = true; }
+            if (!blocked) throw Error('shadowed tool was callable');
+            return [importModule('shared_mod').value(), await tools.active_deferred({})];
+          ` } }], 'toolUse')
+        : response([{ type: 'text', text: 'Done' }], 'stop');
+      const stream = new AssistantMessageEventStream();
+      stream.push({ type: 'done', reason: message.stopReason as 'stop' | 'toolUse', message });
+      stream.end();
+      return stream;
+    };
+    const settingsManager = SettingsManager.inMemory({
+      retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: 'off',
+      defaultTools: ['+codemode'],
+    });
+    const controlled = {
+      name: 'catalog-sdk',
+      factory(api: ExtensionAPI) {
+        pi = api;
+        capabilityExtension(api);
+        const register = (
+          name: string,
+          exposure: 'codemode' | 'deferred',
+          description: string,
+          outputSchema: Record<string, unknown>,
+        ) => api.registerTool({
+          name, label: name, description, exposure, defaultActive: false,
+          outputSchema, parameters: { type: 'object', properties: {} },
+          execute: async () => {
+            extensionCalls.push(name);
+            return { content: [{ type: 'text', text: name === 'active_deferred' ? 'ACTIVE_DEFERRED_OK' : 'EXTENSION_CALLED' }], details: {} };
+          },
+        } as unknown as ToolDefinition);
+        register('shared_mod', 'deferred', 'Extension shared module tool', { type: 'object', properties: { source: { type: 'string' } } });
+        register('active_deferred', 'deferred', 'Active deferred tool', { type: 'object', properties: { ok: { type: 'boolean' } } });
+        register('inactive_codemode', 'codemode', 'Inactive codemode tool', { type: 'string' });
+        register('inactive_deferred', 'deferred', 'Inactive deferred tool', { type: 'string' });
+      },
+    };
+    const resourceLoader = new DefaultResourceLoader({
+      cwd, agentDir, settingsManager,
+      noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+      extensionFactories: [controlled],
+    });
+    await resourceLoader.reload();
+    assert.deepEqual(resourceLoader.getExtensions().errors, []);
+    ({ session } = await createAgentSession({ cwd, agentDir, modelRuntime: runtime,
+      model, settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(cwd) }));
+    await session.bindExtensions({ onError: (error) => errors.push(error) });
+    assert.ok(pi);
+    pi.setActiveTools(['codemode', 'shared_mod', 'active_deferred']);
+    await session.prompt('Check module priority and inactive extension visibility');
+
+    const result = session.messages.findLast((message) => message.role === 'toolResult' && message.toolName === 'codemode');
+    assert.ok(result?.role === 'toolResult');
+    assert.equal(result.isError, false, JSON.stringify(result.content));
+    const text = result.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
+    assert.match(text, /\["AGENT_MODULE_OK","ACTIVE_DEFERRED_OK"\]/);
+    assert.deepEqual(extensionCalls, ['active_deferred'], 'the shadowed extension tool never executes');
+    assert.deepEqual(extensionCalls, ['active_deferred'], 'the shadowed extension tool never executes');
+
+    assert.match(directory, /active_deferred/, 'active deferred extension remains in the Codemode directory');
+    assert.doesNotMatch(directory, /shared_mod/, 'shadowed extension tool is absent from the Codemode directory');
+    assert.doesNotMatch(directory, /inactive_codemode|inactive_deferred/, 'inactive extensions stay out of the Codemode directory');
+    const nativeShared = declared.find((tool) => tool.name === 'shared_mod');
+    const nativeActive = declared.find((tool) => tool.name === 'active_deferred');
+    assert.ok(nativeShared, 'the extension tool keeps its separate native direct declaration');
+    assert.doesNotMatch(nativeShared.description ?? '', /Codemode: `tools\.shared_mod/,
+      'native description does not advertise a shadowed Codemode tool');
+    assert.ok(nativeActive, 'active deferred tool is declared natively');
+    assert.match(nativeActive.description ?? '', /Codemode: `tools\.active_deferred\(args\)`/,
+      'native description advertises the callable Codemode tool');
+    assert.deepEqual(errors, []);
+  } finally {
+    session?.dispose();
+    if (oldAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = oldAgentDir;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

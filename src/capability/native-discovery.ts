@@ -14,6 +14,7 @@ import { projectDiscoveryDeclarations } from './declarations.ts';
 import {
   createMcpSurfaceLedger,
   loadMcpSurfaceConfigFromDisk,
+  mcpServerOf,
   mergeMcpSurfaceServers,
   publishMcpSurfaceLedger,
   rawMcpToolExposure,
@@ -29,20 +30,6 @@ const text = {
   disabledDescription: promptString('native-discovery.json', 'disabledDescription'),
   resourceReadRequirement: promptString('native-discovery.json', 'resourceReadRequirement'),
 };
-
-export function mcpServerOf(tool: {
-  readonly name: string;
-  readonly namespace?: { readonly name: string; readonly aliases?: readonly string[] } | undefined;
-}): string | undefined {
-  if (tool.namespace?.aliases?.[0]) return tool.namespace.aliases[0];
-  if (tool.namespace?.name.startsWith('mcp__')) return tool.namespace.name.slice('mcp__'.length);
-  if (tool.name.startsWith('mcp__')) {
-    const rest = tool.name.slice('mcp__'.length);
-    const sep = rest.indexOf('__');
-    return sep > 0 ? rest.slice(0, sep) : undefined;
-  }
-  return undefined;
-}
 
 /** Disable discovery as executable tools, not just as prompt recommendations. */
 export function installNativeDiscoveryBoundary(

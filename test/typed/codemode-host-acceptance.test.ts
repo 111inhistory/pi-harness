@@ -403,8 +403,8 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
           data: {
             version: 1,
             baseline: [],
-            load: ['mcp://srv_first', 'mcp://srv_second', 'mcp://srv_ext_collide'],
-            add: ['mcp__srv_first__ping', 'mcp__srv_second__pong', 'mcp__srv_ext_collide__op'],
+            load: ['mcp://srv_zfirst', 'mcp://srv_second', 'mcp://srv_ext_collide'],
+            add: ['mcp__srv_zfirst__ping', 'mcp__srv_second__pong', 'mcp__srv_ext_collide__op'],
           },
         },
         {
@@ -416,17 +416,19 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
     });
     const ledger = createMcpSurfaceLedger();
     recordMcpConfigServers(ledger, [
-      { name: 'srv_first', config: { exposure: 'codemode' } },
+      { name: 'srv_zfirst', config: { exposure: 'codemode' } },
       { name: 'srv_second', config: { exposure: 'codemode' } },
       { name: 'srv_ext_collide', config: { exposure: 'codemode' } },
     ]);
     publishMcpSurfaceLedger(host.pi, ledger);
     capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
 
+    let extensionSharedCalls = 0;
     const reg = (
       name: string,
-      exposure: 'model-only' | 'codemode' | 'direct' | 'hidden',
+      exposure: 'model-only' | 'codemode' | 'direct' | 'deferred' | 'hidden',
       namespace?: { name: string; aliases?: string[]; description?: string },
+      execute?: () => Promise<{ content: { type: 'text'; text: string }[]; details: Record<string, never> }>,
     ) => {
       host.pi.registerTool({
         name,
@@ -435,21 +437,26 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
         exposure,
         ...(namespace ? { namespace } : {}),
         parameters: { type: 'object', properties: {} },
-        execute: async () => ({ content: [{ type: 'text', text: name }], details: {} }),
+        execute: execute ?? (async () => ({ content: [{ type: 'text', text: name }], details: {} })),
       } as unknown as ToolDefinition);
     };
 
     // Extension collides with agent module `shared_mod` -> agent module wins.
-    reg('shared_mod', 'codemode');
+    reg('shared_mod', 'codemode', undefined, async () => {
+      extensionSharedCalls++;
+      return { content: [{ type: 'text', text: 'extension-shared-called' }], details: {} };
+    });
     // Extension owns namespace `ext_ns` -> MCP namespace claiming alias `ext_ns` loses.
     reg('ext_tool', 'codemode', { name: 'ext_ns', aliases: ['ext_alias'], description: 'Extension ns' });
-    // Register srv_second BEFORE srv_first to prove config order (not registration order) decides collision.
-    reg('mcp__srv_second__pong', 'deferred' as never, { name: 'mcp__srv_second', aliases: ['dup_alias'], description: 'Second MCP' });
-    reg('mcp__srv_first__ping', 'deferred' as never, { name: 'mcp__srv_first', aliases: ['dup_alias'], description: 'First MCP' });
-    reg('mcp__srv_ext_collide__op', 'deferred' as never, { name: 'mcp__srv_ext_collide', aliases: ['ext_ns'], description: 'Colliding MCP' });
+    reg('srv_zfirst__ping', 'direct');
+    // Register srv_second BEFORE srv_zfirst to prove config order (not registration order) decides collision.
+    reg('mcp__srv_second__pong', 'deferred', { name: 'mcp__srv_second', aliases: ['dup_alias'], description: 'Second MCP' });
+    reg('mcp__srv_zfirst__ping', 'deferred', { name: 'mcp__srv_zfirst', aliases: ['dup_alias'], description: 'First MCP' });
+    reg('mcp__srv_ext_collide__op', 'deferred', { name: 'mcp__srv_ext_collide', aliases: ['ext_ns'], description: 'Colliding MCP' });
     reg('direct_only', 'model-only');
     reg('hidden_tool', 'hidden');
     reg('inactive_tool', 'codemode');
+    reg('inactive_deferred', 'deferred');
     reg('blacklisted_tool', 'codemode');
 
     host.pi.setActiveTools([
@@ -457,8 +464,9 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
       'capability',
       'shared_mod',
       'ext_tool',
+      'srv_zfirst__ping',
       'mcp__srv_second__pong',
-      'mcp__srv_first__ping',
+      'mcp__srv_zfirst__ping',
       'mcp__srv_ext_collide__op',
       'direct_only',
       'hidden_tool',
@@ -468,13 +476,30 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
 
     const turn = await host.startTurn();
     const section = turn.systemPromptOptions.sections['codemode'] ?? '';
-    assert.doesNotMatch(section, /direct_only|hidden_tool|blacklisted_tool/);
+    assert.doesNotMatch(section, /direct_only|hidden_tool|blacklisted_tool|inactive_tool|inactive_deferred/,
+      'inactive or denied extension tools never appear in the Codemode prompt section');
+    assert.doesNotMatch(section, /shared_mod/, 'agent module shadows the same-name extension tool in the prompt');
+    assert.match(section, /ext_tool/, 'active extension tools stay in the prompt');
 
     const result = await host.runCodemode('probe4', `
+      let sharedCallBlocked = false;
+      try { await tools.shared_mod({}); } catch { sharedCallBlocked = true; }
+      let secondCallBlocked = false;
+      try { await tools.mcp__srv_second__pong({}); } catch { secondCallBlocked = true; }
+      let collideCallBlocked = false;
+      try { await tools.mcp__srv_ext_collide__op({}); } catch { collideCallBlocked = true; }
       return JSON.stringify({
         cap: await describe('capability'),
         shared: await describe('shared_mod'),
         sharedApi: await api('shared_mod'),
+        sharedListed: ALL_TOOLS.some((tool) => tool.name === 'shared_mod'),
+        sharedInTools: 'shared_mod' in tools,
+        sharedCallBlocked,
+        sharedModule: importModule('shared_mod').source,
+        listed: ALL_TOOLS.map((tool) => tool.name),
+        inactiveDeferred: await describe('inactive_deferred'),
+        secondCallBlocked,
+        collideCallBlocked,
         extNs: await describe('ext_ns'),
         dupAlias: await describe('dup_alias'),
         srvSecond: await describe('mcp__srv_second'),
@@ -486,6 +511,8 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
         blacklisted: await describe('blacklisted_tool'),
         apiDirect: await api('direct_only'),
         apiBlacklisted: await api('blacklisted_tool'),
+        exactExt: await api('srv_zfirst__ping'),
+        exactMcp: await api('mcp__srv_zfirst__ping'),
         apiCap: await api('capability'),
       });
     `);
@@ -493,6 +520,14 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
       cap: unknown;
       shared: { kind: string; name: string; sourceKind: string };
       sharedApi: string;
+      sharedListed: boolean;
+      sharedInTools: boolean;
+      sharedCallBlocked: boolean;
+      sharedModule: string;
+      listed: string[];
+      inactiveDeferred: unknown;
+      secondCallBlocked: boolean;
+      collideCallBlocked: boolean;
       extNs: { kind: string; name: string };
       dupAlias: { kind: string; name: string };
       srvSecond: unknown;
@@ -504,19 +539,38 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
       blacklisted: unknown;
       apiDirect: string;
       apiBlacklisted: string;
+      exactExt: string;
+      exactMcp: string;
       apiCap: string;
     }>(result);
 
     assert.equal(out.cap, undefined, 'core tool capability blocks colliding agent module without becoming Codemode-callable');
+    assert.match(out.exactExt, /tools\.srv_zfirst__ping/);
+    assert.doesNotMatch(out.exactExt, /tools\.mcp__srv_zfirst__ping/);
+    assert.match(out.exactMcp, /tools\.mcp__srv_zfirst__ping/);
+    assert.doesNotMatch(out.exactMcp, /tools\.srv_zfirst__ping/);
     assert.doesNotMatch(out.apiCap, /importModule\("capability"\)/);
     assert.equal(out.shared.kind, 'module', 'agent module keeps priority over extension tool');
     assert.equal(out.shared.sourceKind, 'agent');
     assert.match(out.sharedApi, /importModule\("shared_mod"\)/);
+    assert.equal(out.sharedListed, false, 'shadowed extension tool is not advertised in ALL_TOOLS');
+    assert.equal(out.sharedInTools, false, 'shadowed extension tool is not injected into the sandbox');
+    assert.equal(out.sharedCallBlocked, true, 'shadowed extension tool cannot be called from Codemode');
+    assert.equal(out.sharedModule, 'agent', 'the winning agent module stays importable');
+    assert.equal(extensionSharedCalls, 0, 'the shadowed extension execute never runs');
+    assert.equal(out.inactiveDeferred, undefined);
+    assert.equal(out.secondCallBlocked, true, 'rejected colliding MCP namespace is not callable in the sandbox');
+    assert.equal(out.collideCallBlocked, true, 'MCP namespace colliding with extension namespace is not callable in the sandbox');
+    assert.ok(!out.listed.includes('shared_mod'));
+    assert.ok(!out.listed.includes('mcp__srv_second__pong'));
+    assert.ok(!out.listed.includes('mcp__srv_ext_collide__op'));
+    assert.ok(out.listed.includes('ext_tool'));
+    assert.ok(out.listed.includes('mcp__srv_zfirst__ping'));
     assert.equal(out.extNs.kind, 'namespace', 'extension namespace keeps priority over MCP namespace');
     assert.equal(out.extNs.name, 'ext_ns');
     assert.equal(out.srvExtCollide, undefined, 'MCP namespace colliding with extension namespace is rejected');
     assert.equal(out.dupAlias.kind, 'namespace');
-    assert.equal(out.dupAlias.name, 'mcp__srv_first', 'first MCP in config order wins colliding alias over earlier-registered second MCP');
+    assert.equal(out.dupAlias.name, 'mcp__srv_zfirst', 'first MCP in config order wins colliding alias over earlier-registered second MCP');
     assert.equal(out.srvSecond, undefined, 'lower-priority colliding MCP namespace is rejected without renaming');
     assert.equal(out.srvSecondTool, undefined);
     assert.equal(out.directOnly, undefined);
@@ -525,6 +579,120 @@ test('Probe 4: api() and describe() enforce admission and deterministic resource
     assert.equal(out.blacklisted, undefined);
     assert.match(out.apiDirect, /nothing matches|no namespace or tool/i);
     assert.match(out.apiBlacklisted, /nothing matches|no namespace or tool/i);
+  } finally {
+    if (prevAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = prevAgentDir;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('registered Harness tools keep priority over same-name agent modules', async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-harness-tool-module-'));
+  const agentDir = path.join(cwd, 'agent');
+  const prevAgentDir = process.env['PI_CODING_AGENT_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  try {
+    await mkdir(path.join(agentDir, 'codemode-modules'), { recursive: true });
+    await writeFile(path.join(agentDir, 'codemode-modules', 'job_send.js'), 'module.exports = { source: "module" };');
+    await writeFile(path.join(agentDir, 'codemode-modules', 'job_key.js'), 'module.exports = { source: "module" };');
+
+    const host = createHostHarness({ cwd });
+    capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+    host.pi.registerTool({
+      name: 'job_send',
+      label: 'job_send',
+      description: 'Send input to a Shell Job',
+      exposure: 'codemode',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text', text: 'HARNESS_JOB_SEND' }], details: {} }),
+    } as unknown as ToolDefinition);
+    host.pi.setActiveTools(['codemode', 'job_send']);
+    await host.emit('session_start', {});
+
+    const result = await host.runCodemode('harness-tool', `
+      return JSON.stringify({
+        desc: await describe('job_send'),
+        api: await api('job_send'),
+        listed: ALL_TOOLS.map((tool) => tool.name),
+        output: await tools.job_send({}),
+      });
+    `);
+    const out = scriptJson<{
+      desc: { kind: string; name: string };
+      api: string;
+      listed: string[];
+      output: string;
+    }>(result);
+    assert.equal(out.desc.kind, 'tool', 'registered Harness tool stays the catalog entry');
+    assert.equal(out.desc.name, 'job_send');
+    assert.match(out.api, /tools\.job_send/);
+    assert.doesNotMatch(out.api, /importModule\("job_send"\)/);
+    assert.ok(out.listed.includes('job_send'));
+    assert.equal(out.output, 'HARNESS_JOB_SEND');
+
+    await assert.rejects(
+      host.runCodemode('harness-tool-shadowed', 'return JSON.stringify({ source: importModule("job_send").source });'),
+      { code: 'module_not_found' },
+      'agent module cannot shadow the registered Harness tool',
+    );
+    const unregistered = await host.runCodemode('harness-tool-unregistered', 'return JSON.stringify({ source: importModule("job_key").source });');
+    assert.deepEqual(scriptJson(unregistered), { source: 'module' },
+      'unregistered Harness-owned name remains available to an agent module');
+  } finally {
+    if (prevAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
+    else process.env['PI_CODING_AGENT_DIR'] = prevAgentDir;
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('module catalog collision decisions govern named imports but keep relative files', async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-module-catalog-'));
+  const agentDir = path.join(cwd, 'agent');
+  const prevAgentDir = process.env['PI_CODING_AGENT_DIR'];
+  process.env['PI_CODING_AGENT_DIR'] = agentDir;
+  try {
+    await mkdir(path.join(agentDir, 'codemode-modules'), { recursive: true });
+    const writeModule = (name: string, source: string) =>
+      writeFile(path.join(agentDir, 'codemode-modules', name), source);
+    await writeModule('Foo.mjs', 'module.exports = { name: "Foo" };');
+    await writeModule('foo.js', 'module.exports = { name: "foo" };');
+    await writeModule('foo-bar.js', 'module.exports = { name: "foo-bar" };');
+    await writeModule('foo_bar.js', 'module.exports = { name: "foo_bar" };');
+    await writeModule('uses_upper.js', 'module.exports = { name: importModule("Foo").name };');
+    await writeModule('uses_lower.js', 'module.exports = { name: importModule("foo").name };');
+    await writeModule('rel_user.js', [
+      'const dash = importModule("./foo-bar.js");',
+      'const underscore = importModule("./foo_bar.js");',
+      'module.exports = { dash: dash.name, underscore: underscore.name };',
+    ].join('\n'));
+
+    const host = createHostHarness({ cwd });
+    capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+    host.pi.setActiveTools(['codemode']);
+    await host.emit('session_start', {});
+
+    const lookup = await host.runCodemode('module-lookup', `
+      return JSON.stringify([(await describe("foo")).name, (await describe("foo-bar")).name]);
+    `);
+    const [caseWinner, formattedWinner] = scriptJson<[string, string]>(lookup);
+    for (const [winner, a, b] of [[caseWinner, 'Foo', 'foo'], [formattedWinner, 'foo-bar', 'foo_bar']] as const) {
+      assert.ok(winner === a || winner === b);
+      const loser = winner === a ? b : a;
+      const run = (id: string) => host.runCodemode(id, `return JSON.stringify(importModule("${id}").name);`);
+      assert.equal(scriptJson(await run(winner)), winner);
+      await assert.rejects(run(loser), { code: 'module_not_found' });
+      if (winner === caseWinner) {
+        assert.equal(scriptJson(await run(winner === 'Foo' ? 'uses_upper' : 'uses_lower')), winner);
+        await assert.rejects(run(loser === 'Foo' ? 'uses_upper' : 'uses_lower'), { code: 'module_not_found' });
+      }
+    }
+
+    const relative = await host.runCodemode('module-relative', `
+      const mod = importModule("rel_user");
+      return JSON.stringify({ dash: mod.dash, underscore: mod.underscore });
+    `);
+    assert.deepEqual(scriptJson(relative), { dash: 'foo-bar', underscore: 'foo_bar' },
+      'relative dependencies still resolve as files regardless of catalog name rejection');
   } finally {
     if (prevAgentDir === undefined) delete process.env['PI_CODING_AGENT_DIR'];
     else process.env['PI_CODING_AGENT_DIR'] = prevAgentDir;
@@ -610,6 +778,124 @@ test('Probe 5: pending namespace api() waits, unpermitted pending is invisible, 
     storeCountBefore,
     'aborted pending wait must not commit store() writes',
   );
+});
+
+test('pending settlement keeps the ordinary script snapshot frozen and lists only admitted members in errors', async () => {
+  const host = createHostHarness({
+    branch: [
+      { type: 'custom', customType: TOOL_BASE_RECORD, data: { version: 1, baseline: ['codemode'], load: ['mcp://docs'] } },
+      { type: 'custom', customType: TOOL_BLACKLIST_RECORD, data: { version: 1, add: ['mcp__docs__secret'] } },
+    ],
+  });
+  capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+
+  let resolveDocs!: () => void;
+  const docsReady = new Promise<void>((resolve) => { resolveDocs = resolve; });
+  let lateCalls = 0;
+  let secretCalls = 0;
+  host.pi.registerTool({
+    name: 'gate',
+    label: 'gate',
+    description: 'Release pending server and activate an unrelated tool',
+    exposure: 'direct',
+    parameters: { type: 'object', properties: {} },
+    execute: async () => {
+      host.pi.registerTool({
+        name: 'mcp__docs__search',
+        label: 'Search docs',
+        description: 'Search docs',
+        exposure: 'deferred',
+        namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
+        parameters: { type: 'object', properties: {} },
+        execute: async () => ({ content: [{ type: 'text', text: 'DOCS_SEARCH_OK' }], details: {} }),
+      } as unknown as ToolDefinition);
+      host.pi.registerTool({
+        name: 'mcp__docs__secret',
+        label: 'Secret docs',
+        description: 'Secret docs',
+        exposure: 'deferred',
+        namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
+        parameters: { type: 'object', properties: {} },
+        execute: async () => {
+          secretCalls++;
+          return { content: [{ type: 'text', text: 'SECRET' }], details: {} };
+        },
+      } as unknown as ToolDefinition);
+      host.pi.registerTool({
+        name: 'late_tool',
+        label: 'Late tool',
+        description: 'Activated while the script is running',
+        exposure: 'direct',
+        parameters: { type: 'object', properties: {} },
+        execute: async () => {
+          lateCalls++;
+          return { content: [{ type: 'text', text: 'LATE' }], details: {} };
+        },
+      } as unknown as ToolDefinition);
+      host.pi.setActiveTools(['codemode', 'gate', 'late_tool']);
+      resolveDocs();
+      return { content: [{ type: 'text', text: 'GATE_OK' }], details: {} };
+    },
+  } as unknown as ToolDefinition);
+  host.pi.setActiveTools(['codemode', 'gate']);
+  host.setPending([{
+    namespace: { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' },
+    ready: docsReady,
+  }]);
+  await host.emit('session_start', {});
+
+  const result = await host.runCodemode('pending-freeze', `
+    const before = ALL_TOOLS.map((tool) => tool.name);
+    const lateBefore = 'late_tool' in tools;
+    const gateOut = await tools.gate({});
+    const after = ALL_TOOLS.map((tool) => tool.name);
+    const lateInTools = 'late_tool' in tools;
+    const lateDescribe = await describe('late_tool');
+    const docsDescribe = await describe('docs');
+    const docsApi = await api('docs');
+    const searchOut = await tools.mcp__docs__search({});
+    let missingMessage = '';
+    try { await tools.mcp__docs__missing({}); } catch (error) { missingMessage = error.message; }
+    let secretBlocked = false;
+    let secretMessage = '';
+    try { await tools.mcp__docs__secret({}); } catch (error) { secretBlocked = true; secretMessage = error.message; }
+    return JSON.stringify({ before, gateOut, after, lateBefore, lateInTools, lateDescribe, docsDescribe, docsApi, searchOut, missingMessage, secretBlocked, secretMessage });
+  `);
+  const out = scriptJson<{
+    before: string[];
+    gateOut: string;
+    after: string[];
+    lateBefore: boolean;
+    lateInTools: boolean;
+    lateDescribe: unknown;
+    docsDescribe: { kind: string; name: string; namespace: { pending?: boolean }; tools: string[] };
+    docsApi: string;
+    searchOut: string;
+    missingMessage: string;
+    secretBlocked: boolean;
+    secretMessage: string;
+  }>(result);
+
+  assert.equal(out.gateOut, 'GATE_OK');
+  assert.deepEqual(out.after, out.before, 'ordinary sandbox tools stay frozen after pending settlement');
+  assert.equal(out.lateBefore, false);
+  assert.equal(out.lateInTools, false, 'unrelated mid-script activation never enters the running sandbox');
+  assert.equal(out.lateDescribe, undefined, 'unrelated mid-script activation never enters the running discovery catalog');
+  assert.equal(out.docsDescribe.kind, 'namespace');
+  assert.equal(out.docsDescribe.namespace.pending, undefined, 'settled pending namespace stops being connecting');
+  assert.deepEqual(out.docsDescribe.tools, ['mcp__docs__search'], 'only admitted newly ready members populate the settled namespace');
+  assert.match(out.docsApi, /mcp__docs__search/);
+  assert.doesNotMatch(out.docsApi, /mcp__docs__secret/);
+  assert.equal(out.searchOut, 'DOCS_SEARCH_OK');
+  assert.match(out.missingMessage, /has no such tool/);
+  assert.match(out.missingMessage, /mcp__docs__search/);
+  assert.doesNotMatch(out.missingMessage, /mcp__docs__secret/, 'pending errors never list blacklisted registry tools');
+  assert.equal(out.secretBlocked, true);
+  assert.doesNotMatch(out.secretMessage, /not available in this session/, 'pending errors never resolve against unfiltered ctx.tools');
+  assert.match(out.secretMessage, /has no such tool/);
+  assert.match(out.secretMessage, /Its tools: mcp__docs__search$/);
+  assert.equal(secretCalls, 0);
+  assert.equal(lateCalls, 0);
 });
 
 test('Probe 6 & 8: workspace modules obey branch, blacklist, surface, subagent scope, and report error lines', async () => {

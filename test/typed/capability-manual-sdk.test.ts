@@ -53,7 +53,9 @@ import { waitFor } from '../../test-support/async.ts';
 type ToolResult = Extract<Message, { role: 'toolResult' }>;
 type Phase = 'before' | 'after' | 'child';
 
-const SERVER = 'manual_fixture';
+// Both resources must be callable in this test; a server alias equal to
+// the extension tool name would lose the Codemode namespace claim.
+const SERVER = 'manual_server';
 const MCP_TOOL = `mcp__${SERVER}__deploy`;
 const MANUAL_TOOLS = ['manual_fixture', MCP_TOOL, 'read_mcp_resource'] as const;
 const SERVER_SCRIPT = fileURLToPath(new URL('../../test-support/synthetic-mcp-server.mjs', import.meta.url));

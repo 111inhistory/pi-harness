@@ -468,6 +468,7 @@ test('Codemode unified describe returns discriminated tools, namespaces, and mod
         apiTool: await api('big_tool'),
         apiModule: await api('fixture-module'),
         apiModuleSearch: await api({ query: 'fixture-module' }),
+        scopedSearch: await api({ query: 'fixture-module', namespace: 'fixture' }),
         apiMixed: await api('fixture-module', 'big_tool'),
       });
     ` }, undefined, undefined, { ...original.ctx, cwd } as unknown as ExtensionToolContext);
@@ -478,6 +479,7 @@ test('Codemode unified describe returns discriminated tools, namespaces, and mod
       apiTool: string;
       apiModule: string;
       apiModuleSearch: string;
+      scopedSearch: string;
       apiMixed: string;
     };
     assert.equal(value.tool.kind, 'tool');
@@ -490,6 +492,7 @@ test('Codemode unified describe returns discriminated tools, namespaces, and mod
     assert.match(value.apiTool, /tools\.big_tool/);
     assert.match(value.apiModule, /importModule\("fixture-module"\)/);
     assert.match(value.apiModuleSearch, /importModule\("fixture-module"\)/);
+    assert.doesNotMatch(value.scopedSearch, /importModule\(/, 'preset modules do not belong to tool namespaces');
     assert.match(value.apiMixed, /importModule\("fixture-module"\)/);
     assert.match(value.apiMixed, /tools\.big_tool/);
   } finally {

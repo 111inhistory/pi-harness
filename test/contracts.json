@@ -84,7 +84,8 @@
         "test/typed/capability-native-discovery.test.ts",
         "test/typed/capability-main-default-activation.test.ts",
         "test/typed/capability-mcp-reconnect.test.ts",
-        "test/typed/capability-codemode-boundary.test.ts"
+        "test/typed/capability-codemode-boundary.test.ts",
+        "test/typed/codemode-host-acceptance.test.ts"
       ]
     },
     {

@@ -332,7 +332,9 @@ npm run migrate:config-toml -- subagent-routing.json
 | `codemode.memoryLimitBytes` | 268,435,456 | Harness 沙箱内存上限，单位为字节 |
 | `codemode.defaultMaxOutputTokens` | 10,000 | 未显式指定时的输出 token 上限 |
 
-脚本显式提供的 `max_output_tokens` 优先于插件默认值。宿主按每 token 4 个 UTF-8 字节估算输出大小，并同时限制为最多 2,000 行。超出任一上限时保留头尾，保存完整输出并返回文件路径。Pi 原生 `codemode.mode` 和 `inlineBudget` 的基准仍来自 Pi 设置，不在这里重复配置；模型 Preset 可在本会话分支上记录一个生效模式覆盖（见下节），只改变声明的 `on`／`only` 投影，不改写 Pi 设置或工具 exposure。
+脚本显式提供的 `max_output_tokens` 优先于插件默认值。宿主按每 token 4 个 UTF-8 字节估算输出大小，并同时限制为最多 2,000 行。超出任一上限时保留头尾，保存完整输出并返回文件路径。
+
+`codemode.mode` 默认读取 Pi 设置。模型 Preset 可在本会话分支上覆盖生效模式（见下节），影响声明投影和顶层调用资格，不改写 Pi 设置或工具 `exposure`。
 
 ### 模块加载限制
 
@@ -349,7 +351,7 @@ npm run migrate:config-toml -- subagent-routing.json
 | `model` | `{ provider, id }`，必须存在于当前模型目录，否则整体不应用并报错 |
 | `thinkingLevel` | 思考级别名称，交由 `setThinkingLevel` 应用 |
 | `tools` | `+name`／`-name` 叠加有效启动基线；裸名数组替换该层。用户手动 base 选择优先 |
-| `codemode` | `{ mode: "on" | "only" }`；在会话分支记录生效模式，只改变声明投影，不写 Pi 设置 |
+| `codemode` | `{ mode: "on" | "only" }`；在会话分支记录生效模式，改变声明投影与对应顶层调用边界，不写 Pi 设置 |
 | `instructions` | 模型专属指引正文，作为独立 system 段落经段落日志增量投影与回放 |
 
 `/preset NAME`、`--preset NAME` 应用，`/preset clear` 撤回 Preset 的分支贡献并保留 model／thinking，`/preset` 打开选择器。命令作用于当前 Main 会话。分支快照与应用语义见[接口契约](interface-contract.md#模型-preset)。

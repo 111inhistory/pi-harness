@@ -16,7 +16,7 @@ export interface ModuleDescriptor {
   readonly id: string;
   readonly kind: ModuleSourceKind;
   readonly filePath: string;
-  readonly description?: string;
+  readonly description?: string | undefined;
 }
 
 export interface ModuleRegistryOptions {
@@ -67,8 +67,6 @@ export class ModuleLoadError extends Error {
     this.moduleId = details.moduleId;
   }
 }
-
-type RegisteredModule = ModuleDescriptor & { readonly canonicalPath: string };
 
 function isWithin(filePath: string, root: string): boolean {
   const relative = path.relative(root, filePath);
@@ -305,8 +303,8 @@ export class ModuleRegistry {
   readonly #cwd: string | undefined;
   readonly #agentDir: string | undefined;
   readonly #packageDir: string | undefined;
-  readonly #modules = new Map<string, RegisteredModule>();
-  readonly #modulesByPath = new Map<string, RegisteredModule>();
+  readonly #modules = new Map<string, ModuleDescriptor>();
+  readonly #modulesByPath = new Map<string, ModuleDescriptor>();
   readonly #visible = new Set<string>();
 
   constructor(options: ModuleRegistryOptions) {
@@ -320,14 +318,21 @@ export class ModuleRegistry {
   }
 
   list(): readonly ModuleDescriptor[] {
-    return [...this.#visible].map((id) => this.publicDescriptor(this.#modules.get(id)!));
+    return [...this.#visible].map((id) => this.#modules.get(id)!);
+  }
+
+  /**
+   * Limit non-relative `importModule(id)` resolution to the descriptors
+   * admitted by the host catalog. Relative paths still resolve as files.
+   */
+  restrictNamedModules(modules: readonly ModuleDescriptor[]): void {
+    this.#visible.clear();
+    for (const module of modules) this.#visible.add(module.id);
   }
 
   registerDirectory(
     directory: string,
     kind: Exclude<ModuleSourceKind, 'workspace'>,
-    blockedNames: ReadonlySet<string> = new Set(),
-    options: { readonly onConflict?: 'throw' | 'skip' } = {},
   ): readonly ModuleDescriptor[] {
     let entries;
     try { entries = readdirSync(directory, { withFileTypes: true }); }
@@ -335,30 +340,15 @@ export class ModuleRegistry {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
       throw new ModuleLoadError('module_path_invalid', `Cannot read ${kind} module directory${errorCodeSuffix(error)}.`);
     }
-    const onConflict = options.onConflict ?? 'throw';
     const modules: ModuleDescriptor[] = [];
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
       if (!entry.isFile() && !entry.isSymbolicLink()) continue;
       if (!hasAllowedExtension(entry.name)) continue;
       const name = path.basename(entry.name, path.extname(entry.name));
-      if (blockedNames.has(name) || (onConflict === 'skip' && blockedNames.has(name.toLowerCase()))) {
-        if (this.#modules.has(name)) {
-          if (onConflict === 'skip') continue;
-          const existing = this.#modules.get(name)!;
-          throw new ModuleLoadError('module_name_conflict',
-            `Module name ${name} is already registered as a ${existing.kind} module; cannot register a ${kind} module.`,
-            { moduleId: name });
-        }
-        continue;
-      }
       if (this.#modules.has(name)) continue;
       try {
         modules.push(this.register(name, path.join(directory, entry.name), kind, true));
       } catch (error) {
-        if (error instanceof ModuleLoadError && error.code === 'module_name_conflict') {
-          if (onConflict === 'skip') continue;
-          throw error;
-        }
         if (!(error instanceof ModuleLoadError)) throw error;
         // A single stale or invalid optional module must not disable the whole
         // Codemode surface. It remains absent until the next invocation scan.
@@ -385,9 +375,9 @@ export class ModuleRegistry {
       throw new ModuleLoadError('module_path_invalid', 'Module path must not be absolute.');
     }
     if (!specifier.startsWith('.')) {
-      const module = this.#modules.get(specifier);
+      const module = this.#visible.has(specifier) ? this.#modules.get(specifier) : undefined;
       if (module === undefined) throw new ModuleLoadError('module_not_found', `Unknown module: ${specifier}`, { moduleId: specifier });
-      return this.publicDescriptor(module);
+      return module;
     }
     const kind = importer?.kind ?? 'workspace';
     const base = importer === undefined ? this.#cwd : path.dirname(importer.filePath);
@@ -418,7 +408,7 @@ export class ModuleRegistry {
     const relativeName = path.relative(relativeRoot, resolved).replaceAll(path.sep, '/');
     const name = kind === 'workspace' ? `./${relativeName}` : `@${kind}/${relativeName}`;
     const existing = this.#modulesByPath.get(resolved);
-    if (existing !== undefined) return this.publicDescriptor(existing);
+    if (existing !== undefined) return existing;
     return this.registerResolved(name, kind, resolved, false);
   }
 
@@ -480,24 +470,29 @@ export class ModuleRegistry {
   private registerResolved(name: string, kind: ModuleSourceKind, resolved: string, visible: boolean): ModuleDescriptor {
     this.validateRegularFile(resolved, name);
     const existing = this.#modules.get(name);
-    if (existing !== undefined && existing.canonicalPath !== resolved) {
+    if (existing !== undefined && existing.filePath !== resolved) {
       throw new ModuleLoadError('module_name_conflict', `Module name ${name} is already registered as a ${existing.kind} module.`, { moduleId: name });
     }
-    if (existing !== undefined) return this.publicDescriptor(existing);
+    if (existing !== undefined) return existing;
     const byPath = this.#modulesByPath.get(resolved);
-    if (byPath !== undefined) return this.publicDescriptor(byPath);
-    const description = kind === 'workspace' ? undefined : extractModuleDescription(resolved);
-    const descriptor: RegisteredModule = {
+    if (byPath !== undefined) return byPath;
+    // Prompt and loadout only need names. Read a preset header at most once
+    // per registry, when a script actually requests discovery metadata.
+    let summary: string | null | undefined;
+    const descriptor: ModuleDescriptor = {
       id: name,
       kind,
       filePath: resolved,
-      canonicalPath: resolved,
-      ...(description === undefined ? {} : { description }),
+      get description() {
+        if (kind === 'workspace') return undefined;
+        if (summary === undefined) summary = extractModuleDescription(resolved) ?? null;
+        return summary ?? undefined;
+      },
     };
     this.#modules.set(name, descriptor);
     this.#modulesByPath.set(resolved, descriptor);
     if (visible) this.#visible.add(name);
-    return this.publicDescriptor(descriptor);
+    return descriptor;
   }
 
   private readSource(descriptor: ModuleDescriptor): string {
@@ -556,14 +551,5 @@ export class ModuleRegistry {
 
   private validateName(name: string): void {
     if (!name || name.startsWith('.') || name.includes('/') || name.includes('\\') || name.includes('\0')) throw new ModuleLoadError('module_path_invalid', 'Invalid module name.');
-  }
-
-  private publicDescriptor(module: RegisteredModule): ModuleDescriptor {
-    return {
-      id: module.id,
-      kind: module.kind,
-      filePath: module.filePath,
-      ...(module.description === undefined ? {} : { description: module.description }),
-    };
   }
 }

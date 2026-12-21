@@ -71,7 +71,7 @@ test('module names reject collisions while keeping the first registration', asyn
   assert.equal(registry.list()[0]?.filePath, first);
 });
 
-test('directory discovery reports package-agent module collisions', async (t) => {
+test('directory discovery skips a lower-priority agent module with the same name', async (t) => {
   const root = await tempDir(t);
   const packageDir = path.join(root, 'package');
   const agentDir = path.join(root, 'agent');
@@ -82,11 +82,9 @@ test('directory discovery reports package-agent module collisions', async (t) =>
 
   const registry = new ModuleRegistry({ packageDir, agentDir });
   registry.registerDirectory(packageDir, 'package');
-  assertLoadError(() => registry.registerDirectory(agentDir, 'agent', new Set(['shared'])), {
-    code: 'module_name_conflict',
-    message: /shared/,
-    root,
-  });
+  registry.registerDirectory(agentDir, 'agent');
+  assert.deepEqual(registry.list().map((mod) => mod.id), ['shared']);
+  assert.equal(registry.resolve('shared').kind, 'package');
 });
 
 test('workspace modules reject path escape and symlink traversal', async (t) => {
@@ -397,4 +395,22 @@ test('extractModuleDescription extracts concise JSDoc for package/agent modules 
   assert.doesNotMatch(pkgDesc.description ?? '', /SECRET_SOURCE/);
   assert.equal(registry.resolve('plain').description, undefined);
   assert.equal(registry.resolve('./work.js').description, undefined);
+});
+
+test('module descriptions are read lazily and cached after registration', async (t) => {
+  const root = await tempDir(t);
+  const packageDir = path.join(root, 'package');
+  await mkdir(packageDir);
+  const filePath = path.join(packageDir, 'lazy.js');
+  await writeFile(filePath, '/** First summary. */\nmodule.exports = {};');
+  const registry = new ModuleRegistry({ packageDir });
+  registry.registerDirectory(packageDir, 'package');
+  const descriptor = registry.list()[0]!;
+  assert.equal(descriptor.id, 'lazy');
+
+  await writeFile(filePath, '/** Second summary. */\nmodule.exports = {};');
+  assert.equal(descriptor.description, 'Second summary.', 'description is read on first access, not during registration');
+
+  await writeFile(filePath, '/** Third summary. */\nmodule.exports = {};');
+  assert.equal(descriptor.description, 'Second summary.', 'description is cached per registration');
 });
