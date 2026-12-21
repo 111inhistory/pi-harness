@@ -929,7 +929,16 @@ export function installCapabilityCodemode(
           if (result.ok && result.value !== undefined) {
             output.push(typeof result.value === 'string' ? result.value : JSON.stringify(result.value));
           }
-          if (!result.ok) output.push(`Script error: ${result.error.message}`);
+          if (!result.ok) {
+            const { kind, message, stack } = result.error;
+            output.push(`Script error: ${message}`);
+            // Pi prefixes guest stacks with the error name and message. Only
+            // expose guest frames, never host sandbox diagnostics.
+            if (kind === 'script' && stack) {
+              const frames = stack.split('\n').filter((line) => /^\s+at /.test(line));
+              if (frames.length > 0) output.push(frames.join('\n'));
+            }
+          }
           let text = output.join('\n');
           const maxOutputTokens = parsed.options.maxOutputTokens ?? config.codemode.defaultMaxOutputTokens;
           const maxBytes = Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, maxOutputTokens * 4));

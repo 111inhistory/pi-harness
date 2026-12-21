@@ -342,6 +342,12 @@ npm run migrate:config-toml -- subagent-routing.json
 
 准备失败时脚本不执行。导入语法错误显示虚拟 ID（脚本 `<script>`、工作区相对路径或具名模块名）和源码行列。文件系统错误只报告模块标识和错误类别，不暴露宿主绝对路径。
 
+静态准备通过后，沙箱在首次导入时才编译并初始化对应模块。同一次脚本执行中，重复导入返回原始 `module.exports`，保留对象身份、函数属性、原型、类、getter 和冻结状态。初始化失败不缓存部分导出，再次导入会重新初始化。
+
+模块编译、初始化或导出函数抛出的 `Error` 在脚本捕获的错误栈和未捕获的脚本结果中使用 `harness-module:<虚拟 ID>:<源码行>:<列>`。主脚本保留 `codemode.js` 行号。
+
+QuickJS 将动态求值的代码统一标为 `<input>`。如果脚本自行 `eval` 的函数与已导入模块中的函数源码完全相同，且出错行落在该模块的编译行号范围内，这个 `eval` 栈帧可能被标为模块帧。该限制只影响诊断，不影响函数执行或导出值。
+
 ## 模型 Preset
 
 模型 Preset 使用全局 agent 目录的 `presets.toml` 与受信项目的 `.pi/presets.toml`。项目同名项整体覆盖全局。每份文件声明顶层 `version = 1`，再在 `[presets.<name>]` 下定义条目。名称含点或空格时使用引号键，例如 `[presets.'fast.v2']`。`instructions` 可使用多行字符串。旧的无版本 TOML 使用本页的 `migrate:config-v1` 离线迁移；迁移将旧表放进 `presets` 容器，原格式和注释保留在备份中。示例见 [`config/presets.toml`](../../config/presets.toml)。每项字段：

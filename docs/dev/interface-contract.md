@@ -68,7 +68,9 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 
 `ALL_TOOLS` 只返回工具名和短描述。`api(...)` 按名称或查询词检索当前准入的工具、namespace 与模块；`describe(name)` 返回带 `kind`（`tool`／`namespace`／`module`）的结构化声明。资源按以下顺序占用名称与别名：Harness 核心工具 → 包内预置模块 → `agentDir/codemode-modules` → 扩展工具／namespace → 按配置顺序排列的 MCP namespace／工具。低优先级冲突直接拒绝，不覆盖也不自动改名。
 
-Codemode 脚本支持静态字符串字面量的同步 `importModule(id)`（加载包内模块、`agentDir/codemode-modules` 模块或工作区内相对路径 `.js`/`.mjs` 的 CommonJS 风格 `module.exports` 模块，禁止工作区 symlink、越界路径、绝对路径与循环依赖）以及绑定取消信号、deadline 和代次围栏的 `sleep(ms)`；模块仅提供代码，内部 `tools.*`/`models.*` 调用沿用当前会话权限与调用面。预置模块首部 JSDoc 摘要供 `api()`／`describe()` 返回，完整源码不自动进入系统提示词。模块配置继续使用现有分支级 `store()`／`load()`，仅在脚本成功且代次未失效时追加。
+Codemode 脚本使用静态字符串字面量同步调用 `importModule(id)`，支持包内模块、`agentDir/codemode-modules` 模块和工作区内的相对路径。路径、依赖图和大小限制见[模块加载限制](harness-configuration.md#模块加载限制)。预置模块的首部 JSDoc 摘要供 `api()`／`describe()` 查询，完整源码不进入系统提示词。
+
+模块只提供代码。模块中的 `tools.*` 和 `models.*` 沿用当前会话权限，`sleep(ms)` 受取消信号、截止时间和会话代次约束。跨调用需要保留的配置或可恢复状态使用分支级 `store()`／`load()`，仅在脚本成功且代次仍有效时写入。
 
 启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，命中组或 `tool://<exact-name>` 单工具的参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
 

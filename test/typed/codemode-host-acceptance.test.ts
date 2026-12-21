@@ -961,6 +961,18 @@ test('Probe 6 & 8: workspace modules obey branch, blacklist, surface, subagent s
     assert.equal(out.blacklistedDenied, true, 'imported module cannot bypass branch blacklist');
     assert.equal(out.directOnlyDenied, true, 'imported module cannot call direct-only tool');
     assert.match(out.stack, /harness-module:\.\/workflows\/main\.js:8/);
+    assert.doesNotMatch(out.stack, /<input>:/);
+    assert.equal(out.stack.includes(cwd), false, 'caught module stack must not leak the workspace path');
+
+    const failed = await host.runCodemode('p6-8-uncaught', `
+      const mod = importModule('./workflows/main.js');
+      mod.failHere();
+    `);
+    assert.equal(failed.isError, true);
+    const failedText = scriptText(failed);
+    assert.match(failedText, /Script error: MODULE_BOOM/);
+    assert.match(failedText, /harness-module:\.\/workflows\/main\.js:8/);
+    assert.equal(failedText.includes(cwd), false, 'module error output must not leak the workspace path');
 
     // Subagent scope denial enforced inside imported workspace module.
     const child = createHostHarness({ cwd });
@@ -989,6 +1001,70 @@ test('Probe 6 & 8: workspace modules obey branch, blacklist, surface, subagent s
       return JSON.stringify({ allowed, scopedDenied });
     `);
     assert.deepEqual(scriptJson(childRes), { allowed: 'OK:allowed_tool', scopedDenied: true });
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('Probe 6b: caught and uncaught module errors report nested virtual frames and preserve main lines', async () => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-probe6b-'));
+  try {
+    await mkdir(path.join(cwd, 'workflows'), { recursive: true });
+    await writeFile(path.join(cwd, 'workflows', 'helper.js'), [
+      'module.exports = {',
+      '  syncFail() {',
+      '    throw new Error("SYNC_HELPER");',
+      '  },',
+      '  async asyncFail() {',
+      '    throw new Error("ASYNC_HELPER");',
+      '  },',
+      '};',
+    ].join('\n'));
+    await writeFile(path.join(cwd, 'workflows', 'main.js'), [
+      "const helper = importModule('./helper.js');",
+      'module.exports = {',
+      '  runSync() { return helper.syncFail(); },',
+      '  async runAsync() { return await helper.asyncFail(); },',
+      '};',
+    ].join('\n'));
+
+    const host = createHostHarness({ cwd });
+    capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+    host.pi.setActiveTools(['codemode']);
+    await host.emit('session_start', {});
+
+    for (const [method, message, helperLine, mainLine] of [
+      ['runSync', 'SYNC_HELPER', 3, 3],
+      ['runAsync', 'ASYNC_HELPER', 6, 4],
+    ] as const) {
+      for (const caught of [false, true]) {
+        const result = await host.runCodemode(`nested-${method}-${caught}`, `
+          const mod = importModule('./workflows/main.js');
+          try { await mod.${method}(); } catch (error) { ${caught ? 'return error.stack;' : 'throw error;'} }
+        `);
+        assert.equal(result.isError === true, !caught);
+        const text = scriptText(result);
+        if (!caught) assert.ok(text.includes(`Script error: ${message}`));
+        assert.ok(text.includes(`harness-module:./workflows/helper.js:${helperLine}:`), text);
+        assert.ok(text.includes(`harness-module:./workflows/main.js:${mainLine}:`), text);
+        assert.match(text, /codemode\.js:3:/);
+        assert.doesNotMatch(text, /<input>:/);
+        assert.equal(text.includes(cwd), false, 'module error output must not leak the workspace path');
+        for (const match of text.matchAll(/codemode\.js:(\d+)/g)) {
+          assert.ok(Number(match[1]) <= 3, `runtime frame leaked into model output: ${match[0]}`);
+        }
+      }
+    }
+
+    const mainFailure = await host.runCodemode('p6b-main', `
+      importModule('./workflows/main.js');
+      throw new Error('MAIN_AFTER_MODULE');
+    `);
+    assert.equal(mainFailure.isError, true);
+    const mainText = scriptText(mainFailure);
+    assert.match(mainText, /Script error: MAIN_AFTER_MODULE/);
+    assert.match(mainText, /codemode\.js:3/);
+    assert.doesNotMatch(mainText, /harness-module:/);
   } finally {
     await rm(cwd, { recursive: true, force: true });
   }

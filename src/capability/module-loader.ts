@@ -38,7 +38,6 @@ export interface PreparedImport {
 export interface PreparedModule {
   readonly descriptor: ModuleDescriptor;
   readonly source: string;
-  readonly factorySource: string;
   readonly imports: readonly PreparedImport[];
 }
 
@@ -451,7 +450,7 @@ export class ModuleRegistry {
         return { specifier, descriptor: child.module.descriptor };
       });
       const entry: PreparedEntry = {
-        module: { descriptor, source, factorySource: this.factorySource(descriptor, source), imports },
+        module: { descriptor, source, imports },
         subtreeDepth,
       };
       visiting.delete(key);
@@ -510,17 +509,6 @@ export class ModuleRegistry {
       if (error instanceof ModuleLoadError) throw error;
       throw new ModuleLoadError('module_not_found', `Cannot read module ${descriptor.id}${errorCodeSuffix(error)}.`, { moduleId: descriptor.id });
     }
-  }
-
-  private factorySource(descriptor: ModuleDescriptor, source: string): string {
-    // QuickJS does not honor eval's sourceURL comment. Rewrite its generated
-    // <input> frame at the module boundary so callers still get a stable
-    // virtual module ID and the original source line, without exposing a host
-    // filesystem path.
-    const moduleId = JSON.stringify(`harness-module:${descriptor.id}`);
-    return `(function(module,exports,importModule){\ntry {\n${source}\n} catch (error) {\n` +
-      `if (error && typeof error.stack === 'string') error.stack = error.stack.replace(/<input>:(\\d+)(?::(\\d+))?/g, function(_, line, column) { return ${moduleId} + ':' + Math.max(1, Number(line) - 2) + (column === undefined ? '' : ':' + column); });\n` +
-      `throw error;\n}\n})\n`;
   }
 
   private validateRegularFile(filePath: string, specifier: string): void {

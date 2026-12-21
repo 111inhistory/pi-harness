@@ -47,8 +47,8 @@ test('module registry prepares static CommonJS-like modules with module-relative
   assert.equal(plan.entry.descriptor.id, './workflows/main.js');
   assert.equal(plan.modules.length, 2);
   assert.deepEqual(plan.entry.imports.map((entry) => entry.descriptor.id), ['./workflows/format.js']);
-  assert.match(plan.entry.factorySource, /^\(function\(module,exports,importModule\)\{/);
-  assert.match(plan.entry.factorySource, /module\.exports/);
+  assert.match(plan.entry.source, /^const format = importModule/);
+  assert.match(plan.entry.source, /module\.exports/);
 });
 
 test('module names reject collisions while keeping the first registration', async (t) => {

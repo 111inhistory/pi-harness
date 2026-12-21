@@ -1,29 +1,106 @@
-import type { ModulePlan, PreparedModule } from './module-loader.ts';
+import type { ModulePlan } from './module-loader.ts';
 
-/**
- * Appends a lazy QuickJS module loader after the user program. Function
- * declarations are hoisted, so the main program keeps its original source
- * line numbers while module factories are compiled only when imported.
- */
-export function injectModuleRuntime(code: string, plan: ModulePlan): string {
-  const factories = plan.modules.map((module) => `${JSON.stringify(module.descriptor.id)}:${JSON.stringify(module.factorySource)}`).join(',');
-  const resolutions = [
-    ...plan.entries.map((entry) => `${JSON.stringify(`\u0000${entry.specifier}`)}:${JSON.stringify(entry.descriptor.id)}`),
-    ...plan.modules.flatMap((module) => module.imports.map((entry) =>
-      `${JSON.stringify(`${module.descriptor.id}\u0000${entry.specifier}`)}:${JSON.stringify(entry.descriptor.id)}`,
-    )),
-  ].join(',');
-  const runtime = `\nfunction importModule(specifier){\n` +
-    `const state=importModule.__harnessState||(importModule.__harnessState={factories:Object.assign(Object.create(null),{${factories}}),resolutions:Object.assign(Object.create(null),{${resolutions}}),cache:Object.create(null),compiled:Object.create(null)});\n` +
-    `const rewrite=(error,id)=>{if(error&&typeof error.stack==='string')error.stack=error.stack.replace(/<input>:(\\d+)(?::(\\d+))?/g,(_,line,column)=>'harness-module:'+id+':'+Math.max(1,Number(line)-2)+(column===undefined?'':':'+column));return error;};\n` +
-    `const decorate=(value,id,seen)=>{if(typeof value==='function'){return function(){try{const result=value.apply(this,arguments);return result&&typeof result.then==='function'?result.catch((error)=>{throw rewrite(error,id);}):result;}catch(error){throw rewrite(error,id);}};}if(value&&typeof value==='object'&&!seen.has(value)){seen.add(value);for(const key of Object.keys(value))value[key]=decorate(value[key],id,seen);}return value;};\n` +
-    `const load=(id)=>{const cached=state.cache[id];if(cached!==undefined)return cached.exports;if(!Object.hasOwn(state.factories,id))throw new Error('Unknown module: '+id);const source=state.factories[id];const factory=state.compiled[id]||(state.compiled[id]=(0,eval)(source));const record={exports:{}};state.cache[id]=record;factory(record,record.exports,(child)=>{const key=id+'\\u0000'+child;const childId=Object.hasOwn(state.resolutions,key)?state.resolutions[key]:child;return load(childId);});record.exports=decorate(record.exports,id,new Set());return record.exports;};\n` +
-    `const key='\\u0000'+specifier;const id=Object.hasOwn(state.resolutions,key)?state.resolutions[key]:specifier;return load(id);\n` +
-    `}\n`;
-  return `${code}${runtime}`;
+function lineCount(text: string): number {
+  let count = 1;
+  for (const _match of text.matchAll(/\r\n|[\n\r\u2028\u2029]/g)) count++;
+  return count;
 }
 
-/** Returns the prepared modules injected by the host. */
-export function preparedFactorySources(plan: ModulePlan): readonly PreparedModule[] {
-  return plan.modules;
+/**
+ * Pi 1.10's QuickJS labels all eval frames <input>, ignoring sourceURL. Give
+ * each factory a disjoint line range, even for identical function bodies.
+ * Sorting shortest first minimizes total padding; generate it only at lazy
+ * compilation, never in the serialized plan. The hoisted loader goes after
+ * the script so its original line numbers and options directive stay intact.
+ */
+export function injectModuleRuntime(code: string, plan: ModulePlan): string {
+  let prefix = 0;
+  const modules = plan.modules
+    .map(({ descriptor, source }) => ({
+      id: descriptor.id,
+      virtualId: `harness-module:${descriptor.id}`,
+      source: `(function(module,exports,importModule){\n${source}\n})`,
+      lines: lineCount(source),
+    }))
+    .sort((a, b) => a.lines - b.lines)
+    .map((module) => {
+      const entry = { ...module, prefix };
+      prefix += module.lines;
+      return entry;
+    });
+  const resolutions = [
+    ...plan.entries.map((entry) => [`\0${entry.specifier}`, entry.descriptor.id]),
+    ...plan.modules.flatMap((module) => module.imports.map((entry) =>
+      [`${module.descriptor.id}\0${entry.specifier}`, entry.descriptor.id],
+    )),
+  ];
+  return code + String.raw`
+function importModule(specifier) {
+  if (!importModule.load) {
+    const modules = ${JSON.stringify(modules)};
+    const byId = new Map(modules.map(module => [module.id, module]));
+    const resolutions = new Map(${JSON.stringify(resolutions)});
+    const cache = new Map();
+    const factories = new Map();
+    const functionSource = Function.prototype.toString;
+    let compiling;
+
+    // Syntax errors have no function and are captured during eval. Runtime
+    // frames also need a source check: user eval and Function share <input>.
+    const locate = (frame, line) => {
+      const fn = frame.getFunction();
+      if (fn === null) return compiling;
+      const module = modules.find(m => line > m.prefix + 1 && line <= m.prefix + 1 + m.lines);
+      if (module && factories.has(module.id) && module.source.includes(functionSource.call(fn))) return module;
+    };
+    Error.prepareStackTrace = (_error, frames) => {
+      const lines = [];
+      for (const frame of frames) {
+        const name = frame.getFunctionName() || '<anonymous>';
+        if (frame.isNative()) {
+          lines.push('    at ' + name + ' (native)');
+          continue;
+        }
+        let file = frame.getFileName();
+        let line = frame.getLineNumber();
+        if (file === 'codemode.js' && line > ${lineCount(code)}) continue;
+        const module = file === '<input>' && locate(frame, line);
+        if (module) {
+          file = module.virtualId;
+          line = Math.min(module.lines, Math.max(1, line - module.prefix - 1));
+        }
+        const location = file + ':' + line + ':' + frame.getColumnNumber();
+        lines.push('    at ' + (frame.getFunction() === null ? location : name + ' (' + location + ')'));
+      }
+      return lines.join('\n');
+    };
+
+    const load = (parent, specifier) => {
+      const id = resolutions.get(parent + '\0' + specifier);
+      const module = byId.get(id);
+      if (!module) throw new Error('Unknown module: ' + specifier);
+      if (cache.has(id)) return cache.get(id).exports;
+      if (!factories.has(id)) {
+        compiling = module;
+        try {
+          factories.set(id, (0, eval)('\n'.repeat(module.prefix) + module.source));
+        } finally {
+          compiling = undefined;
+        }
+      }
+      const record = { exports: {} };
+      cache.set(id, record);
+      try {
+        factories.get(id)(record, record.exports, child => load(id, child));
+      } catch (error) {
+        cache.delete(id);
+        throw error;
+      }
+      return record.exports;
+    };
+    importModule.load = load;
+  }
+  return importModule.load('', specifier);
+}
+`;
 }

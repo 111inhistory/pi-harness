@@ -98,7 +98,8 @@
         }
       ],
       "tests": [
-        "test/typed/module-loader.test.ts"
+        "test/typed/module-loader.test.ts",
+        "test/typed/module-runtime.test.ts"
       ]
     },
     {
