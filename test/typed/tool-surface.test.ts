@@ -237,6 +237,21 @@ test('rawMcpToolExposure resolves original names in exact, ordered wildcard, the
     codemodeAvailable: false,
   }), null);
 
+  // Inherited Object.prototype names only honor own exact overrides.
+  const inherited = createMcpSurfaceLedger();
+  recordMcpConfigServers(inherited, [
+    { name: 'proto', config: { exposure: 'codemode', toolExposure: { '*': 'codemode' } } },
+    { name: 'own', config: { exposure: 'deferred', toolExposure: { constructor: 'hidden', toString: 'direct', '*': 'deferred' } } },
+  ]);
+  recordMcpToolRegistration(inherited, { name: 'mcp__proto__constructor', label: 'proto/constructor' });
+  recordMcpToolRegistration(inherited, { name: 'mcp__proto__toString', label: 'proto/toString' });
+  recordMcpToolRegistration(inherited, { name: 'mcp__own__constructor', label: 'own/constructor' });
+  recordMcpToolRegistration(inherited, { name: 'mcp__own__toString', label: 'own/toString' });
+  assert.equal(rawMcpToolExposure(inherited, tool('mcp__proto__constructor', 'proto')), 'codemode');
+  assert.equal(rawMcpToolExposure(inherited, tool('mcp__proto__toString', 'proto')), 'codemode');
+  assert.equal(rawMcpToolExposure(inherited, tool('mcp__own__constructor', 'own')), 'hidden');
+  assert.equal(rawMcpToolExposure(inherited, tool('mcp__own__toString', 'own')), 'direct');
+
   // Without a registration fact, a normalized suffix is not used to guess a raw override.
   assert.equal(rawMcpToolExposure(ledger, tool('mcp__docs__missing_item', 'docs')), 'deferred');
 });

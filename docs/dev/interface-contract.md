@@ -56,7 +56,8 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 - 禁用原生 `tool_search`，不向模型默认注入 `<mcp_servers>`。
 - 不在 Codemode 沙箱中注册 `searchTools`。仅隐藏说明文字不算禁用。
 - `sections.codemode`、`ALL_TOOLS`、`api(...)`、`describe(name)` 和沙箱执行按相同规则筛选资源。未激活的扩展工具不进入 Codemode 目录。预置模块与扩展工具同名时，只有模块能在 Codemode 中使用；工具的原生声明和直接调用资格另行判定。
-- Harness 在 MCP 工具注册时保留原始工具名。判定调用面时按原名依次匹配 `toolExposure` 精确项、按配置顺序排列的通配符、服务器默认值；不从规范化或哈希后的名称反推。`codemode` 映射为 `codemode-only`（仅可从活跃 Codemode 嵌套调用，顶层直接调用在 `tool_call` 边界被拒绝）；`deferred` 与未带 Harness 元数据的第三方扩展工具映射为 `both`（既可直接调用也可从 Codemode 调用）；`model-only` 映射为 `direct-only`（禁止从 Codemode 嵌套调用）；`hidden` 两端均禁止。
+- Harness 在 MCP 工具注册时保留原始工具名。判定调用面时按原名依次匹配 `toolExposure` 中显式配置的精确项、按配置顺序排列的通配符、服务器默认值；不从规范化或哈希后的名称反推。`constructor`、`toString` 等名称与其他工具名遵守相同规则，配置对象的继承属性不算精确项。
+- `codemode` 映射为 `codemode-only`（仅可从活跃 Codemode 嵌套调用，顶层直接调用在 `tool_call` 边界被拒绝）；`deferred` 与未带 Harness 元数据的第三方扩展工具映射为 `both`（既可直接调用也可从 Codemode 调用）；`model-only` 映射为 `direct-only`（禁止从 Codemode 嵌套调用）；`hidden` 两端均禁止。
 - `codemode.mode === "only"` 为执行策略：当 Codemode 激活时，纳入 Codemode 投影的普通 `direct` 工具的 `surface.direct` 置为 `false`（顶层直接调用被拒绝，仅通过 Codemode 脚本调用），未被投影的 `direct-only` 工具和 `capability` 保持直接可调用。
 - 顶层调用（`parentToolCallId === undefined`）与嵌套调用通过宿主维护的活跃 Codemode 调用标识严格区分；其他工具发起的嵌套调用不能获得 `codemode-only` 权限。
 - MCP 工具经 Capability 选中并激活后才可执行（或由活跃 Codemode 脚本调用已加载 pending MCP 容器下刚就绪且未受黑名单／作用域限制的成员）。原生 MCP 连接、认证和调用管线仍由 Pi 提供。

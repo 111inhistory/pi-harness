@@ -382,7 +382,8 @@ function configuredMcpToolExposure(
 ): RawMcpExposure {
   const overrides = server.toolExposure;
   if (overrides !== undefined && rawToolName !== undefined) {
-    const exact = overrides[rawToolName];
+    // Own keys only: Object.prototype names are valid MCP tool names.
+    const exact = Object.hasOwn(overrides, rawToolName) ? overrides[rawToolName] : undefined;
     if (exact !== undefined) return exact;
     for (const [pattern, exposure] of Object.entries(overrides)) {
       if (pattern.includes('*') && toolPatternRegExp(pattern).test(rawToolName)) return exposure;

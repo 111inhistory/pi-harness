@@ -307,6 +307,14 @@ export function installCapabilityMcp(pi: ExtensionAPI, options: McpExtensionOpti
         } else if (options.loadConfig !== undefined && !alreadyRegistered && rawMcpToolExposure(ledger, tool) === undefined) {
           syncWithExtensionServers();
         }
+        // Pi 1.10 getMcpToolExposure indexes a plain object. A tool named
+        // "constructor" can receive an inherited function instead of an
+        // exposure. Restore Pi's registration encoding only in that case;
+        // keep normal SDK decisions, including hidden withdrawals.
+        if (typeof tool.exposure !== 'string') {
+          const raw = rawMcpToolExposure(ledger, tool);
+          tool = { ...tool, exposure: raw === 'codemode' ? 'deferred' : raw ?? 'hidden' };
+        }
       }
       return pi.registerTool(executionTool(tool));
     },

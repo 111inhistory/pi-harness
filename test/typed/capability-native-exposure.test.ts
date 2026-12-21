@@ -184,12 +184,10 @@ test('raw toolExposure overrides decide the direct tool_call verdict through rea
     let step = 0;
     runtime.streamSimple = () => {
       const stream = new AssistantMessageEventStream();
-      const message = step === 0
-        ? response([{ type: 'toolCall', id: 'call-docs', name: 'mcp__docs__read_item', arguments: {} }], 'toolUse')
-        : step === 1
-          ? response([{ type: 'toolCall', id: 'call-mixed', name: 'mcp__mixed__read_item', arguments: {} }], 'toolUse')
-          : response([{ type: 'text', text: 'done' }], 'stop');
-      step += 1;
+      const target = servers[step++];
+      const message = target
+        ? response([{ type: 'toolCall', id: 'call-' + target.name, name: target.id, arguments: {} }], 'toolUse')
+        : response([{ type: 'text', text: 'done' }], 'stop');
       stream.push({ type: 'done', reason: message.stopReason as 'stop' | 'toolUse', message });
       stream.end();
       return stream;
@@ -198,23 +196,36 @@ test('raw toolExposure overrides decide the direct tool_call verdict through rea
     const settingsManager = SettingsManager.inMemory({
       retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: 'off',
     });
+    const servers = [
+      {
+        name: 'docs', tool: 'read-item', id: 'mcp__docs__read_item', direct: false,
+        config: { command: 'unused', exposure: 'deferred', toolExposure: { 'read-item': 'codemode', '*': 'deferred' } },
+      },
+      {
+        name: 'mixed', tool: 'read-item', id: 'mcp__mixed__read_item', direct: true,
+        config: { command: 'unused', exposure: 'codemode', toolExposure: { 'read-item': 'deferred' } },
+      },
+      {
+        name: 'inherited_codemode', tool: 'constructor', id: 'mcp__inherited_codemode__constructor', direct: false,
+        config: { command: 'unused', exposure: 'codemode', toolExposure: { '*': 'codemode' } },
+      },
+      {
+        name: 'inherited_deferred', tool: 'toString', id: 'mcp__inherited_deferred__toString', direct: true,
+        config: { command: 'unused', exposure: 'codemode', toolExposure: { '*': 'deferred' } },
+      },
+    ] as const;
     const controlled = {
       name: 'harness-raw-mcp-exposure',
       factory(api: ExtensionAPI) {
         pi = api;
         capabilityExtension(api);
         installCapabilityMcp(api, {
-          loadConfig: () => ({ errors: [], autoEnableCodemode: false, servers: [
-            {
-              name: 'docs', source: 'test',
-              config: { command: 'unused', exposure: 'deferred', toolExposure: { 'read-item': 'codemode', '*': 'deferred' } },
-            },
-            {
-              name: 'mixed', source: 'test',
-              config: { command: 'unused', exposure: 'codemode', toolExposure: { 'read-item': 'deferred' } },
-            },
-          ] }),
-          createTransport: (entry) => offlineTransport(entry.name, 'read-item', mcpCalls),
+          loadConfig: () => ({
+            errors: [], autoEnableCodemode: false,
+            servers: servers.map(({ name, config }) => ({ name, source: 'test', config })),
+          }),
+          createTransport: (entry) => offlineTransport(
+            entry.name, servers.find((server) => server.name === entry.name)!.tool, mcpCalls),
           logPath: path.join(cwd, 'mcp.log'),
         });
       },
@@ -230,42 +241,38 @@ test('raw toolExposure overrides decide the direct tool_call verdict through rea
       model, settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(cwd) }));
     await session.bindExtensions({ onError: (error) => errors.push(error) });
     assert.ok(pi);
-    await waitFor(() => pi!.getAllTools().some((entry) => entry.name === 'mcp__docs__read_item'));
-    await waitFor(() => pi!.getAllTools().some((entry) => entry.name === 'mcp__mixed__read_item'));
+    await waitFor(() => {
+      const registered = new Set(pi!.getAllTools().map((entry) => entry.name));
+      return servers.every(({ id }) => registered.has(id));
+    });
+    const registered = pi.getAllTools();
+    for (const { id } of servers) {
+      assert.equal(registered.find((entry) => entry.name === id)?.exposure, 'deferred',
+        `Pi must register both codemode and deferred as deferred: ${id}`);
+    }
 
-    const docs = pi.getAllTools().find((entry) => entry.name === 'mcp__docs__read_item')!;
-    const mixed = pi.getAllTools().find((entry) => entry.name === 'mcp__mixed__read_item')!;
-    assert.equal(docs.exposure, 'deferred', 'Pi maps the raw codemode override to deferred');
-    assert.equal(mixed.exposure, 'deferred', 'Pi keeps the raw deferred override as deferred');
-
-    // Select both tools on the branch so only the direct guard decides.
+    // Select every tool on the branch so only the direct guard decides.
     session.sessionManager.appendCustomEntry(CAPABILITY_DISCOVERY_RECORD, {
       version: 1,
       result: {
         status: 'ok', tools: [], skills: [],
-        mcp: [
-          { ref: 'tool://mcp__docs__read_item', name: 'mcp__docs__read_item', kind: 'tool', status: 'available', server: 'docs' },
-          { ref: 'tool://mcp__mixed__read_item', name: 'mcp__mixed__read_item', kind: 'tool', status: 'available', server: 'mixed' },
-        ],
+        mcp: servers.map(({ name, id }) => ({
+          ref: `tool://${id}`, name: id, kind: 'tool', status: 'available', server: name,
+        })),
         coverage: { local: 'searched', remote: 'not_searched' },
       },
     });
-    pi.setActiveTools([...pi.getActiveTools(), 'mcp__docs__read_item', 'mcp__mixed__read_item']);
+    pi.setActiveTools([...pi.getActiveTools(), ...servers.map(({ id }) => id)]);
 
-    await session.prompt('Call both MCP tools directly');
+    await session.prompt('Call all MCP tools directly');
     const toolResults = session.messages.filter((message) => message.role === 'toolResult');
-    const docsResult = toolResults.find((message) => message.role === 'toolResult' && message.toolName === 'mcp__docs__read_item');
-    const mixedResult = toolResults.find((message) => message.role === 'toolResult' && message.toolName === 'mcp__mixed__read_item');
-    assert.ok(docsResult?.role === 'toolResult');
-    assert.ok(mixedResult?.role === 'toolResult');
-    assert.equal(docsResult.isError, true, 'raw codemode override under a deferred server blocks direct execution');
-    const docsText = docsResult.content
-      .filter((part) => part.type === 'text')
-      .map((part) => part.text)
-      .join('\n');
-    assert.match(docsText, /Codemode/i);
-    assert.equal(mixedResult.isError, false, 'raw deferred override under a codemode server allows direct execution');
-    assert.deepEqual(mcpCalls, ['mixed'], 'only the directly callable MCP tool reached its server');
+    for (const { id, direct } of servers) {
+      const result = toolResults.find((message) => message.toolName === id);
+      assert.ok(result, id);
+      assert.equal(result.isError, !direct, id);
+      if (!direct) assert.match(result.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n'), /Codemode/i);
+    }
+    assert.deepEqual(mcpCalls, ['mixed', 'inherited_deferred'], 'only the directly callable MCP tools reached their servers');
     assert.deepEqual(errors, []);
   } finally {
     session?.dispose();
