@@ -14,11 +14,19 @@
  */
 
 import { createEligibleToolCatalog } from './tool-catalog.ts';
+import {
+  isCodemodeOnlySurface,
+  mcpSurfaceLedger,
+  resolveBaseToolSurface,
+  type McpSurfaceLedger,
+  type ToolSurface,
+} from './tool-surface.ts';
 
 /** The registered tool shape activation needs. */
 export interface ActivationTool {
   readonly name: string;
   readonly exposure?: string | undefined;
+  readonly namespace?: { readonly name: string; readonly aliases?: readonly string[] | undefined } | undefined;
 }
 
 /** The SDK surface this module needs; an ExtensionAPI satisfies it. */
@@ -60,6 +68,20 @@ export function toolReachability(
   return exposure === 'codemode' && !context.codemodeAvailable ? 'unreachable' : null;
 }
 
+/**
+ * Whether activating a tool with the given base surface gives the model a call
+ * path. Any `codemode-only` surface (whether explicit `exposure: 'codemode'`
+ * or raw MCP `codemode` mapped by Pi to `'deferred'`) requires an active,
+ * eligible Codemode entry.
+ */
+export function surfaceReachability(
+  surface: ToolSurface,
+  context: ReachabilityContext,
+): ActivationSkipReason | null {
+  if (surface.discovery === 'hidden' || (!surface.direct && !surface.codemode)) return 'hidden';
+  return isCodemodeOnlySurface(surface) && !context.codemodeAvailable ? 'unreachable' : null;
+}
+
 /** Codemode is usable when it is both active and eligible in this session. */
 export function codemodeAvailable(host: ActivationHost): boolean {
   return host.getActiveTools().includes('codemode') && createEligibleToolCatalog(host).names.has('codemode');
@@ -86,6 +108,8 @@ export interface ActivationOptions {
   readonly blocked?: (name: string) => boolean;
   /** Reachability inputs to reuse; resolved from the host when omitted. */
   readonly reachability?: ReachabilityContext;
+  /** Raw MCP surface ledger to reuse; resolved from the host when omitted. */
+  readonly ledger?: McpSurfaceLedger | undefined;
 }
 
 /**
@@ -105,6 +129,7 @@ export function activateToolNames(
     ? {}
     : { blocked: (tool) => blocked(tool.name) }).byName;
   const reachability = options.reachability ?? { codemodeAvailable: codemodeAvailable(host) };
+  const ledger = options.ledger ?? mcpSurfaceLedger(host);
   const registered = new Map(host.getAllTools().map((tool) => [tool.name, tool]));
   const active = new Set(host.getActiveTools());
   const requested: string[] = [];
@@ -119,7 +144,8 @@ export function activateToolNames(
       skipped.push({ name, reason: 'not_registered' });
       continue;
     }
-    if (tool.exposure === 'hidden') {
+    const baseSurface = resolveBaseToolSurface(tool, ledger);
+    if (tool.exposure === 'hidden' || baseSurface.discovery === 'hidden') {
       skipped.push({ name, reason: 'hidden' });
       continue;
     }
@@ -131,7 +157,7 @@ export function activateToolNames(
       skipped.push({ name, reason: 'not_permitted' });
       continue;
     }
-    const unreachable = toolReachability(tool.exposure, reachability);
+    const unreachable = surfaceReachability(baseSurface, reachability);
     if (unreachable !== null) {
       skipped.push({ name, reason: unreachable });
       continue;

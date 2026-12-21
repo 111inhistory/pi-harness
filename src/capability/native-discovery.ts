@@ -1,5 +1,6 @@
 import {
   createMcpExtension,
+  getAgentDir,
   type ExtensionAPI,
   type ExtensionContext,
   type McpExtensionOptions,
@@ -10,6 +11,16 @@ import { createToolAdmission, isMcpExecutionTool, isNativeDiscoveryTool } from '
 import { installCapabilityCodemode } from './codemode.ts';
 import { setIndependentDeclarations } from './declaration-visibility.ts';
 import { projectDiscoveryDeclarations } from './declarations.ts';
+import {
+  createMcpSurfaceLedger,
+  loadMcpSurfaceConfigFromDisk,
+  mergeMcpSurfaceServers,
+  publishMcpSurfaceLedger,
+  rawMcpToolExposure,
+  recordMcpConfigServers,
+  updateMcpServerExposure,
+  type McpServerConfigInput,
+} from './tool-surface.ts';
 import { DEFAULT_HARNESS_CONFIG, type HarnessConfigProvider } from '../harness-config.ts';
 import { promptString } from '../prompt-text.ts';
 
@@ -17,6 +28,20 @@ const text = {
   disabledDescription: promptString('native-discovery.json', 'disabledDescription'),
   resourceReadRequirement: promptString('native-discovery.json', 'resourceReadRequirement'),
 };
+
+export function mcpServerOf(tool: {
+  readonly name: string;
+  readonly namespace?: { readonly name: string; readonly aliases?: readonly string[] } | undefined;
+}): string | undefined {
+  if (tool.namespace?.aliases?.[0]) return tool.namespace.aliases[0];
+  if (tool.namespace?.name.startsWith('mcp__')) return tool.namespace.name.slice('mcp__'.length);
+  if (tool.name.startsWith('mcp__')) {
+    const rest = tool.name.slice('mcp__'.length);
+    const sep = rest.indexOf('__');
+    return sep > 0 ? rest.slice(0, sep) : undefined;
+  }
+  return undefined;
+}
 
 /** Disable discovery as executable tools, not just as prompt recommendations. */
 export function installNativeDiscoveryBoundary(
@@ -50,7 +75,7 @@ export function installNativeDiscoveryBoundary(
       ? (name: string) => !isNativeDiscoveryTool(name) && !isMcpExecutionTool(name)
       : admissionFor(currentContext).admits,
     configFor,
-    (ctx) => admissionFor(ctx).admitsServer,
+    (ctx) => admissionFor(ctx).admitsPendingServer,
   );
   // The native loadout owns the real declaration mask (hidden declarations plus
   // lazy schemas). Publish it so permission changes can remove a tool at once
@@ -156,13 +181,68 @@ function awaitsRecordedMcpTools(pi: ExtensionAPI, ctx: ExtensionContext): boolea
  * preventing a second connection manager from running beside this one.
  */
 export function installCapabilityMcp(pi: ExtensionAPI, options: McpExtensionOptions = {}): void {
+  const ledger = createMcpSurfaceLedger();
+  publishMcpSurfaceLedger(pi, ledger);
+  let lastConfiguredServers: readonly McpServerConfigInput[] | undefined;
+  let lastSessionContext: { readonly cwd: string; readonly projectTrusted: boolean } | undefined;
+  const seenMcpTools = new Set<string>();
+  const refreshedServersThisTick = new Set<string>();
+  let resetTickScheduled = false;
+
+  const scheduleTickReset = (): void => {
+    if (resetTickScheduled) return;
+    resetTickScheduled = true;
+    queueMicrotask(() => {
+      resetTickScheduled = false;
+      refreshedServersThisTick.clear();
+    });
+  };
+
+  const refreshFromDisk = (ctx: { readonly cwd: string; readonly projectTrusted: boolean }): void => {
+    const merged = loadMcpSurfaceConfigFromDisk(
+      getAgentDir(),
+      ctx.cwd,
+      ctx.projectTrusted,
+      pi.getMcpServers?.() ?? [],
+    );
+    recordMcpConfigServers(ledger, merged);
+  };
+
+  const syncWithExtensionServers = (): void => {
+    const extensionServers = pi.getMcpServers?.() ?? [];
+    if (options.loadConfig !== undefined) {
+      if (lastConfiguredServers !== undefined) {
+        recordMcpConfigServers(ledger, mergeMcpSurfaceServers(lastConfiguredServers, extensionServers));
+      }
+      return;
+    }
+    if (lastSessionContext !== undefined) {
+      refreshFromDisk(lastSessionContext);
+    } else if (extensionServers.length > 0) {
+      recordMcpConfigServers(ledger, extensionServers);
+    }
+  };
+
   // Pi's native startup wait is decided once per session and its own
   // `waitedForStartup` latch is reset on session_start. The dependency check is
   // the same first-request question, so it runs once and is reset the same way,
   // instead of replaying the transcript before every prompt of a long
   // conversation.
   let startupDependencyUnchecked = true;
-  pi.on('session_start', () => { startupDependencyUnchecked = true; });
+  // Registered before createMcpExtension so raw MCP exposure is captured before
+  // servers begin connecting or registering tools.
+  pi.on('session_start', (_event, ctx) => {
+    startupDependencyUnchecked = true;
+    seenMcpTools.clear();
+    refreshedServersThisTick.clear();
+    lastSessionContext = { cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() };
+    if (options.loadConfig === undefined) {
+      refreshFromDisk(lastSessionContext);
+    }
+  });
+  pi.on('mcp_servers_change', () => {
+    syncWithExtensionServers();
+  });
 
   const backendContext = <T extends ExtensionContext>(ctx: T): T => {
     // The native backend does not know Capability can activate tools without
@@ -209,7 +289,42 @@ export function installCapabilityMcp(pi: ExtensionAPI, options: McpExtensionOpti
       }
       return pi.on(event as never, adapted as never);
     }) as ExtensionAPI['on'],
-    registerTool: (tool) => pi.registerTool(executionTool(tool)),
+    registerTool: (tool) => {
+      if (tool.name.startsWith('mcp__')) {
+        const alreadyRegistered = seenMcpTools.has(tool.name);
+        seenMcpTools.add(tool.name);
+        if (options.loadConfig === undefined && lastSessionContext !== undefined) {
+          const nsKey = tool.namespace?.name ?? tool.name;
+          if (((alreadyRegistered && options.updateConfig === undefined)
+            || (!alreadyRegistered && rawMcpToolExposure(ledger, tool) === undefined))
+            && !refreshedServersThisTick.has(nsKey)) {
+            refreshedServersThisTick.add(nsKey);
+            scheduleTickReset();
+            refreshFromDisk(lastSessionContext);
+          }
+        } else if (options.loadConfig !== undefined && !alreadyRegistered && rawMcpToolExposure(ledger, tool) === undefined) {
+          syncWithExtensionServers();
+        }
+      }
+      return pi.registerTool(executionTool(tool));
+    },
   };
-  createMcpExtension(options)(adapter);
+  const effectiveOptions: McpExtensionOptions = {
+    ...options,
+    ...(options.loadConfig === undefined ? {} : {
+      loadConfig: (ctx) => {
+        const loaded = options.loadConfig!(ctx);
+        lastConfiguredServers = loaded.servers;
+        recordMcpConfigServers(ledger, mergeMcpSurfaceServers(loaded.servers, pi.getMcpServers?.() ?? []));
+        return loaded;
+      },
+    }),
+    ...(options.updateConfig === undefined ? {} : {
+      updateConfig: (entry, patch) => {
+        options.updateConfig!(entry, patch);
+        updateMcpServerExposure(ledger, entry.name, patch);
+      },
+    }),
+  };
+  createMcpExtension(effectiveOptions)(adapter);
 }

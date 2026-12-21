@@ -64,6 +64,10 @@ export interface ToolAdmission {
   readonly requested: (name: string) => boolean;
   /** Whether a selected, active MCP member of `server` qualifies a resource read. */
   readonly admitsServer: (server: unknown) => boolean;
+  /** Whether `server` is admitted as an active server or an unblocked pending MCP container. */
+  readonly admitsPendingServer: (server: unknown) => boolean;
+  /** Whether a newly registered pending MCP tool `name` on `server` may execute now. */
+  readonly admitsPendingTool: (name: string, server: unknown) => boolean;
 }
 
 /** The registered tool metadata admission needs. */
@@ -150,9 +154,6 @@ export function createToolAdmission(
     (requested(name) || !removalPending(name));
   const admitsServer = (server: unknown): boolean => {
     if (typeof server !== 'string' || server === '') return false;
-    const loaded = access.loadedContainers.find((container) =>
-      container.kind === 'mcp' && container.target === `mcp://${server}` && !container.blocked);
-    if (loaded !== undefined) return true;
     return tools.some((tool) => requested(tool.name) && active.has(tool.name) &&
       !blocked(tool.name) &&
       tool.exposure !== 'hidden' && tool.exposure !== 'model-only' &&
@@ -160,5 +161,22 @@ export function createToolAdmission(
       tool.name.startsWith('mcp__') && tool.namespace?.name.startsWith('mcp__') &&
       tool.namespace.aliases?.includes(server) === true);
   };
-  return { declares, admits, blacklisted, blocked, requested, admitsServer };
+  const admitsPendingServer = (server: unknown): boolean => {
+    if (typeof server !== 'string' || server === '') return false;
+    if (admitsServer(server)) return true;
+    const loaded = access.loadedContainers.find((container) =>
+      container.kind === 'mcp' && container.target === `mcp://${server}` && !container.blocked);
+    if (loaded === undefined) return false;
+    const sanitizedProbe = `mcp__${server.replace(/[^A-Za-z0-9_]/g, '_')}__`;
+    const rawProbe = `mcp__${server}__`;
+    if (blocked(sanitizedProbe) || blocked(rawProbe)) return false;
+    if (!scope.allows(`mcp://${server}`) || !scope.allows(sanitizedProbe) || !scope.allows(rawProbe)) return false;
+    if (loaded.members.length > 0 && !loaded.members.some((name) => !blocked(name) && scope.allows(name))) {
+      return false;
+    }
+    return true;
+  };
+  const admitsPendingTool = (name: string, server: unknown): boolean =>
+    !blocked(name) && scope.allows(name) && admitsPendingServer(server);
+  return { declares, admits, blacklisted, blocked, requested, admitsServer, admitsPendingServer, admitsPendingTool };
 }

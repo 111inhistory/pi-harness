@@ -11,7 +11,8 @@ import { matchesLazySchemaRef, parseLazySchemaRefs, type LazySchemaRefs } from '
 import { createCapabilityScopeView, type CapabilityScopeView } from './scope.ts';
 import { matchesToolTarget, type ToolTarget, type ToolTargetKind, type ToolTargetRecord } from './targets.ts';
 import { classifyTool, isMcpTool, type ToolCategory } from './tool-classify.ts';
-import { toolReachability } from './activation.ts';
+import { surfaceReachability } from './activation.ts';
+import { mcpSurfaceLedger, resolveBaseToolSurface } from './tool-surface.ts';
 import { replay, type AccessState, type Contribution, type PresetToolLayer } from './tool-access-replay.ts';
 
 /** The host surface reads need. */
@@ -465,13 +466,14 @@ export function queryToolAccess(
   const lazyRefs: LazySchemaRefs = parseLazySchemaRefs(options.schemaRefs);
   const codemodeFacts = view.facts('codemode');
   const codemodeAvailable = active.has('codemode') && codemodeFacts.requested && scope.allows('codemode');
+  const ledger = mcpSurfaceLedger(host);
   const eligible = (name: string): boolean => {
     const tool = byName.get(name);
-    return tool !== undefined && tool.exposure !== 'hidden' && scope.allows(name);
+    return tool !== undefined && resolveBaseToolSurface(tool, ledger).discovery !== 'hidden' && scope.allows(name);
   };
   const reachable = (name: string): boolean => {
     const tool = byName.get(name);
-    return tool !== undefined && toolReachability(tool.exposure, { codemodeAvailable }) === null;
+    return tool !== undefined && surfaceReachability(resolveBaseToolSurface(tool, ledger), { codemodeAvailable }) === null;
   };
 
   const names = new Set<string>();
