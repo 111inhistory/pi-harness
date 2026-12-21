@@ -12,7 +12,7 @@
 
 import { activateToolNames, type ActivationSkip } from './activation.ts';
 import { planNoSchema } from './lazy-schemas.ts';
-import { independentDeclarations } from './declaration-visibility.ts';
+import { independentDeclarations, previewCodemodeSelection } from './declaration-visibility.ts';
 import { extractUsedToolsFromWindow, extractWindowEntries } from './pruning.ts';
 import { createCapabilityScopeView } from './scope.ts';
 import {
@@ -703,6 +703,16 @@ function additionWrite(
     return emptyResult(action, null, { rejected: resolution.rejected, excluded: resolution.excluded });
   }
   const noSchemaModes = [...resolution.modes].filter(([, mode]) => mode === 'no-schema').map(([name]) => name);
+  const recordType = action === 'base-add' ? TOOL_BASE_RECORD : TOOL_DYNAMIC_RECORD;
+  const schemaModes = [...resolution.modes].filter(([, mode]) => mode === 'schema').map(([name]) => name);
+  const modeFields = {
+    ...(noSchemaModes.length === 0 ? {} : { noSchema: noSchemaModes }),
+    ...(schemaModes.length === 0 ? {} : { schema: schemaModes }),
+  };
+  const payload = payloadOf(action === 'base-add'
+    ? { version: TOOL_BASE_VERSION, load: resolution.loads.map((target) => target.target), add: resolution.selected, ...modeFields }
+    : { version: TOOL_DYNAMIC_VERSION, load: resolution.loads.map((target) => target.target), activate: resolution.selected, ...modeFields });
+  const nextBranch = postBranch(preBranch, resolution.changed.length > 0, recordType, payload);
   if (noSchemaModes.length > 0) {
     const pre = createToolAccessView(host, preBranch);
     const scope = createCapabilityScopeView(host);
@@ -722,7 +732,11 @@ function additionWrite(
       tools: host.getAllTools(),
       codemodeUsable,
     });
-    if (!plan.active || !noSchemaModes.every((name) => plan.withheld.has(name))) {
+    // Evaluate the whole proposed selection together. New members can also
+    // shadow each other through a namespace alias before any of them is active.
+    const projected = plan.active ? previewCodemodeSelection(host, nextBranch, resolution.selected) : undefined;
+    const unsupported = noSchemaModes.filter((name) => !plan.withheld.has(name) || projected?.has(name) === false);
+    if (unsupported.length > 0) {
       const reason = !plan.active
         ? (codemodeUsable ? 'mode_not_only' : 'codemode_unavailable')
         : 'tool_not_codemode_callable';
@@ -733,21 +747,12 @@ function additionWrite(
         rejected: {
           code: 'no_schema_unsupported',
           targets: ['--no-schema'],
-          members: noSchemaModes.filter((name) => !plan.withheld.has(name)),
+          members: unsupported,
           reason,
         },
       });
     }
   }
-  const recordType = action === 'base-add' ? TOOL_BASE_RECORD : TOOL_DYNAMIC_RECORD;
-  const schemaModes = [...resolution.modes].filter(([, mode]) => mode === 'schema').map(([name]) => name);
-  const modeFields = {
-    ...(noSchemaModes.length === 0 ? {} : { noSchema: noSchemaModes }),
-    ...(schemaModes.length === 0 ? {} : { schema: schemaModes }),
-  };
-  const payload = payloadOf(action === 'base-add'
-    ? { version: TOOL_BASE_VERSION, load: resolution.loads.map((target) => target.target), add: resolution.selected, ...modeFields }
-    : { version: TOOL_DYNAMIC_VERSION, load: resolution.loads.map((target) => target.target), activate: resolution.selected, ...modeFields });
   const recordError = resolution.changed.length === 0 ? null : appendRecord(writer, recordType, payload);
   if (recordError !== null) {
     return emptyResult(action, recordError, {
@@ -757,8 +762,7 @@ function additionWrite(
       skipped: resolution.changed.map((change) => ({ target: change.target, reason: 'record_error' as const })),
     });
   }
-  const durable = resolution.changed.length > 0;
-  const post = createToolAccessView(host, durable ? postBranch(preBranch, true, recordType, payload) : preBranch);
+  const post = createToolAccessView(host, nextBranch);
   let activation: { activated: readonly string[]; alreadyActive: readonly string[]; skipped: readonly ToolWriteSkip[] } =
     { activated: [], alreadyActive: [], skipped: [] };
   // The durable record already exists. An SDK effect failure is reported as

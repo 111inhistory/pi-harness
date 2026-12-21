@@ -1,9 +1,7 @@
 /**
- * The current independent declaration set for one ExtensionAPI host.
- *
- * The native loadout owns the real answer: it knows the `hiddenDeclarations`
- * mask and the lazy-schema projection. This leaf module only lets another
- * domain read that answer without importing the loadout and creating a cycle.
+ * The native loadout owns the current declaration mask and can preview
+ * which tools would reach Codemode after an explicit lazy selection. Other
+ * domains read both through this leaf module to avoid importing the loadout.
  *
  * Pi gives each extension its own API object even when they share one resource
  * loader, so a plain WeakMap is not enough: the capability extension publishes
@@ -12,10 +10,14 @@
  * and callers fall back to the registered exposure.
  */
 
-type DeclarationsReader = () => ReadonlySet<string> | readonly string[];
+interface LoadoutReader {
+  readonly declared: () => ReadonlySet<string> | readonly string[];
+  /** Project an explicit lazy selection before the caller writes its branch record. */
+  readonly preview?: (branch: readonly unknown[], selected: readonly string[]) => ReadonlySet<string>;
+}
 
 interface VisibilityExchange {
-  read?: DeclarationsReader;
+  reader?: LoadoutReader;
 }
 
 /** The shared-bus subset this module needs; every ExtensionAPI has it. */
@@ -29,32 +31,41 @@ interface VisibilityHost {
 }
 
 const CHANNEL = 'pi-harness:declaration-visibility';
-const readers = new WeakMap<object, DeclarationsReader>();
+const readers = new WeakMap<object, LoadoutReader>();
 
 /** Publish the live declaration reader owned by the native loadout. */
-export function setIndependentDeclarations(host: object, read: DeclarationsReader): void {
-  readers.set(host, read);
+export function setIndependentDeclarations(
+  host: object, declared: LoadoutReader['declared'], preview?: LoadoutReader['preview'],
+): void {
+  readers.set(host, { declared, ...(preview === undefined ? {} : { preview }) });
   // Another extension reads through its own API object; the bus is the only
   // shared object between them.
   (host as VisibilityHost).events?.on(CHANNEL, (data) => {
     const reader = readers.get(host);
-    if (reader !== undefined) (data as VisibilityExchange).read = reader;
+    if (reader !== undefined) (data as VisibilityExchange).reader = reader;
   });
 }
 
-/**
- * The names independently declared by the model-facing loadout right now, or
- * `null` when no host on this bus registered a native loadout.
- */
-export function independentDeclarations(host: object): ReadonlySet<string> | null {
-  let read = readers.get(host);
-  if (read === undefined) {
+function loadoutReader(host: object): LoadoutReader | undefined {
+  let reader = readers.get(host);
+  if (reader === undefined) {
     const exchange: VisibilityExchange = {};
     (host as VisibilityHost).events?.emit(CHANNEL, exchange);
-    read = exchange.read;
-    if (read !== undefined) readers.set(host, read);
+    reader = exchange.reader;
+    if (reader !== undefined) readers.set(host, reader);
   }
-  if (read === undefined) return null;
-  const value = read();
+  return reader;
+}
+
+/** The current independent declarations, or null without a native loadout. */
+export function independentDeclarations(host: object): ReadonlySet<string> | null {
+  const value = loadoutReader(host)?.declared();
+  if (value === undefined) return null;
   return value instanceof Set ? value : new Set(value);
+}
+
+export function previewCodemodeSelection(
+  host: object, branch: readonly unknown[], selected: readonly string[],
+): ReadonlySet<string> | undefined {
+  return loadoutReader(host)?.preview?.(branch, selected);
 }

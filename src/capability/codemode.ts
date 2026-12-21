@@ -96,6 +96,9 @@ export interface CodemodeToolDetails {
 
 export interface CapabilityCodemodePort {
   readonly declaredTools: () => ReadonlySet<string>;
+  readonly previewLazyTools: (
+    active: ReadonlySet<string>, admits: (name: string) => boolean, pendingAllowed: (server: string) => boolean,
+  ) => ReadonlySet<string>;
   readonly isActiveCodemodeCall: (toolCallId: string | undefined) => boolean;
 }
 
@@ -1039,6 +1042,15 @@ export function installCapabilityCodemode(
   });
 
   return {
+    previewLazyTools: (active, admits, pendingAllowed) => {
+      const snapshot = buildCodemodeCatalog({
+        registered: pi.getAllTools(), active, admits,
+        ledger: mcpSurfaceLedger(pi), codemodeMode: 'only',
+        modules: preparePresetModules().list(),
+        pending: filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], admits, pendingAllowed),
+      });
+      return new Set(snapshot.visibleTools.map((tool) => tool.name));
+    },
     declaredTools: () => {
       const active = pi.getActiveTools();
       const activeSet = new Set(active);

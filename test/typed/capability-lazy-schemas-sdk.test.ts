@@ -329,6 +329,17 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
         return { content: [{ type: 'text', text: `Late: ${input['title']}` }], details: {} };
       },
     });
+    // A higher-priority module owns this name. The rejected batch must not
+    // activate the stranded member or change the other member's schema mode.
+    const modulePath = path.join(agentDir, 'codemode-modules', 'fixture-late.js');
+    await mkdir(path.dirname(modulePath), { recursive: true });
+    await writeFile(modulePath, 'module.exports = {};');
+    const before = session.sessionManager.getLeafId();
+    await session.prompt('/capability activate fixture-late[lazy] fixture-report[no-lazy]');
+    assert.equal(session.sessionManager.getLeafId(), before);
+    assert.ok(!pi.getActiveTools().includes('fixture-late'));
+    await rm(modulePath);
+
     await session.prompt('/capability activate fixture-late[lazy]');
     plainOnly = true;
     requests.length = 0;
