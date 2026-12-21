@@ -39,6 +39,7 @@
   - [Capability 业务 API 提案](proposals/capability-api-proposal.md)
   - [Codemode 模块加载与原生设置存储提案](proposals/codemode-module-loading-proposal.md)
   - [独立外部编排提案](proposals/session-orchestration-proposal.md)
+  - [Subagent 失败通知与原因分类提案](proposals/subagent-failure-notification-proposal.md)
   - [尾部文本工具接口提案](proposals/text-tool-interfaces-fallback-proposal.md)
 - 有效审查记录（`reviews/`，问题闭环或基线过期时删除）：
   - [RPC 与权限审计账本](reviews/rpc-permission-audit.md)
