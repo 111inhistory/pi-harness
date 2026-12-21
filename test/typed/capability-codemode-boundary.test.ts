@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createCodemodeExtension, type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition } from '@earendil-works/pi-coding-agent';
@@ -428,7 +428,7 @@ test('unused agent module collisions do not disable Codemode', async () => {
   }
 });
 
-test('Codemode imports a prepared agent module through the real tool entry', async () => {
+test('Codemode imports local and linked agent modules with distinct dependency roots', async () => {
   const agentDir = await mkdtemp(path.join(tmpdir(), 'pi-agent-modules-'));
   const cwd = await mkdtemp(path.join(tmpdir(), 'pi-workspace-'));
   const previous = process.env['PI_CODING_AGENT_DIR'];
@@ -436,13 +436,28 @@ test('Codemode imports a prepared agent module through the real tool entry', asy
   try {
     await mkdir(path.join(agentDir, 'codemode-modules'));
     await writeFile(path.join(agentDir, 'codemode-modules', 'fixture.js'), 'module.exports = { value: "from-module" };');
+    for (const name of ['first', 'second']) {
+      const repo = path.join(agentDir, name);
+      await mkdir(repo);
+      await writeFile(path.join(repo, 'index.js'), "module.exports = importModule('./helper.js');");
+      await writeFile(path.join(repo, 'helper.js'), `module.exports = { value: "${name}", fail() { throw Error("failed"); } };`);
+      await symlink(path.join(repo, 'index.js'), path.join(agentDir, 'codemode-modules', `${name}.js`));
+    }
     const { pi, definitions } = registrationFixture();
     installCapabilityCodemode(pi, () => () => true, () => () => true);
     const ctx = { cwd, tools: [], sessionManager: { getBranch: () => [] }, modelRegistry: {} } as unknown as ExtensionToolContext;
     const result = await definitions.get('codemode')!.execute('module', {
-      code: 'return JSON.stringify(importModule("fixture").value);',
+      code: `
+        const first = importModule("first"), second = importModule("second");
+        let stack;
+        try { second.fail(); } catch (error) { stack = error.stack; }
+        return { values: [importModule("fixture").value, first.value, second.value], stack };
+      `,
     }, undefined, undefined, ctx);
-    assert.equal(returnedValue(result), 'from-module');
+    const { values, stack } = returnedValue(result) as { values: string[]; stack: string };
+    assert.deepEqual(values, ['from-module', 'first', 'second']);
+    assert.match(stack, /harness-module:@agent-external\/second\/helper\.js:1:/);
+    assert.ok(!stack.includes(agentDir));
   } finally {
     if (previous === undefined) delete process.env['PI_CODING_AGENT_DIR'];
     else process.env['PI_CODING_AGENT_DIR'] = previous;

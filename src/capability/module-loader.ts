@@ -16,7 +16,13 @@ export interface ModuleDescriptor {
   readonly id: string;
   readonly kind: ModuleSourceKind;
   readonly filePath: string;
+  readonly origin: ModuleOrigin;
   readonly description?: string | undefined;
+}
+
+interface ModuleOrigin {
+  readonly root: string;
+  readonly idPrefix: string;
 }
 
 export interface ModuleRegistryOptions {
@@ -303,7 +309,9 @@ export class ModuleRegistry {
   readonly #agentDir: string | undefined;
   readonly #packageDir: string | undefined;
   readonly #modules = new Map<string, ModuleDescriptor>();
-  readonly #modulesByPath = new Map<string, ModuleDescriptor>();
+  // A real file reached through different dependency roots must not inherit
+  // the wider one's permissions or reuse its prepared subtree.
+  readonly #byRoot = new Map<string, { origin: ModuleOrigin; files: Map<string, ModuleDescriptor> }>();
   readonly #visible = new Set<string>();
 
   constructor(options: ModuleRegistryOptions) {
@@ -359,11 +367,19 @@ export class ModuleRegistry {
   register(name: string, filePath: string, kind: Exclude<ModuleSourceKind, 'workspace'>, visible = true): ModuleDescriptor {
     this.validateName(name);
     const resolved = canonicalExisting(filePath);
-    const root = this.rootFor(kind);
-    if (root === undefined || !isWithin(resolved, root)) {
-      throw new ModuleLoadError('module_path_escape', `Module ${name} is outside its ${kind} module root.`, { moduleId: name });
+    const root = kind === 'agent' ? this.#agentDir : this.#packageDir;
+    if (root !== undefined && isWithin(resolved, root)) {
+      return this.registerResolved(name, kind, resolved, visible, { root, idPrefix: `@${kind}/` });
     }
-    return this.registerResolved(name, kind, resolved, visible);
+    // Only an explicit top-level agent link grants a new dependency root.
+    // Relative imports inherit it and cannot create further roots.
+    if (kind === 'agent' && root !== undefined && this.isTrustedAgentEntrySymlink(filePath, root)) {
+      return this.registerResolved(name, kind, resolved, visible, {
+        root: path.dirname(resolved),
+        idPrefix: `@agent-external/${name}/`,
+      });
+    }
+    throw new ModuleLoadError('module_path_escape', `Module ${name} is outside its ${kind} module root.`, { moduleId: name });
   }
 
   resolve(specifier: string, importer?: ModuleDescriptor): ModuleDescriptor {
@@ -379,36 +395,23 @@ export class ModuleRegistry {
       return module;
     }
     const kind = importer?.kind ?? 'workspace';
+    const origin = importer?.origin ?? (this.#workspaceRoot === undefined
+      ? undefined : { root: this.#workspaceRoot, idPrefix: './' });
     const base = importer === undefined ? this.#cwd : path.dirname(importer.filePath);
     if (base === undefined) {
       throw new ModuleLoadError('module_path_escape', `Relative module imports require a session cwd: ${specifier}`, { moduleId: specifier });
     }
     const lexical = path.resolve(base, specifier);
-    const root = this.rootFor(kind);
-    if (root === undefined || !isWithin(lexical, root)) {
+    if (origin === undefined || !isWithin(lexical, origin.root)) {
       throw new ModuleLoadError('module_path_escape', `Module path escapes its ${kind} root: ${specifier}`, { moduleId: specifier });
     }
     if (kind === 'workspace' && this.#workspaceRoot !== undefined) this.rejectWorkspaceSymlink(lexical, specifier);
     const resolved = canonicalExisting(lexical);
-    if (!isWithin(resolved, root)) {
+    if (!isWithin(resolved, origin.root)) {
       throw new ModuleLoadError('module_path_escape', `Module path resolves outside its ${kind} root: ${specifier}`, { moduleId: specifier });
     }
-    if (!hasAllowedExtension(resolved)) {
-      throw new ModuleLoadError('module_path_invalid', `Module must use .js or .mjs: ${specifier}`, { moduleId: specifier });
-    }
-    this.validateRegularFile(resolved, specifier);
-    // Workspace IDs are rooted at the workspace, while import specifiers stay
-    // relative to their importer. This keeps same-named files in sibling
-    // directories distinct without exposing host absolute paths to QuickJS.
-    const relativeRoot = kind === 'workspace' ? this.#workspaceRoot : root;
-    if (relativeRoot === undefined) {
-      throw new ModuleLoadError('module_path_escape', `Workspace module imports require a workspace root: ${specifier}`, { moduleId: specifier });
-    }
-    const relativeName = path.relative(relativeRoot, resolved).replaceAll(path.sep, '/');
-    const name = kind === 'workspace' ? `./${relativeName}` : `@${kind}/${relativeName}`;
-    const existing = this.#modulesByPath.get(resolved);
-    if (existing !== undefined) return existing;
-    return this.registerResolved(name, kind, resolved, false);
+    const relativeName = path.relative(origin.root, resolved).replaceAll(path.sep, '/');
+    return this.registerResolved(origin.idPrefix + relativeName, kind, resolved, false, origin);
   }
 
   prepare(specifier: string): ModulePlan {
@@ -419,9 +422,11 @@ export class ModuleRegistry {
     if (specifiers.length === 0) throw new ModuleLoadError('module_source_invalid', 'At least one module specifier is required.');
     // Cached modules retain their deepest dependency offset so reusing a
     // prepared subtree at a deeper position still enforces the global depth bound.
+    // Identity is the canonical descriptor, so the same file under another
+    // origin is prepared and counted separately.
     type PreparedEntry = { readonly module: PreparedModule; readonly subtreeDepth: number };
-    const prepared = new Map<string, PreparedEntry>();
-    const visiting = new Set<string>();
+    const prepared = new Map<ModuleDescriptor, PreparedEntry>();
+    const visiting = new Set<ModuleDescriptor>();
     const assertDepth = (descriptor: ModuleDescriptor, depth: number): void => {
       if (depth > MODULE_LIMITS.maxDependencyDepth) {
         throw new ModuleLoadError('module_source_invalid', `Module ${descriptor.id}: dependency depth exceeds ${MODULE_LIMITS.maxDependencyDepth}.`, { moduleId: descriptor.id });
@@ -429,19 +434,18 @@ export class ModuleRegistry {
     };
     const visit = (descriptor: ModuleDescriptor, depth: number): PreparedEntry => {
       assertDepth(descriptor, depth);
-      const key = descriptor.filePath;
-      const existing = prepared.get(key);
+      const existing = prepared.get(descriptor);
       if (existing !== undefined) {
         assertDepth(descriptor, depth + existing.subtreeDepth);
         return existing;
       }
-      if (visiting.has(key)) {
+      if (visiting.has(descriptor)) {
         throw new ModuleLoadError('module_cycle', `Circular module import involving ${descriptor.id}.`, { moduleId: descriptor.id });
       }
       if (prepared.size + visiting.size >= MODULE_LIMITS.maxModulesPerPlan) {
         throw new ModuleLoadError('module_source_invalid', `Module plan exceeds ${MODULE_LIMITS.maxModulesPerPlan} modules: ${descriptor.id}.`, { moduleId: descriptor.id });
       }
-      visiting.add(key);
+      visiting.add(descriptor);
       const source = this.readSource(descriptor);
       let subtreeDepth = 0;
       const imports = staticModuleSpecifiers(source, descriptor.id).map((specifier): PreparedImport => {
@@ -453,27 +457,45 @@ export class ModuleRegistry {
         module: { descriptor, source, imports },
         subtreeDepth,
       };
-      visiting.delete(key);
-      prepared.set(key, entry);
+      visiting.delete(descriptor);
+      prepared.set(descriptor, entry);
       return entry;
     };
     const entries = specifiers.map((specifier): PreparedImport => ({ specifier, descriptor: visit(this.resolve(specifier), 0).module.descriptor }));
-    return { entry: prepared.get(entries[0]!.descriptor.filePath)!.module, modules: [...prepared.values()].map((entry) => entry.module), entries };
+    return { entry: prepared.get(entries[0]!.descriptor)!.module, modules: [...prepared.values()].map((entry) => entry.module), entries };
   }
 
-  private rootFor(kind: ModuleSourceKind): string | undefined {
-    if (kind === 'workspace') return this.#workspaceRoot;
-    return kind === 'agent' ? this.#agentDir : this.#packageDir;
+  private isTrustedAgentEntrySymlink(filePath: string, agentRoot: string): boolean {
+    try {
+      if (!lstatSync(filePath).isSymbolicLink()) return false;
+    } catch {
+      return false;
+    }
+    return canonicalExisting(path.dirname(filePath)) === agentRoot;
   }
 
-  private registerResolved(name: string, kind: ModuleSourceKind, resolved: string, visible: boolean): ModuleDescriptor {
+  private registerResolved(
+    name: string,
+    kind: ModuleSourceKind,
+    resolved: string,
+    visible: boolean,
+    origin: ModuleOrigin,
+  ): ModuleDescriptor {
     this.validateRegularFile(resolved, name);
     const existing = this.#modules.get(name);
     if (existing !== undefined && existing.filePath !== resolved) {
       throw new ModuleLoadError('module_name_conflict', `Module name ${name} is already registered as a ${existing.kind} module.`, { moduleId: name });
     }
     if (existing !== undefined) return existing;
-    const byPath = this.#modulesByPath.get(resolved);
+    // Directory registration is sorted. The first entry in a linked repository
+    // fixes the virtual prefix of shared dependencies independently of import order.
+    const key = `${kind}\0${origin.root}`;
+    let group = this.#byRoot.get(key);
+    if (!group) {
+      group = { origin, files: new Map() };
+      this.#byRoot.set(key, group);
+    }
+    const byPath = group.files.get(resolved);
     if (byPath !== undefined) return byPath;
     // Prompt and loadout only need names. Read a preset header at most once
     // per registry, when a script actually requests discovery metadata.
@@ -481,6 +503,7 @@ export class ModuleRegistry {
     const descriptor: ModuleDescriptor = {
       id: name,
       kind,
+      origin: group.origin,
       filePath: resolved,
       get description() {
         if (kind === 'workspace') return undefined;
@@ -489,7 +512,7 @@ export class ModuleRegistry {
       },
     };
     this.#modules.set(name, descriptor);
-    this.#modulesByPath.set(resolved, descriptor);
+    group.files.set(resolved, descriptor);
     if (visible) this.#visible.add(name);
     return descriptor;
   }

@@ -346,6 +346,106 @@ test('agent modules may resolve through a trusted symlinked module directory', a
   assert.equal(plan.entry.imports[0]?.descriptor.filePath, path.join(source, 'helper.js'));
 });
 
+test('linked entries in one repository share dependencies and stable IDs across import orders', async (t) => {
+  const agentDir = await tempDir(t);
+  const repo = await tempDir(t);
+  const packageDir = await tempDir(t);
+  await mkdir(path.join(repo, 'lib'));
+  await writeFile(path.join(repo, 'lib', 'helper.js'), "module.exports = importModule('../value.js');");
+  await writeFile(path.join(repo, 'value.js'), 'module.exports = {};');
+  for (const name of ['one', 'two']) {
+    const entry = path.join(repo, `${name}-entry.js`);
+    await writeFile(entry, "module.exports = importModule('./lib/helper.js');");
+    await symlink(entry, path.join(agentDir, `${name}.js`));
+  }
+  await symlink(path.join(repo, 'missing.js'), path.join(agentDir, 'stale.js'));
+  await symlink(path.join(repo, 'value.js'), path.join(packageDir, 'escaped.js'));
+
+  for (const names of [['one', 'two'], ['two', 'one']]) {
+    const registry = new ModuleRegistry({ packageDir, agentDir });
+    registry.registerDirectory(packageDir, 'package');
+    registry.registerDirectory(agentDir, 'agent');
+    assert.deepEqual(registry.list().map((module) => module.id), ['one', 'two']);
+    assert.deepEqual(registry.prepareMany(names).modules.map((module) => module.descriptor.id).sort(), [
+      '@agent-external/one/lib/helper.js', '@agent-external/one/value.js', 'one', 'two',
+    ]);
+  }
+});
+
+test('external agent entry dependencies cannot escape their target root or trust nested symlinks', async (t) => {
+  const root = await tempDir(t);
+  const outside = await tempDir(t);
+  const agentModules = path.join(root, 'agent', 'codemode-modules');
+  await mkdir(agentModules, { recursive: true });
+  const target = path.join(outside, 'entry-root');
+  await mkdir(target, { recursive: true });
+  await writeFile(path.join(outside, 'sibling.js'), 'module.exports = {};');
+  await writeFile(path.join(target, 'lexical-escape.js'), "importModule('../sibling.js'); module.exports = {};");
+  await symlink(path.join(target, 'lexical-escape.js'), path.join(agentModules, 'lexical-escape.js'));
+  await writeFile(path.join(outside, 'secret.js'), 'module.exports = {};');
+  await symlink(path.join(outside, 'secret.js'), path.join(target, 'linked.js'));
+  await writeFile(path.join(target, 'linked-entry.js'), "importModule('./linked.js'); module.exports = {};");
+  await symlink(path.join(target, 'linked-entry.js'), path.join(agentModules, 'linked-entry.js'));
+  await writeFile(path.join(target, 'nested.js'), 'module.exports = {};');
+  await mkdir(path.join(agentModules, 'nested'));
+  await symlink(path.join(target, 'nested.js'), path.join(agentModules, 'nested', 'internal.js'));
+  await writeFile(path.join(agentModules, 'main.js'), "importModule('./nested/internal.js'); module.exports = {};");
+
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root, agentDir: agentModules });
+  registry.registerDirectory(agentModules, 'agent');
+  assertLoadError(() => registry.prepare('lexical-escape'), {
+    code: 'module_path_escape',
+    moduleId: '../sibling.js',
+    root: outside,
+  });
+  assertLoadError(() => registry.prepare('linked-entry'), {
+    code: 'module_path_escape',
+    moduleId: './linked.js',
+    root: outside,
+  });
+  assertLoadError(() => registry.prepare('main'), {
+    code: 'module_path_escape',
+    moduleId: './nested/internal.js',
+    root: outside,
+  });
+});
+
+test('external agent entries sharing a file keep their own dependency root', async (t) => {
+  const root = await tempDir(t);
+  const outside = await tempDir(t);
+  const agentModules = path.join(root, 'agent', 'codemode-modules');
+  await mkdir(agentModules, { recursive: true });
+  const repo = path.join(outside, 'repo');
+  await mkdir(path.join(repo, 'sub'), { recursive: true });
+  await writeFile(path.join(repo, 'file.js'), 'module.exports = { value: "inside" };');
+  await writeFile(path.join(repo, 'sub', 'shared.js'), "const file = importModule('../file.js'); module.exports = file;");
+  await writeFile(path.join(repo, 'outer.js'), "const shared = importModule('./sub/shared.js'); module.exports = shared;");
+  await writeFile(path.join(repo, 'sub', 'inner.js'), "const shared = importModule('./shared.js'); module.exports = shared;");
+  await symlink(path.join(repo, 'outer.js'), path.join(agentModules, 'outer.js'));
+  await symlink(path.join(repo, 'sub', 'inner.js'), path.join(agentModules, 'inner.js'));
+
+  const registry = (): ModuleRegistry => {
+    const created = new ModuleRegistry({ workspaceRoot: root, cwd: root, agentDir: agentModules });
+    created.registerDirectory(agentModules, 'agent');
+    return created;
+  };
+
+  const outerOnly = registry().prepare('outer');
+  assert.deepEqual(
+    outerOnly.modules.map((module) => module.descriptor.id).sort(),
+    ['@agent-external/outer/file.js', '@agent-external/outer/sub/shared.js', 'outer'],
+  );
+
+  const escape = {
+    code: 'module_path_escape' as const,
+    moduleId: '../file.js',
+    root: outside,
+  };
+  assertLoadError(() => registry().prepare('inner'), escape);
+  assertLoadError(() => registry().prepareMany(['outer', 'inner']), escape);
+  assertLoadError(() => registry().prepareMany(['inner', 'outer']), escape);
+});
+
 test('extractModuleDescription extracts concise JSDoc for package/agent modules and skips workspace', async (t) => {
   const root = await tempDir(t);
   const packageDir = path.join(root, 'package');
