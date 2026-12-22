@@ -2,7 +2,7 @@
  * No-schema projection refs and planning for Capability.
  *
  * A user may withhold parameter and return schemas from the model while Codemode
- * runs in `only` mode. The model still sees member names and can read one
+ * is available. The model still sees member names and can read one
  * interface through Codemode's `api()` / `describe()`. Two inputs
  * request that projection:
  *
@@ -24,8 +24,6 @@
  * match unrelated tools, matching the load-time rule that only rejects empty
  * entries.
  */
-
-import { effectiveCodemodeMode } from './codemode-mode.ts';
 
 /** The namespace metadata a tool carries, as group matching needs it. */
 export interface LazySchemaNamespace {
@@ -120,12 +118,6 @@ export function matchesLazySchemaRef(
   return false;
 }
 
-/** The host surface activation needs; an ExtensionAPI satisfies it. */
-export interface LazySchemaHost {
-  getActiveTools(): readonly string[];
-  getSettings?(): { readonly codemode?: { readonly mode?: string } | undefined } | undefined;
-}
-
 /** The registry facts one projection pass needs. */
 export interface NoSchemaTool {
   readonly name: string;
@@ -146,77 +138,30 @@ export interface NoSchemaSelection {
 }
 
 /** Why a requested no-schema tool is not withheld right now. */
-export type NoSchemaInactiveReason = 'codemode_unavailable' | 'mode_not_only' | 'model_only' | 'shadowed';
+export type NoSchemaInactiveReason = 'codemode_unavailable' | 'model_only' | 'shadowed';
 
 /**
  * One operation's no-schema projection.
  *
- * `requested` is the policy request (config or an explicit selection, after a
- * `[no-lazy]` override). `withheld` is what is actually applied now and is
- * therefore the only set a declaration projection may consume. `inactive` names
- * the requested tools that cannot be withheld, with the reason, so a caller can
- * report the difference instead of silently declaring them with a schema.
+ * Only the withheld set may be used to hide declarations.
  */
 export interface NoSchemaPlan {
   readonly active: boolean;
+  /** Raw config matches, even when overridden by a branch selection. */
+  readonly configured: ReadonlySet<string>;
   readonly requested: ReadonlySet<string>;
   readonly withheld: ReadonlySet<string>;
   readonly inactive: ReadonlyMap<string, NoSchemaInactiveReason>;
 }
 
 export interface NoSchemaPlanInput {
-  readonly host: LazySchemaHost;
-  readonly branch?: readonly unknown[] | null;
+  /** The caller owns activation and admission for its loadout or selection. */
+  readonly codemodeUsable: boolean;
   readonly refs: readonly string[];
   readonly selection: NoSchemaSelection;
   /** One registry snapshot for this operation; the caller already has it. */
   readonly tools: readonly NoSchemaTool[];
-  readonly shadowed?: ReadonlySet<string>;
-  /**
-   * Whether Codemode has a usable call path now (active, requested, eligible).
-   * Omit when the caller has not narrowed it; another `getActiveTools` read is
-   * then used only for the active check.
-   */
-  readonly codemodeUsable?: boolean;
-}
-
-interface ProjectionGate {
-  readonly active: boolean;
-  readonly reason: 'codemode_unavailable' | 'mode_not_only' | null;
-}
-
-/** The effective gate: active Codemode, mode `only`, and a usable call path. */
-function projectionGate(
-  host: LazySchemaHost,
-  branch: readonly unknown[] | null | undefined,
-  codemodeUsable: boolean | undefined,
-): ProjectionGate {
-  if (!host.getActiveTools().includes('codemode')) {
-    return { active: false, reason: 'codemode_unavailable' };
-  }
-  let settingsMode: string | undefined;
-  try {
-    settingsMode = host.getSettings?.()?.codemode?.mode;
-  } catch {
-    return { active: false, reason: 'codemode_unavailable' };
-  }
-  if (effectiveCodemodeMode(branch, settingsMode) !== 'only') {
-    return { active: false, reason: 'mode_not_only' };
-  }
-  if (codemodeUsable === false) {
-    return { active: false, reason: 'codemode_unavailable' };
-  }
-  return { active: true, reason: null };
-}
-
-/**
- * Lazy projection applies only while Codemode is the active tool and the effective
- * mode is `only`. The effective mode is a preset's recorded override on the
- * branch when present, otherwise the Settings value. Any other state (Codemode
- * off, effective `on`, missing branch/settings) leaves the refs inert.
- */
-export function lazySchemasActive(host: LazySchemaHost, branch?: readonly unknown[] | null): boolean {
-  return projectionGate(host, branch, undefined).active;
+  readonly shadowed?: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -224,29 +169,27 @@ export function lazySchemasActive(host: LazySchemaHost, branch?: readonly unknow
  *
  * A `[no-lazy]` selection overrides a configured default for that exact tool.
  * Model-only tools are never withheld: they cannot be called through Codemode,
- * and hiding their declaration would strand them. The function reads the
- * supplied catalog once and performs no registry or branch read of its own
- * beyond the gate's settings/active check.
+ * and hiding their declaration would strand them. The caller supplies a
+ * snapshot; execution mode governs call routing, not schema visibility.
  */
 export function planNoSchema(input: NoSchemaPlanInput): NoSchemaPlan {
   const refs = parseLazySchemaRefs(input.refs);
-  const gate = projectionGate(input.host, input.branch, input.codemodeUsable);
+  const configured = new Set<string>();
   const requested = new Set<string>();
   const withheld = new Set<string>();
   const inactive = new Map<string, NoSchemaInactiveReason>();
   for (const tool of input.tools) {
     const mode = input.selection.mode(tool.name);
-    const wanted = mode === 'schema'
-      ? false
-      : mode === 'no-schema' || matchesLazySchemaRef(refs, tool.name, tool.namespace);
-    if (!wanted) continue;
+    const matched = matchesLazySchemaRef(refs, tool.name, tool.namespace);
+    if (matched) configured.add(tool.name);
+    if (mode === 'schema' || (mode === null && !matched)) continue;
     requested.add(tool.name);
-    if (tool.exposure === 'model-only') {
+    if (tool.name === 'codemode' || tool.exposure === 'model-only') {
       inactive.set(tool.name, 'model_only');
       continue;
     }
-    if (!gate.active) {
-      inactive.set(tool.name, gate.reason ?? 'codemode_unavailable');
+    if (!input.codemodeUsable) {
+      inactive.set(tool.name, 'codemode_unavailable');
       continue;
     }
     if (input.shadowed?.has(tool.name)) {
@@ -255,5 +198,5 @@ export function planNoSchema(input: NoSchemaPlanInput): NoSchemaPlan {
     }
     withheld.add(tool.name);
   }
-  return { active: gate.active, requested, withheld, inactive };
+  return { active: input.codemodeUsable, configured, requested, withheld, inactive };
 }

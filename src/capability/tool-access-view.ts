@@ -6,9 +6,8 @@
  * durable replay with one registry snapshot, one scope view and the active set.
  */
 
-import { effectiveCodemodeMode } from './codemode-mode.ts';
 import { shadowedCodemodeTools } from './declaration-visibility.ts';
-import { matchesLazySchemaRef, parseLazySchemaRefs, type LazySchemaRefs } from './lazy-schemas.ts';
+import { planNoSchema } from './lazy-schemas.ts';
 import { createCapabilityScopeView, type CapabilityScopeView } from './scope.ts';
 import { matchesToolTarget, type ToolTarget, type ToolTargetKind, type ToolTargetRecord } from './targets.ts';
 import { classifyTool, isMcpTool, type ToolCategory } from './tool-classify.ts';
@@ -21,8 +20,6 @@ export interface ToolAccessHost {
   getAllTools(): readonly ToolTargetRecord[];
   /** Optional for a pure read host; a query then defaults to no active tools. */
   getActiveTools?(): readonly string[];
-  /** Effective Codemode mode; absent means the settings value is unknown. */
-  getSettings?(): { readonly codemode?: { readonly mode?: string } | undefined } | undefined;
 }
 
 /** One target resolved against the live registry. */
@@ -45,8 +42,6 @@ export interface ToolAccessFacts {
   readonly requested: boolean;
   /** Explicit per-tool mode requested by the latest record. */
   readonly schemaMode: 'no-schema' | 'schema' | null;
-  /** The mode is noSchema and the live lazy projection actually withholds it now. */
-  readonly schemaWithheld: boolean;
 }
 
 /** One loaded namespace/MCP container with its live metadata context. */
@@ -99,8 +94,6 @@ export interface ToolAccessView {
   readonly banOverridden: (name: string) => boolean;
   readonly requested: (name: string) => boolean;
   readonly schemaMode: (name: string) => 'no-schema' | 'schema' | null;
-  /** True only while Codemode is active and the effective mode is `only`. */
-  readonly projectionActive: boolean;
   readonly facts: (name: string) => ToolAccessFacts;
   readonly factsFor: (tool: ToolTargetRecord) => ToolAccessFacts;
   readonly baseTargets: readonly ToolCollectionTarget[];
@@ -124,7 +117,7 @@ export interface ToolAccessQueryOptions {
   readonly includeUsable?: boolean;
   readonly filter?: string;
   readonly category?: ToolCategory;
-  /** Configured lazy refs, used only to expose the config default per tool. */
+  /** Configured defaults before applying explicit branch overrides. */
   readonly schemaRefs?: readonly string[];
 }
 
@@ -152,7 +145,7 @@ export interface ToolAccessListing {
   readonly schemaMode: 'no-schema' | 'schema' | null;
   /** The configured lazy default explicitly marks this tool/group (not an override). */
   readonly configLazy: boolean;
-  /** The schema is actually withheld right now (noSchema + live only-mode projection). */
+  /** True only for a usable tool with a live lazy projection. */
   readonly schemaWithheld: boolean;
 }
 
@@ -278,14 +271,6 @@ export function createToolAccessView(
   const ancestorBlacklist = compile(ancestorEntries);
   const cache = new Map<string, ToolAccessFacts>();
   const preRecord = !state.baselineRecorded && state.base.size === 0;
-  let settingsMode: string | undefined;
-  try {
-    settingsMode = host.getSettings?.()?.codemode?.mode;
-  } catch {
-    settingsMode = undefined;
-  }
-  const projectionActive = (host.getActiveTools?.() ?? []).includes('codemode')
-    && effectiveCodemodeMode(branch, settingsMode) === 'only';
   const removed = (name: string, tool: ToolTargetRecord | undefined): boolean =>
     state.removalIntents.some((target) => matchesToolTarget(target, tool, name));
 
@@ -325,8 +310,6 @@ export function createToolAccessView(
       banOverridden,
       requested,
       schemaMode: mode,
-      schemaWithheld: mode === 'no-schema' && projectionActive && requested
-        && tool !== undefined && tool.exposure !== 'model-only',
     };
     cache.set(name, facts);
     return facts;
@@ -424,7 +407,6 @@ export function createToolAccessView(
     banOverridden: (name) => facts(name).banOverridden,
     requested: (name) => facts(name).requested,
     schemaMode: (name) => facts(name).schemaMode,
-    projectionActive,
     facts,
     factsFor,
     baseTargets: [...nameTargets(state.base), ...loadTargets(state.baseLoads, [])],
@@ -459,15 +441,19 @@ export function queryToolAccess(
   activeSet?: readonly string[],
   options: ToolAccessQueryOptions = {},
 ): ToolAccessQueryResult {
-  const view = createToolAccessView(host, branch);
   const tools = host.getAllTools();
+  const scope = createCapabilityScopeView(host);
+  const view = createToolAccessView(host, branch, tools, scope);
   const byName = new Map(tools.map((tool) => [tool.name, tool]));
   const active = new Set(activeSet ?? host.getActiveTools?.() ?? []);
-  const scope = createCapabilityScopeView(host);
-  const lazyRefs: LazySchemaRefs = parseLazySchemaRefs(options.schemaRefs);
   const codemodeFacts = view.facts('codemode');
   const codemodeAvailable = active.has('codemode') && codemodeFacts.requested && scope.allows('codemode');
   const shadowed = codemodeAvailable ? shadowedCodemodeTools(host) : undefined;
+  const plan = planNoSchema({
+    codemodeUsable: codemodeAvailable, tools, shadowed,
+    refs: options.schemaRefs ?? [],
+    selection: { mode: view.schemaMode },
+  });
   const ledger = mcpSurfaceLedger(host);
   const eligible = (name: string): boolean => {
     const tool = byName.get(name);
@@ -514,6 +500,7 @@ export function queryToolAccess(
     const classification = tool === undefined ? { category: 'tool' as ToolCategory, display: name, group: 'Tools' } : classifyTool(tool);
     const isActive = active.has(name);
     const isEligible = eligible(name);
+    const usable = tool !== undefined && isEligible && isActive && facts.requested && reachable(name);
     const description = tool === undefined ? undefined : (tool as { readonly description?: unknown }).description;
     const listing: ToolAccessListing = {
       name,
@@ -531,10 +518,10 @@ export function queryToolAccess(
       blocked: facts.blocked,
       banOverridden: facts.banOverridden,
       activatable: tool !== undefined && isEligible && !facts.blocked && !isActive && reachable(name),
-      usable: tool !== undefined && isEligible && isActive && facts.requested && reachable(name),
+      usable,
       schemaMode: facts.schemaMode,
-      configLazy: matchesLazySchemaRef(lazyRefs, name, tool?.namespace),
-      schemaWithheld: facts.schemaWithheld && isActive && !shadowed?.has(name),
+      configLazy: plan.configured.has(name),
+      schemaWithheld: usable && plan.withheld.has(name),
     };
     if (options.category !== undefined && listing.category !== options.category) continue;
     if (!matchesFilter(needle, listing)) continue;

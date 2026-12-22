@@ -5,7 +5,7 @@
  * mode on the branch: a preset's mode lives inside the authoritative
  * `preset-state` v2 snapshot, and a manual toggle uses its own `codemode-mode`
  * entry. The later declaration wins. These cases pin the shared order, the
- * Settings fallback, the clear/withdraw rules and the lazy gate.
+ * Settings fallback and the clear/withdraw rules.
  */
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -14,7 +14,6 @@ import {
   appendCodemodeMode, CODEMODE_MODE_RECORD, effectiveCodemodeMode,
   readCodemodeModeOverride, type CodemodeModeWriter,
 } from '../../src/capability/codemode-mode.ts';
-import { lazySchemasActive } from '../../src/capability/lazy-schemas.ts';
 import { buildPresetSnapshot, PRESET_STATE_RECORD, type PresetSnapshotInput } from '../../src/preset/state.ts';
 
 interface BranchRecorder {
@@ -103,20 +102,4 @@ test('foreign or malformed entries are ignored; a malformed preset-state throws'
     () => effectiveCodemodeMode([{ type: 'custom', customType: PRESET_STATE_RECORD, data: { version: 1, snapshot: null } }], 'on'),
     /preset-state/,
   );
-});
-
-test('lazy schemas follow the effective mode from the branch', () => {
-  const { branch, writer } = branchOf();
-  const host = {
-    getActiveTools: () => ['codemode'],
-    getSettings: () => ({ codemode: { mode: 'on' } }),
-  };
-  assert.equal(lazySchemasActive(host, branch), false, 'Settings on is not lazy');
-  appendPreset(branch, { name: 'p', instructions: null, codemode: { mode: 'only' } });
-  assert.equal(lazySchemasActive(host, branch), true, 'a preset only overrides Settings on');
-  appendCodemodeMode(writer, 'on');
-  assert.equal(lazySchemasActive(host, branch), false, 'a later manual on wins');
-  appendPreset(branch, null);
-  assert.equal(lazySchemasActive(host, branch), false, 'clear falls back to the manual record');
-  assert.equal(lazySchemasActive(host, undefined), false, 'no branch means Settings only');
 });

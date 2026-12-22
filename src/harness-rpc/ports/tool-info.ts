@@ -8,6 +8,8 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { harnessConfigFor } from '../../harness-config.ts';
+import { matchesLazySchemaRef, parseLazySchemaRefs } from '../../capability/lazy-schemas.ts';
 
 import {
   addBaseTools,
@@ -60,9 +62,11 @@ function branchOf(ctx: ExtensionContext): readonly unknown[] {
 }
 
 export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPort {
+  const schemaRefs = () => harnessConfigFor(api)(ctx).capability.lazySchemas;
   return {
     catalog(params: ToolsCatalogParams): ToolCatalogResult {
       const result = queryToolAccess(api, branchOf(ctx), api.getActiveTools(), {
+        schemaRefs: schemaRefs(),
         ...(params.includeActivatable === undefined ? {} : { includeActivatable: params.includeActivatable }),
         ...(params.includeUsable === undefined ? {} : { includeUsable: params.includeUsable }),
         ...(params.filter === undefined ? {} : { filter: params.filter }),
@@ -104,9 +108,11 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
       if (full === undefined) {
         throw new RpcRequestError(RPC_ERROR.notFound, `No registered tool named "${name}".`);
       }
-      const view = createToolAccessView(api, branchOf(ctx));
-      const facts = view.factsFor(full);
-      const listing = queryToolAccess(api, branchOf(ctx), api.getActiveTools(), {
+      const branch = branchOf(ctx);
+      const refs = schemaRefs();
+      const facts = createToolAccessView(api, branch).factsFor(full);
+      const listing = queryToolAccess(api, branch, api.getActiveTools(), {
+        schemaRefs: refs,
         includeActivatable: true,
         includeUsable: true,
       }).entries.find((entry) => entry.name === name);
@@ -129,13 +135,13 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
         activatable: listing?.activatable ?? false,
         usable: listing?.usable ?? false,
         schemaMode: facts.schemaMode,
-        configLazy: listing?.configLazy ?? false,
+        configLazy: listing?.configLazy ?? matchesLazySchemaRef(parseLazySchemaRefs(refs), name, full.namespace),
         schemaWithheld: listing?.schemaWithheld ?? false,
       };
     },
 
     baseAdd(params: TargetsParams): ToolWriteResult {
-      return writeResult(addBaseTools(api, api, branchOf(ctx), params.targets));
+      return writeResult(addBaseTools(api, api, branchOf(ctx), params.targets, { schemaRefs: schemaRefs() }));
     },
 
     baseRemove(params: TargetsParams): ToolWriteResult {
@@ -147,7 +153,7 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
     },
 
     activate(params: TargetsParams): ToolWriteResult {
-      return writeResult(activateToolTargets(api, api, branchOf(ctx), params.targets));
+      return writeResult(activateToolTargets(api, api, branchOf(ctx), params.targets, { schemaRefs: schemaRefs() }));
     },
 
     deactivate(params: TargetsParams): ToolWriteResult {

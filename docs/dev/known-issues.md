@@ -16,6 +16,12 @@ npm run install:async-shell
 
 安装脚本只替换由 Harness 管理的 `pi-job` 资源，并拒绝覆盖其他来源的文件。当前工作区的 `dist/pi-job` 与 Pi agent 目录中的已安装版本仍可能因为手工安装、不同工作区或未执行安装命令而不一致；后续可以增加版本／构建指纹检查，在宿主启动或诊断中显式报告该不一致。
 
+### `only` 模式下手动禁止 Codemode 可能使普通工具暂时无法调用
+
+在 `only` 模式执行 `/capability blacklist add codemode` 后，Codemode 立即禁止执行，但独立声明可能保留到成功压缩。此时仍在启用集合中的 `codemode` 会让纳入投影的普通工具继续拒绝直接调用，脚本入口也已被禁止。`tools.detail` 可能仍报告这些工具 `usable: true`。此问题与是否延迟 schema 无关。
+
+如果仍需要 Codemode，可用 `/capability blacklist remove codemode` 撤销本次禁止；若要保留禁令，成功压缩移除该入口后，普通工具按自身调用权限执行。修复前需明确保留声明期间的直接调用策略，并同步声明、调用检查和可用性查询。
+
 ### 严格工具 allowlist 下的激活记忆不一致
 
 Pi SDK 可能保留 MCP 注册，却拒绝激活不匹配 allowlist 的成员。例如 allowlist 只列出 `read`、`write`、`capability`，既不匹配目标 `mcp__*` 工具，也不保留隐藏的 `tool_search`。SDK 没有公开的激活资格预检接口，激活调用可以静默省略成员。
@@ -61,14 +67,6 @@ Capability 按实际激活集筛选公开结果，返回失败或部分成功。
 当前失败断言已补充平台、Node 版本、所选可执行文件、Shell 类型、结果码与解析器诊断信息。超时时间、可用性规则与生产行为未作改动。按用户要求，该路径的进一步复现与主动验证暂缓；失败问题仍待排查。
 
 ## 待处理设计问题
-
-### `capability.lazySchemas` 在 `codemode.mode` 为 `on` 时静默不生效
-
-`capability.lazySchemas` 与工具级 `[lazy]` 修饰符仅在 `codemode` 已激活且生效模式为 `only` 时生效，见 [lazy-schemas.ts](../../src/capability/lazy-schemas.ts) 与 [接口契约](interface-contract.md#工具权限管理)。当 `codemode` 已激活而生效模式为 `on`（默认设置或 Preset 指定的 `on`）时，延迟 schema 配置保持非活跃状态，运行时不发出提示。
-
-在此状态下，匹配 `capability.lazySchemas` 的大型 MCP 服务器或工具组一旦被激活，其全部成员的参数与返回值 schema 会直接写入原生工具声明，造成请求上下文显著膨胀并触发提示词缓存未命中。即使当前会话已可通过 Codemode 的 `api()`／`describe()` 查询接口并执行这些工具，用户仍须将全局 `codemode.mode` 切到 `only` 才能隐藏特定工具组的 schema（对于大型 MCP，优先使用 MCP `codemode` 调用面）。
-
-当前规避方式是在需要延迟 schema 的会话或 Preset 中启用 `codemode.mode = "only"`，或在不使用时通过黑名单限制对应大型工具组。后续需决定是否允许在 `codemode` 可用且模式为 `on` 时按配置独立隐藏命中组的原生声明，以及在配置因模式不匹配而失效时如何明确提示。
 
 ### 分类器模型切换需要按调用场景验收
 
@@ -124,7 +122,7 @@ Pi 1.6.0 在移除已从目标分支历史恢复的活跃工具时，会清空�
 - **长期资源与竞态**：退役、落盘失败和部分代次竞态已有回归；长时间压力、监听资源耗尽、强制终止点和插件取消导航的组合仍未完整覆盖。
 - **跨 session 消息**：目录发布、原生 session name、存活校验、单帧写入、未知 session 拒绝与远端错误码透传已有两平台离线回归。Windows 的双 SDK 进程已验证显式连接、双向消息、忙时交接、原生压缩、树导航、reload 后继续收发和退出清理；真实提供方多轮行为、长期互发与资源压力仍需实测。IPC 目录必须保持本机私有：记录里的 `pid` 只在本机解释，跨机共享 `socketRoot` 不在设计范围内；跨机共享 durable session 历史不受此限制。
 - **黑名单与工具集合在线组合**：完整 SDK 会话（真实 `createAgentSession`、真实 stdio MCP 子进程、离线模型）覆盖黑名单声明／执行／Codemode 限制、解除禁止后加入基线或按需激活的 MCP 调用与资源读取，以及祖先黑名单约束。真实提供方的缓存计费、真实资源读取、激活后 MCP 断连和长时间运行仍未验收。
-- **Capability lazy schema**：离线 SDK 用例验证命中组 schema 不进入独立声明也不进入 `sections.codemode` 目录、`api()`／`describe()` 可取完整接口且脚本可执行、后续内部继承检索不重发这些 schema。真实提供方缓存命中、多轮模型遵循和长期保持未验收。
+- **Capability lazy schema**：离线 SDK 用例在 `on` 和 `only` 两种模式下验证命中组 schema 不进入独立声明也不进入 `sections.codemode` 目录、`api()`／`describe()` 可取完整接口且脚本可执行、后续内部继承检索不重发这些 schema。真实提供方缓存命中、多轮模型遵循和长期保持未验收。
 - **模型 Preset**：`/preset`、`--preset` 的模型切换、thinking、工具修饰符基于稳定基线、instructions 段落投影、分支指令快照恢复、`codemode.mode` 生效覆盖已有离线单测与离线 SDK 冒烟；真实 TUI 下的 `/preset` 选择器与 `--preset` 命令交互、真实提供方的模型切换与在线缓存仍未验收。
 - **异步 Shell**：Linux tmux 与原生 Windows psmux 已通过真实 SDK 的离线回归，Windows 覆盖 Bash／PowerShell 入口、Main／Subagent 回调和取消清理。真实提供方多轮运行、长时压力与 Windows 进程查询不可用的故障注入仍未验收。Windows 全量测试中的 Bash 用例曾留下一次 `connect ENOENT` 注册拒绝记录，其管道可用性原因尚未证明。
   - **近期生命周期修复的验证范围**：本地在 Linux 验证进程组清理、取消与超时、`/fork` 时退役，以及 Escape 后保留后台完成通知并重开。[Actions 47169426915](https://github.com/111inhistory/pi-harness/actions/runs/47169426915) 的 Linux、macOS 和 Windows 门禁通过。PTY 进程组退出检查及对应回归只适用于 POSIX 后端。Windows 实机仍需验收本次修改后的 Job Object、psmux／ConPTY、取消终态、分叉清理和会话恢复。
@@ -150,7 +148,7 @@ ModelRuntime 桥依赖 SDK 的内部结构，升级 SDK 时应复核。子会话
 - **消息交接**：异常、断连或超时不证明消息未入队，不自动重发。普通消息可触发模型请求；子节点终态是内部唤醒，不作为消息投递。本项目不合并不同事件。跨 session 消息的 session 记录与 `from` 都是同用户本机进程的声明，不是认证；进程异常退出可能留下已失效的 session 记录，读取时按 pid 存活过滤，pid 复用时可能短暂误报。同一 durable session 不支持多进程同时打开；目录记录按 session ID 归属，重复打开时较早退出的进程可能删除后者记录。
 - **异步 Shell 日志与恢复**：输出是终端转录。Windows ConPTY 可能折行和重绘，过滤文本可能含额外换行或重复字符。monitor 被外部强制杀死后没有自动恢复或通知补发；任务日志不自动按保留期清理，长期运行会持续增长。命令与增量读取说明见[异步 Shell](async-shell.md)。
 - **能力记忆**：发现记录按分支累计，角色排除仍优先；请求投影重新核对当前资格。记录能否恢复依赖规范条目仍在当前分支，激活成功性另受上面的已知缺陷限制。
-- **模型 Preset 与 Codemode 模式**：`codemode.mode` 无公开运行时写入通道，Preset 以分支记录覆盖本会话 Capability 的生效模式（Harness Codemode 宿主与 `lazySchemas` 读取），从下一次请求生效；当 Codemode 激活且生效模式为 `only` 时，纳入投影的普通 `direct` 工具会转为 `codemode-only`（隐藏独立声明并拒绝顶层直接调用），但不改变启用集合、黑名单或 `direct-only` 工具权限，也不影响其他读取 Pi `settings.codemode.mode` 的组件。`/preset clear` 只停止管理，不回滚 model／thinking／tools。恢复时依赖 Pi 原生运行状态，不强制重放 Preset 快照；应用后尚未发起请求就退出，工具集可能恢复为上次请求记录的 loadout。
+- **模型 Preset 与 Codemode 模式**：`codemode.mode` 无公开运行时写入通道，Preset 以分支记录覆盖本会话 Capability 的生效模式，从下一次请求生效；当 Codemode 激活且生效模式为 `only` 时，纳入投影的普通 `direct` 工具会转为 `codemode-only`（隐藏独立声明并拒绝顶层直接调用），但不改变启用集合、黑名单或 `direct-only` 工具权限，也不影响其他读取 Pi `settings.codemode.mode` 的组件。`/preset clear` 只停止管理，不回滚 model／thinking／tools。恢复时依赖 Pi 原生运行状态，不强制重放 Preset 快照；应用后尚未发起请求就退出，工具集可能恢复为上次请求记录的 loadout。
 - **MCP 发现与连接**：Capability 只搜索当前已注册工具，不等待全部后端，也不主动重连。注册或激活不表示服务持续在线；连接恢复沿用 Pi 原生行为和用户命令。
 - **刷新边界**：根服务使用配置快照，已有 Job 保留原 Budget。提示词正文受 ESM 缓存影响，重启 Pi 是明确生效方式，`/reload` 不保证刷新全部依赖。
 - **工具集变化与提示词缓存**：工具与 system 更新由 Pi 原生编码，并按模型 compat 选择追加路径。Chat Completions 的工具追加需要明确开启中途 system 消息与工具新增两个兼容位；标准端点仍重发顶层工具列表。同名 schema 更新在仅支持新增的路径可能重建前缀，未支持中途 system 消息的模型会折叠指引到头部。描述与共同指引变化使用增量段落，压缩则允许重建并收缩工具 checkpoint。详情见[Provider 传输行为](provider-transports.md)。前缀稳定和缓存标识相同不保证实际命中；不添加缓存断点或 TTL 策略。

@@ -165,9 +165,9 @@ Targets
 Schema policy
   Plain targets do not change policy: they follow configured defaults and any existing branch override.
   [lazy]/[no-lazy] set explicit per-tool overrides; [ns,...] selects the container mode for its members.
-  [lazy] requires Codemode active and usable with effective mode "only"; otherwise the whole batch is
-  rejected before any write. This command never changes the global mode. Model-only tools cannot be
-  schema-withheld and reject that selection.
+  [lazy] requires an active Codemode and a script-callable tool in either "on" or "only" mode.
+  An unavailable route rejects the whole batch before any write. Schema policy never changes
+  execution mode or direct-call permissions.
 
 Priority
   base/whitelist > LOCAL blacklist > dynamic/discovery. A base member remains usable when a local
@@ -424,7 +424,7 @@ async function runActivation(
   const chosen = targets.length === 0 ? await pickTargets(pi, ctx, mode, branch, schemaRefs) : targets;
   if (chosen === null) return;
   const result = mode === 'activate'
-    ? activateToolTargets(pi, pi, branch, chosen)
+    ? activateToolTargets(pi, pi, branch, chosen, { schemaRefs })
     : deactivateToolTargets(pi, pi, branch, chosen);
   const text = renderWrite(chosen, result);
   if (result.recordError !== null || result.effectError !== null) ctx.ui.notify(text, 'error');
@@ -438,11 +438,12 @@ function runCollectionWrite(
   verb: 'base' | 'blacklist',
   action: 'add' | 'remove',
   targets: readonly string[],
+  schemaRefs: readonly string[] = [],
 ): void {
   if (targets.length === 0) { ctx.ui.notify(TARGET_USAGE, 'info'); return; }
   const branch = ctx.sessionManager.getBranch();
   const result = verb === 'base'
-    ? (action === 'add' ? addBaseTools(pi, pi, branch, targets) : removeBaseTools(pi, pi, branch, targets))
+    ? (action === 'add' ? addBaseTools(pi, pi, branch, targets, { schemaRefs }) : removeBaseTools(pi, pi, branch, targets))
     : (action === 'add' ? addBlacklistTargets(pi, pi, branch, targets) : removeBlacklistTargets(pi, pi, branch, targets));
   const text = renderWrite(targets, result);
   const warning = result.rejected !== null || result.skipped.length > 0 || result.unresolved.length > 0 || result.notRequested.length > 0;
@@ -594,7 +595,7 @@ export function installCapabilityCommand(
             ctx.ui.notify(renderBaseList(listBaseTools(pi, branch)), 'info');
             return;
           }
-          runCollectionWrite(pi, ctx, 'base', command.action, command.targets);
+          runCollectionWrite(pi, ctx, 'base', command.action, command.targets, options.schemaRefs?.(ctx));
           return;
         }
         if (command.verb === 'blacklist') {

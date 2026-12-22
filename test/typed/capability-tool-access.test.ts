@@ -750,81 +750,74 @@ test('a loaded container survives member deactivation and is guidance-eligible',
   assert.deepEqual(loaded[0]?.selected, []);
 });
 
-function onlyMode(api: ReturnType<typeof capabilityHost>['api']): ReturnType<typeof capabilityHost>['api'] {
-  return Object.assign(Object.create(api), { getSettings: () => ({ codemode: { mode: 'only' } }) }) as ReturnType<typeof capabilityHost>['api'];
-}
-
 test('no-schema refuses the whole selection before writing when Codemode is unusable', () => {
   const f = fixture(['read', 'write']);
   ensureToolBase(f.api, f.api, f.branch());
   const count = f.branch().length;
-  const result = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps[lazy]']);
+  const targets = ['docker_ps[lazy]', 'docker_run[no-lazy]'];
+  const result = activateToolTargets(f.api, f.api, f.branch(), targets);
+  assert.deepEqual(result.rejected?.targets, targets);
+  assert.deepEqual(result.noSchema, ['docker_ps']);
+  assert.deepEqual(result.schema, ['docker_run']);
   assert.equal(result.rejected?.code, 'no_schema_unsupported');
   assert.equal(result.rejected?.reason, 'codemode_unavailable');
   assert.equal(f.branch().length, count, 'nothing was appended');
   assert.deepEqual(result.schemaWithheld, []);
 });
 
-test('no-schema requires the effective only projection, not a global mode change', () => {
+test('lazy activation needs no mode change and no-lazy supersedes it on the branch', () => {
   const f = fixture(['read', 'codemode']);
   ensureToolBase(f.api, f.api, f.branch());
-  const onMode = Object.assign(Object.create(f.api), { getSettings: () => ({ codemode: { mode: 'on' } }) }) as typeof f.api;
   const count = f.branch().length;
-  const refused = activateToolTargets(onMode, onMode, f.branch(), ['docker_ps[lazy]']);
-  assert.equal(refused.rejected?.code, 'no_schema_unsupported');
-  assert.equal(refused.rejected?.reason, 'mode_not_only');
-  assert.equal(f.branch().length, count);
-
-  const only = onlyMode(f.api);
-  const accepted = activateToolTargets(only, only, f.branch(), ['docker_ps[lazy]']);
+  const accepted = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps[lazy]']);
+  assert.equal(accepted.rejected, null);
   assert.deepEqual(accepted.schemaWithheld, ['docker_ps']);
   assert.deepEqual(accepted.noSchema, ['docker_ps']);
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaMode, 'no-schema');
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaWithheld, true);
+  assert.equal(f.branch().length, count + 1);
+  const listing = () => queryToolAccess(f.api, f.branch()).entries.find(entry => entry.name === 'docker_ps')!;
+  assert.equal(listing().schemaMode, 'no-schema');
+  assert.equal(listing().schemaWithheld, true);
 
-  // --schema is the explicit override; the latest record wins and is sticky.
-  const restored = activateToolTargets(only, only, f.branch(), ['docker_ps[no-lazy]']);
+  const restored = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps[no-lazy]']);
   assert.deepEqual(restored.schema, ['docker_ps']);
   assert.deepEqual(restored.noSchema, []);
   assert.deepEqual(restored.schemaWithheld, []);
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaMode, 'schema');
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaWithheld, false);
+  assert.equal(listing().schemaMode, 'schema');
+  assert.equal(listing().schemaWithheld, false);
 });
 
 test('a local blacklist blocks a dynamic tool despite its recorded no-schema mode', () => {
   const f = fixture(['read', 'codemode']);
-  const only = onlyMode(f.api);
-  ensureToolBase(only, only, f.branch());
-  activateToolTargets(only, only, f.branch(), ['docker_ps[lazy]']);
-  addBlacklistTargets(only, only, f.branch(), ['docker_ps']);
-  const facts = createToolAccessView(only, f.branch()).facts('docker_ps');
+  ensureToolBase(f.api, f.api, f.branch());
+  activateToolTargets(f.api, f.api, f.branch(), ['docker_ps[lazy]']);
+  addBlacklistTargets(f.api, f.api, f.branch(), ['docker_ps']);
+  const facts = createToolAccessView(f.api, f.branch()).facts('docker_ps');
   assert.equal(facts.schemaMode, 'no-schema');
-  assert.equal(facts.schemaWithheld, false, 'a blacklisted tool is not requested and cannot be withheld');
+  assert.equal(facts.requested, false, 'a blacklisted tool is not requested');
   assert.equal(facts.blacklisted, true);
 });
 
 test('modifier grammar: plain targets never mutate policy, container defaults and member overrides mix in one record', () => {
   const f = fixture(['read', 'codemode']);
-  const only = onlyMode(f.api);
-  ensureToolBase(only, only, f.branch());
-  const plain = activateToolTargets(only, only, f.branch(), ['docker_ps']);
+  ensureToolBase(f.api, f.api, f.branch());
+  const plain = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps']);
   assert.deepEqual(plain.noSchema, []);
   assert.deepEqual(plain.schema, []);
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaMode, null, 'plain target writes no policy');
+  assert.equal(createToolAccessView(f.api, f.branch()).facts('docker_ps').schemaMode, null, 'plain target writes no policy');
 
-  const mixed = activateToolTargets(only, only, f.branch(), ['namespace://docker[lazy]', 'docker_ps[no-lazy]']);
+  const mixed = activateToolTargets(f.api, f.api, f.branch(), ['namespace://docker[lazy]', 'docker_ps[no-lazy]']);
   assert.deepEqual([...mixed.noSchema].sort(), ['docker_run']);
   assert.deepEqual(mixed.schema, ['docker_ps']);
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_run').schemaMode, 'no-schema');
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaMode, 'schema');
+  assert.equal(createToolAccessView(f.api, f.branch()).facts('docker_run').schemaMode, 'no-schema');
+  assert.equal(createToolAccessView(f.api, f.branch()).facts('docker_ps').schemaMode, 'schema');
 
   // A later plain selection obeys the recorded override; it never resets it.
-  activateToolTargets(only, only, f.branch(), ['docker_ps']);
-  assert.equal(createToolAccessView(only, f.branch()).facts('docker_ps').schemaMode, 'schema');
+  activateToolTargets(f.api, f.api, f.branch(), ['docker_ps']);
+  assert.equal(createToolAccessView(f.api, f.branch()).facts('docker_ps').schemaMode, 'schema');
 
   // A `[ns,lazy]` container gives its explicit members the default, which an
   // explicit member modifier overrides in the same operation.
-  const loadOnly = activateToolTargets(only, only, f.branch(), ['namespace://docker[ns,lazy]', 'docker_ps', 'docker_run[no-lazy]']);
+  const loadOnly = activateToolTargets(f.api, f.api, f.branch(), ['namespace://docker[ns,lazy]', 'docker_ps', 'docker_run[no-lazy]']);
   assert.deepEqual(loadOnly.noSchema, ['docker_ps']);
   assert.deepEqual(loadOnly.schema, ['docker_run']);
   assert.equal(loadOnly.containers.find((entry) => entry.target === 'namespace://docker')?.explicit, true);
@@ -832,8 +825,7 @@ test('modifier grammar: plain targets never mutate policy, container defaults an
 
 test('conflicting or malformed modifiers reject the whole batch before any write', () => {
   const f = fixture(['read', 'codemode']);
-  const only = onlyMode(f.api);
-  ensureToolBase(only, only, f.branch());
+  ensureToolBase(f.api, f.api, f.branch());
   const count = f.branch().length;
   for (const tokens of [
     ['docker_ps[lazy]', 'docker_ps[no-lazy]'],
@@ -842,14 +834,14 @@ test('conflicting or malformed modifiers reject the whole batch before any write
     ['read[ns]'],
     ['-docker_ps[lazy]'],
   ]) {
-    const result = activateToolTargets(only, only, f.branch(), tokens);
+    const result = activateToolTargets(f.api, f.api, f.branch(), tokens);
     assert.ok(result.rejected !== null, `rejects ${tokens.join(' ')}`);
     assert.equal(f.branch().length, count, 'zero writes on rejection');
   }
   // Blacklist and removal accept neither schema nor ns selection modifiers.
-  assert.equal(addBlacklistTargets(only, only, f.branch(), ['docker_ps[lazy]']).rejected?.code, 'selection_not_supported');
-  assert.equal(removeBaseTools(only, only, f.branch(), ['namespace://docker[lazy]']).rejected?.code, 'selection_not_supported');
-  assert.ok(deactivateToolTargets(only, only, f.branch(), ['docker_ps[ns]']).rejected !== null);
+  assert.equal(addBlacklistTargets(f.api, f.api, f.branch(), ['docker_ps[lazy]']).rejected?.code, 'selection_not_supported');
+  assert.equal(removeBaseTools(f.api, f.api, f.branch(), ['namespace://docker[lazy]']).rejected?.code, 'selection_not_supported');
+  assert.ok(deactivateToolTargets(f.api, f.api, f.branch(), ['docker_ps[ns]']).rejected !== null);
 });
 
 test('a child inherits ancestor EFFECTIVE bans, not raw bans the ancestor base overrode', () => {

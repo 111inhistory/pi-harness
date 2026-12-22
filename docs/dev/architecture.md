@@ -33,7 +33,7 @@
 | `capability/tool-access-view.ts`、`capability/targets.ts` | 单次操作的集合视图、目录查询与目标匹配 | 跨请求缓存、写入或 SDK 激活 |
 | `capability/tool-access.ts` | 基线捕获、集合操作持久化与效果应用、SDK 实际状态同步和收尾 | SDK 隐藏限制的推测、模型指令授予权限；历史转换由 scripts 独立执行 |
 | `harness-rpc/*` | 协议契约、校验、传输、发现与领域适配；Root 与宿主订阅寿命 | Main 执行状态、审批决定、第二套 Job 或权限状态机 |
-| `capability/lazy-schemas.ts`、`capability/codemode-mode.ts` | lazySchemas ref 解析与组归属、按分支顺序读取 Preset 快照和手动 Codemode 模式，回退到 Pi 设置 | 改变启用集合、授权或工具 exposure；写入 Pi 原生设置 |
+| `capability/lazy-schemas.ts`、`capability/codemode-mode.ts` | 前者根据配置、分支偏好与脚本可用性投影 schema；后者按分支顺序读取 Preset 与手动模式，回退到 Pi 设置，决定调用路径 | 改变启用集合、授权或工具 exposure；写入 Pi 原生设置 |
 | `src/preset/*`、`extensions/preset.ts` | 模型 Preset 配置加载与合并、解析、模型／thinking／工具应用、分支快照与 instructions 段落、`/preset` 与 `--preset` | Capability 检索、Subagent 路由、Pi 原生设置写入 |
 | `listeners.ts`、`ipc/` | 每个根唯一的 Agent IPC `main.sock` 绑定、NDJSON 分帧、`agentId`／`token` 异步回调路由、端点 dev／ino 与有效 UID 校验，以及只在最后一个端点释放后清理本根创建且已空的目录 | 用显示窗口决定可达性、另写广播状态机、按文件路径推断 Actor 归属 |
 | `session-peers.ts`、`session-directory.ts` | 根持有的跨 session 操作对象、连接与目录名称同步；目录发布、存活校验与归属删除，逻辑 `:main` 寻址与单帧写入 | 根代次、压缩闸门、Runtime、认证协议或跨主机调度 |
@@ -154,7 +154,7 @@ Capability 通过共享执行句柄创建内部 SDK 会话，不要求公开 Sub
 
 Capability 的内部端口提供本会话的工具快照、显式激活和后台检索。显式工具和后台检索共用检索、发布前权限复核和先记录再激活的流程。后台检索绑定分支代次；树导航、Fork、会话切换或关闭撤销发布权，当前轮结束不撤销。同一 Capability 实例只接受一个后台检索；显式 `capability` 调用取消在途后台检索。取消后的后台槽等内部会话清理完成才释放。完成结果只提交新增 ref，提交不主动启动 Main 轮次。
 
-Capability 与 Subagent 共用 `provider-session.ts` 的能力判断。Responses、Anthropic 与 Chat Completions 的工具和消息编码使用 Pi 原生 provider；Chat Completions 只有在两个明确的 compat 位开启时采用新增工具协议，同名 schema 替换仍可能重建前缀。详情见[Provider 传输行为](provider-transports.md)。Capability 沿用捕获的 thinking level。检索会话保留非 manual 的继承声明，由 tool-call hook 和无父执行句柄的占位工具阻止执行；同时按 `capability.lazySchemas` 将命中组的声明一并排除，避免内部检索重发大型 schema。生效 Codemode 模式由 `capability/codemode-mode.ts` 读取分支上的预设覆盖（回退到 Pi 设置），并在 Codemode 激活且模式为 `only` 时将纳入投影的普通 `direct`/`both` 工具收紧为 `codemode-only`（同时隐藏其独立声明并在顶层调用边界拒绝直接调用），不改变启用集合、基础黑名单或 `direct-only` 工具权限。Main 与普通 Subagent 在成功压缩后淘汰本窗口未使用的发现成员，重建工具 checkpoint，并在当前请求的指引快照中提供本次淘汰通知；内部检索与 `/btw` 不独立执行淘汰。
+Capability 与 Subagent 共用 `provider-session.ts` 的能力判断。Responses、Anthropic 与 Chat Completions 的工具和消息编码使用 Pi 原生 provider；Chat Completions 只有在两个明确的 compat 位开启时采用新增工具协议，同名 schema 替换仍可能重建前缀。详情见[Provider 传输行为](provider-transports.md)。Capability 沿用捕获的 thinking level。检索会话保留非 manual 的继承声明，由 tool-call hook 和无父执行句柄的占位工具阻止执行；同时沿用父会话实际延迟的声明集合，在 `on` 和 `only` 下均排除这些工具的声明，避免内部检索重发大型 schema。生效 Codemode 模式由 `capability/codemode-mode.ts` 读取分支上的预设覆盖（回退到 Pi 设置），并在 Codemode 激活且模式为 `only` 时将纳入投影的普通 `direct`/`both` 工具收紧为 `codemode-only`（同时隐藏其独立声明并在顶层调用边界拒绝直接调用），不改变启用集合、基础黑名单或 `direct-only` 工具权限。Main 与普通 Subagent 在成功压缩后淘汰本窗口未使用的发现成员，重建工具 checkpoint，并在当前请求的指引快照中提供本次淘汰通知；内部检索与 `/btw` 不独立执行淘汰。
 
 Inherited 与检索会话保留独立本地 Session ID，Responses 请求仅替换原生默认 `prompt_cache_key` 为继承标识；既有自定义 key 与最终 payload hook 优先。`harness-cache-identity` 原生 custom 条目保存分支缓存标识，支持嵌套继承、恢复和续跑。Fresh 默认沿用自己的标识。观察器仅将有效非空字符串 key 写入 lineage；请求暂时使用 `cacheRetention: none` 或最终 payload 缺少 key 不改变继承身份。仅显式记录或安装 `key: null` 才持续禁用，最终 payload hook 仍可覆盖当前请求。Main 通过共享 ModelRuntime 桥观察本会话所有 provider payload hooks 完成后的最终 key，并写入当前分支；会话导航、关闭与已中止请求的围栏阻止晚到写入。观察范围限定于所属会话，摘要和其他会话不计入 Main 请求。
 

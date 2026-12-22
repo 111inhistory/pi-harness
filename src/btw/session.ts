@@ -11,6 +11,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { createToolAccessView, listLoadedContainers } from '../capability/tool-access-view.ts';
 import { createEligibleToolCatalog } from '../capability/tool-catalog.ts';
 import { planNoSchema } from '../capability/lazy-schemas.ts';
+import { shadowedCodemodeTools } from '../capability/declaration-visibility.ts';
 import { harnessConfigFor } from '../harness-config.ts';
 import { createToolAdmission } from '../capability/admission.ts';
 import { projectDiscoveryDeclarations } from '../capability/declarations.ts';
@@ -87,18 +88,14 @@ export async function openBtwConversation(
           const parentBranch = snapshot.entries;
           const parentAccess = createToolAccessView(pi, parentBranch);
           const catalog = createEligibleToolCatalog(pi, { blocked: (tool) => parentAccess.blocked(tool.name) });
-          const activeNow = pi.getActiveTools();
-          // One projection plan over the parent branch: the child inherits the
-          // same withheld declarations, not a second mode decision.
-          const plan = planNoSchema({
-            host: pi,
-            branch: parentBranch,
-            refs: harnessConfigFor(pi)(childCtx).capability.lazySchemas,
-            selection: { mode: (name) => parentAccess.schemaMode(name) },
-            tools: catalog.tools,
-            codemodeUsable: activeNow.includes('codemode') && catalog.names.has('codemode'),
-          });
           const visible = new Set(snapshot.tools.filter(name => keepInherited(name) && admission.declares(name)));
+          const plan = planNoSchema({
+            shadowed: shadowedCodemodeTools(pi),
+            refs: harnessConfigFor(pi)(childCtx).capability.lazySchemas,
+            selection: { mode: parentAccess.schemaMode },
+            tools: catalog.tools.filter(tool => visible.has(tool.name)),
+            codemodeUsable: visible.has('codemode') && admission.admits('codemode'),
+          });
           const declared = new Set([...visible].filter((name) => !plan.withheld.has(name)));
           const sections = inheritedInstructionSections(branch, pi.getAllTools(), visible, declared,
             listLoadedContainers(pi, parentBranch), plan.withheld, !event.systemPromptOptions.customPrompt);

@@ -148,8 +148,7 @@
       "tests": [
         "test/typed/capability-lazy-schemas.test.ts",
         "test/typed/capability-lazy-schemas-codemode.test.ts",
-        "test/typed/capability-lazy-schemas-sdk.test.ts",
-        "test/typed/capability-codemode-mode.test.ts"
+        "test/typed/capability-lazy-schemas-sdk.test.ts"
       ]
     },
     {
@@ -309,6 +308,7 @@
         }
       ],
       "tests": [
+        "test/typed/capability-codemode-mode.test.ts",
         "test/typed/preset-apply.test.ts",
         "test/typed/preset-branch-records.test.ts",
         "test/typed/preset-extension.test.ts",

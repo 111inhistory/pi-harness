@@ -44,6 +44,7 @@ import type { LiveSession as DomainLiveSession } from '../../src/subagent/sessio
 import type { SessionConnect as DomainSessionConnect } from '../../src/subagent/session-peers.ts';
 import { createHarnessRpcServer, type RpcConnection, type RpcHandler } from '../../src/harness-rpc/transport.ts';
 import { buildToolPort, type ToolPort } from '../../src/harness-rpc/ports/tool-info.ts';
+import { DEFAULT_HARNESS_CONFIG, harnessConfigFor } from '../../src/harness-config.ts';
 import { buildSubagentPort } from '../../src/harness-rpc/ports/subagent.ts';
 import { buildHistoryPort } from '../../src/harness-rpc/ports/history.ts';
 import { buildStreamPort } from '../../src/harness-rpc/ports/stream.ts';
@@ -114,12 +115,14 @@ interface FakeTool {
 
 function makeToolApi(tools: FakeTool[], active: string[], branch: unknown[]): ExtensionAPI {
   let activeSet = new Set(active);
-  return {
+  const host = {
     getAllTools: () => tools,
     getActiveTools: () => [...activeSet],
     setActiveTools: (names: string[]) => { activeSet = new Set(names); },
     appendEntry: (customType: string, data?: unknown) => { branch.push({ type: 'custom', customType, data }); },
   } as unknown as ExtensionAPI;
+  harnessConfigFor(host, DEFAULT_HARNESS_CONFIG);
+  return host;
 }
 
 function makeToolContext(branch: unknown[]): ExtensionContext {

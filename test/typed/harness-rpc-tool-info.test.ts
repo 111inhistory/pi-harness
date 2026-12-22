@@ -4,6 +4,7 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { buildToolPort } from "../../src/harness-rpc/ports/tool-info.ts";
+import { DEFAULT_HARNESS_CONFIG, harnessConfigFor } from "../../src/harness-config.ts";
 import { RpcRequestError } from "../../src/harness-rpc/error.ts";
 import { PRESET_STATE_RECORD, PRESET_STATE_VERSION, buildPresetSnapshot } from "../../src/preset/state.ts";
 import { setIndependentDeclarations } from "../../src/capability/declaration-visibility.ts";
@@ -44,9 +45,9 @@ function makeBus(): VisibilityBus {
   };
 }
 
-function makeApi(tools: FakeTool[], active: string[], branch: unknown[] = [], events?: VisibilityBus): ExtensionAPI {
+function makeApi(tools: FakeTool[], active: string[], branch: unknown[] = [], events?: VisibilityBus, lazySchemas: readonly string[] = []): ExtensionAPI {
   let activeSet = new Set(active);
-  return {
+  const api = {
     getAllTools: () => tools,
     getActiveTools: () => [...activeSet],
     setActiveTools: (names: string[]) => {
@@ -57,6 +58,11 @@ function makeApi(tools: FakeTool[], active: string[], branch: unknown[] = [], ev
     },
     events,
   } as unknown as ExtensionAPI;
+  harnessConfigFor(api, {
+    ...DEFAULT_HARNESS_CONFIG,
+    capability: { ...DEFAULT_HARNESS_CONFIG.capability, lazySchemas },
+  });
+  return api;
 }
 
 function seedBaseline(branch: unknown[], baseline: readonly string[] = []): void {
@@ -84,6 +90,27 @@ const TOOLS: FakeTool[] = [
 function byName<T extends { name: string }>(entries: readonly T[], name: string): T | undefined {
   return entries.find((entry) => entry.name === name);
 }
+
+test("tool RPC reports configured and explicit lazy schemas without an only-mode setting", () => {
+  const branch: unknown[] = [];
+  seedBaseline(branch, ["codemode"]);
+  const port = buildToolPort(makeApi(TOOLS, ["codemode"], branch, undefined, ["mcp://srv"]), makeContext(branch));
+  const name = "mcp__srv__query";
+  const configured = port.activate({ targets: [name] });
+  assert.deepEqual(configured.noSchema, []);
+  assert.deepEqual(configured.schemaWithheld, [name]);
+  assert.equal(port.detail({ name }).configLazy, true);
+  assert.equal(byName(port.catalog({}).entries, name)?.schemaWithheld, true);
+  assert.deepEqual(port.activate({ targets: [name + "[no-lazy]"] }).schemaWithheld, []);
+  assert.equal(port.detail({ name }).configLazy, true);
+  assert.equal(port.detail({ name }).schemaWithheld, false);
+  const explicit = port.baseAdd({ targets: ["read[lazy]"] });
+  assert.deepEqual(explicit.schemaWithheld, ["read"]);
+  assert.equal(port.detail({ name: "read" }).schemaWithheld, true);
+  port.blacklistAdd({ targets: [name] });
+  assert.equal(port.detail({ name }).configLazy, true, "a ban does not change the configured match");
+  assert.equal(port.detail({ name }).schemaWithheld, false);
+});
 
 test("catalog default lists current base+dynamic members with independent facts", () => {
   const branch: unknown[] = [];

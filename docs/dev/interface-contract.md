@@ -73,7 +73,7 @@ Codemode 脚本使用静态字符串字面量同步调用 `importModule(id)`，�
 
 模块只提供代码。模块中的 `tools.*` 和 `models.*` 沿用当前会话权限，`sleep(ms)` 受取消信号、截止时间和会话代次约束。跨调用需要保留的配置或可恢复状态使用分支级 `store()`／`load()`，仅在脚本成功且代次仍有效时写入。
 
-启用 `capability.lazySchemas`（默认空）后，仅在 Codemode 已启用且生效模式为 `only` 时，对命中组或 `tool://<exact-name>` 且进入 Codemode 目录的工具，将参数与返回值 schema 设为 `on-demand`，不进入原生工具声明，也不内联进 `sections.codemode` 目录；发现结果与 `describe(namespace)` 保留成员名称，`api(name)`／`describe(name)` 返回完整接口后经 Codemode 执行。生效模式可由模型 Preset 记录在分支上覆盖 Pi 设置。内部继承检索同样不再向检索模型重发被延迟的 schema；model-only 成员不能被延迟隐藏，应显式报告。
+Codemode 可用时，`on` 和 `only` 均支持[延迟 schema](harness-configuration.md#延迟-schema)。`capability.lazySchemas`（默认空）或显式 `[lazy]` 选中的工具进入 Codemode 目录后，保留名称与描述，省略独立声明和目录内联的参数与返回值 schema。`api(name)`／`describe(name)` 仍返回完整接口，内部继承检索不重发被延迟的 schema。延迟策略不改变直接调用权限，`model-only` 工具保留声明。
 
 先调用 Capability 选好工具，再运行 Codemode 脚本。脚本运行期间激活的普通工具从下一次调用起可用。对启动时已准入的 pending namespace，按名称查询或调用会在当前取消信号、截止时间和会话代次内等待就绪。就绪后，无论成员在脚本启动前还是启动后注册，当前脚本都只能访问该 namespace 中通过准入的成员，报错也只列出这些成员。
 
@@ -138,7 +138,7 @@ API 协调应同时保证资源指引、工具状态与供应商接口声明一�
 
 `-<tool>` 是本次选择的排除项，不写黑名单，不取消已有基线或按需成员。普通容器目标产生一次成员快照，不形成持续的全员激活规则；之后注册的新成员不自动加入，deactivate 单个成员也不会被容器重新激活。再次显式激活普通容器则重新选择当前成员，包括此前主动取消的成员。基线移除或 deactivate 容器按当前成员操作，保留容器加载记录。黑名单不接受 `[ns]` 或本次选择排除语法；Namespace 与工具的禁止分别保留，分支手动禁止和祖先禁止优先于工具选择。
 
-activate 与 base add 的目标可附加 `[lazy]` 或 `[no-lazy]`，容器可组合为 `[ns,lazy]` 或 `[ns,no-lazy]`。不带 schema 修饰符时遵守配置和既有显式覆盖；显式成员策略优先于同批容器策略。同条命令可混合不同工具的 schema 策略；冲突或非法修饰符在写入前拒绝。显式 lazy 选择必须具有可用的 Codemode `only` 调用路径。写入前按整批选择预判资源冲突；若任一显式 lazy 成员无法进入 Codemode 目录，整批拒绝，不写分支记录，也不自动切换模式。base remove、deactivate 与黑名单命令不接受这些加载修饰符。
+activate 与 base add 的目标可附加 `[lazy]` 或 `[no-lazy]`，容器可组合为 `[ns,lazy]` 或 `[ns,no-lazy]`。不带 schema 修饰符时遵守配置和既有显式覆盖；显式成员策略优先于同批容器策略。同条命令可混合不同工具的 schema 策略；冲突或非法修饰符在写入前拒绝。显式 lazy 选择必须具有可用的 Codemode 脚本调用路径。写入前按整批选择预判资源冲突；若任一显式 lazy 成员无法进入 Codemode 目录，整批拒绝，不写分支记录，也不自动切换模式。base remove、deactivate 与黑名单命令不接受这些加载修饰符。
 
 基线、按需激活、原始黑名单命中、实际阻断、SDK active 与当前可用性分别展示。手动 base add 可以覆盖当前 Preset 的显式减项，列表仍保留禁止来源。实际阻断持续约束已有声明和普通发现。
 
@@ -264,7 +264,7 @@ RPC、用户命令、Preset 和发现发布复用工具管理领域操作。RPC 
 
 **版本与恢复。** `preset-state` v2 保存应用时的模型、思考级别、工具操作与名称投影、Codemode 模式、指引及 `contentHash`。修饰符候选可以纳入新注册的 Harness 默认工具；确认更新时新增默认名与快照写入同一条记录，后续清除保留这些基线增量。手动分支选择、展示描述及工具 schema 不参与哈希；晚注册的 MCP 不自动进入基线。TUI 恢复时可以更新整套 Preset 或记住跳过当前候选版本。缺失或无效的配置沿用记录版本，并在状态栏标示。RPC 通过 `presets.current` 读取版本差异，通过 `presets.apply` 更新。
 
-**分支与清除。** `/tree` 静默刷新状态栏并同步目标分支的 Harness 工具差异；Pi 管理模型和思考级别恢复。`/preset clear` 可在配置不可读时运行，撤回 Preset 工具、黑名单、指引和 Codemode 贡献，保留用户手动工具选择、有效启动基线、模型与思考级别。Codemode 模式随 Preset 快照生效，并供原生 Codemode 与 `capability.lazySchemas` 读取。
+**分支与清除。** `/tree` 静默刷新状态栏并同步目标分支的 Harness 工具差异；Pi 管理模型和思考级别恢复。`/preset clear` 可在配置不可读时运行，撤回 Preset 工具、黑名单、指引和 Codemode 贡献，保留用户手动工具选择、有效启动基线、模型与思考级别。Codemode 模式随 Preset 快照生效，控制普通工具的直接调用权限，不改变延迟 schema 偏好。
 
 **离线迁移。** 旧 `preset-state` v1 使用 `npm run migrate:preset-state -- --session FILE` 预览转换。先关闭会话并备份，再使用 `--apply --offline`。迁移只读会话 JSONL，不读取 `presets.toml`。旧展平工具数组转换为裸名替换；为保持分支工具成员，离线脚本在需要修正的位置插入标准 `capability-tool-base` 条目，将直接子节点挂到该条目下。已有条目 ID 保留。转换后逐分支核对工具成员，当前的禁止规则仍按 v2 契约执行。
 

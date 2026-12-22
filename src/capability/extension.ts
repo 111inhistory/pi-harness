@@ -97,7 +97,7 @@ import { argumentCompletionProvider } from "../autocomplete.ts";
 import { installCapabilityCommand } from "./command.ts";
 import { hasPresetBaseToolRemoval } from "../preset/state.ts";
 import { createToolAdmission, isMcpExecutionTool } from "./admission.ts";
-import { setCapabilityStartupBlacklist } from "./scope.ts";
+import { createCapabilityScopeView, setCapabilityStartupBlacklist } from "./scope.ts";
 import {
   applySystemPromptSections,
   HARNESS_CONTEXT_SYNC_CUSTOM_TYPE,
@@ -109,7 +109,7 @@ import {
 } from "./model-result.ts";
 import { openInternalSession } from "./session.ts";
 import { CapabilityManager } from "./manager.ts";
-import { lazySchemasActive, matchesLazySchemaRef, parseLazySchemaRefs, planNoSchema } from "./lazy-schemas.ts";
+import { matchesLazySchemaRef, parseLazySchemaRefs, planNoSchema } from "./lazy-schemas.ts";
 import { toolCallDiagnosticWriter, type DiagnosticWriter } from "../diagnostics.ts";
 
 const toolsPrompt = readToolsPrompt();
@@ -286,13 +286,12 @@ export default function capabilityExtension(
     const active = pi.getActiveTools();
     const callable = new Set(active.filter(admission.admits));
     const plan = planNoSchema({
-      host: pi,
-      branch,
       refs: configFor(ctx).capability.lazySchemas,
-      selection: { mode: (name) => access.schemaMode(name) },
-      tools: catalog.tools,
+      selection: { mode: access.schemaMode },
+      // A configuration match alone must not publish an inactive tool's rules.
+      tools: catalog.tools.filter(tool => callable.has(tool.name)),
       shadowed: shadowedTools(),
-      codemodeUsable: active.includes('codemode') && catalog.names.has('codemode'),
+      codemodeUsable: callable.has('codemode'),
     });
     const declared = declaredTools();
     const nativeRulesRendered = !lastCustomPrompt;
@@ -702,7 +701,7 @@ export default function capabilityExtension(
             isError: run.result.status === 'failed',
           };
           const branch = ctx.sessionManager.getBranch();
-          const result = appendLazyModelOnlyAdvisory(pi, config, run.result, branch);
+          const result = appendLazyModelOnlyAdvisory(pi, config, run.result);
           if (result.unavailable !== undefined && result.unavailable.length > 0
               && (result.status === 'partial' || result.status === 'failed')) {
             const names = result.unavailable.map(entry => entry.name);
@@ -1006,11 +1005,10 @@ function appendLazyModelOnlyAdvisory(
   pi: ExtensionAPI,
   config: HarnessConfig,
   result: CapabilityDiscoveryResult,
-  branch: readonly unknown[] | null,
 ): CapabilityDiscoveryResult {
   if (result.status === "failed") return result;
   const refs = parseLazySchemaRefs(config.capability.lazySchemas);
-  if (refs.empty || !lazySchemasActive(pi, branch)) return result;
+  if (refs.empty || !pi.getActiveTools().includes('codemode')) return result;
   const all = pi.getAllTools();
   const names = new Set<string>();
   for (const hit of [...result.tools, ...result.mcp]) {
@@ -1057,12 +1055,14 @@ function lazyGroupMemberNames(
   branch: readonly unknown[] | null,
   shadowed: ReadonlySet<string>,
 ): ReadonlySet<string> {
-  if (!lazySchemasActive(pi, branch)) return new Set();
+  if (!pi.getActiveTools().includes('codemode')) return new Set();
   const tools = pi.getAllTools();
-  const view = createToolAccessView(pi, branch, tools);
+  const scope = createCapabilityScopeView(pi);
+  const view = createToolAccessView(pi, branch, tools, scope);
   const plan = planNoSchema({
-    host: pi, branch, shadowed, refs: config.capability.lazySchemas,
-    selection: { mode: (name) => view.schemaMode(name) }, tools,
+    codemodeUsable: view.requested('codemode') && scope.allows('codemode'),
+    shadowed, refs: config.capability.lazySchemas,
+    selection: { mode: view.schemaMode }, tools,
   });
   return plan.withheld;
 }

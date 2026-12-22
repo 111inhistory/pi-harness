@@ -12,7 +12,7 @@
 
 import { activateToolNames, type ActivationSkip } from './activation.ts';
 import { planNoSchema } from './lazy-schemas.ts';
-import { independentDeclarations, previewCodemodeSelection } from './declaration-visibility.ts';
+import { independentDeclarations, previewCodemodeSelection, shadowedCodemodeTools } from './declaration-visibility.ts';
 import { extractUsedToolsFromWindow, extractWindowEntries } from './pruning.ts';
 import { createCapabilityScopeView } from './scope.ts';
 import {
@@ -101,13 +101,15 @@ export interface ToolBatchRejection {
   readonly targets: readonly string[];
   readonly members: readonly string[];
   /** Concise reason for `no_schema_unsupported`; no separate error channel. */
-  readonly reason?: 'codemode_unavailable' | 'mode_not_only' | 'tool_not_codemode_callable';
+  readonly reason?: 'codemode_unavailable' | 'tool_not_codemode_callable';
 }
 
 /** Optional per-operation selection inputs. */
 export interface ToolWriteOptions {
   /** Exact names or targets excluded from THIS selection only. */
   readonly exclude?: readonly string[];
+  /** Configured defaults for reporting the effect of a plain selection. */
+  readonly schemaRefs?: readonly string[];
 }
 
 /** Why a name or target could not be applied. */
@@ -713,24 +715,17 @@ function additionWrite(
     ? { version: TOOL_BASE_VERSION, load: resolution.loads.map((target) => target.target), add: resolution.selected, ...modeFields }
     : { version: TOOL_DYNAMIC_VERSION, load: resolution.loads.map((target) => target.target), activate: resolution.selected, ...modeFields });
   const nextBranch = postBranch(preBranch, resolution.changed.length > 0, recordType, payload);
+  const tools = host.getAllTools();
+  const scope = createCapabilityScopeView(host);
   if (noSchemaModes.length > 0) {
-    const pre = createToolAccessView(host, preBranch);
-    const scope = createCapabilityScopeView(host);
-    const active = new Set(host.getActiveTools());
-    const codemodeUsable = active.has('codemode') && pre.facts('codemode').requested && scope.allows('codemode');
+    const pre = createToolAccessView(host, preBranch, tools, scope);
+    const codemodeUsable = host.getActiveTools().includes('codemode') && pre.requested('codemode') && scope.allows('codemode');
     const plan = planNoSchema({
-      host: {
-        getActiveTools: () => host.getActiveTools?.() ?? [],
-        ...(host.getSettings === undefined ? {} : { getSettings: host.getSettings }),
-      },
-      branch: preBranch,
-      // Explicit per-tool modes need no configured default refs.
       refs: [],
       selection: {
         mode: (name) => resolution.modes.get(name) ?? pre.schemaMode(name),
       },
-      tools: host.getAllTools(),
-      codemodeUsable,
+      tools, codemodeUsable,
     });
     // Evaluate the whole proposed selection together. New members can also
     // shadow each other through a namespace alias before any of them is active.
@@ -738,15 +733,16 @@ function additionWrite(
     const unsupported = noSchemaModes.filter((name) => !plan.withheld.has(name) || projected?.has(name) === false);
     if (unsupported.length > 0) {
       const reason = !plan.active
-        ? (codemodeUsable ? 'mode_not_only' : 'codemode_unavailable')
+        ? 'codemode_unavailable'
         : 'tool_not_codemode_callable';
       return emptyResult(action, null, {
         selected: resolution.selected,
-        noSchema: resolution.selected,
+        noSchema: noSchemaModes,
+        schema: schemaModes,
         excluded: resolution.excluded,
         rejected: {
           code: 'no_schema_unsupported',
-          targets: ['--no-schema'],
+          targets,
           members: unsupported,
           reason,
         },
@@ -762,13 +758,23 @@ function additionWrite(
       skipped: resolution.changed.map((change) => ({ target: change.target, reason: 'record_error' as const })),
     });
   }
-  const post = createToolAccessView(host, nextBranch);
+  const post = createToolAccessView(host, nextBranch, tools, scope);
   let activation: { activated: readonly string[]; alreadyActive: readonly string[]; skipped: readonly ToolWriteSkip[] } =
     { activated: [], alreadyActive: [], skipped: [] };
   // The durable record already exists. An SDK effect failure is reported as
   // `effectError`; it must not escape and hide the recorded change.
+  let withheld: ReadonlySet<string> = new Set();
   const effectError = applyEffect(() => {
     activation = activateSelected(host, resolution.selected.filter((name) => post.requested(name)), post);
+    const active = new Set([...activation.activated, ...activation.alreadyActive]);
+    if (active.size === 0 || !post.requested('codemode') || !scope.allows('codemode')) return;
+    withheld = planNoSchema({
+      codemodeUsable: host.getActiveTools().includes('codemode'),
+      tools: tools.filter((tool) => active.has(tool.name)),
+      selection: { mode: post.schemaMode },
+      refs: options.schemaRefs ?? [],
+      shadowed: shadowedCodemodeTools(host),
+    }).withheld;
   });
   const skipped: ToolWriteSkip[] = [...activation.skipped];
   for (const name of resolution.selected) {
@@ -785,7 +791,7 @@ function additionWrite(
     selected: resolution.selected,
     noSchema: noSchemaModes,
     schema: schemaModes,
-    schemaWithheld: noSchemaModes.filter((name) => post.facts(name).schemaWithheld),
+    schemaWithheld: resolution.selected.filter((name) => withheld.has(name)),
     containers: resolution.containers,
     excluded: resolution.excluded,
     activated: activation.activated,

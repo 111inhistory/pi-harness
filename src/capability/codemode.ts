@@ -314,9 +314,8 @@ function buildCodemodeDescription(): string {
  * Remove the inlined declaration block of each no-schema tool from the Codemode
  * directory, keeping its heading and original description only.
  *
- * The directory is the one catalog a `only`-mode model reads, and a manually
- * activated tool may have no discovery memory. Keeping the name and description
- * there lets the model learn the tool without a second memory ledger. The
+ * A manually activated tool may have no discovery memory. Keeping the name
+ * and description here lets the model find it in either execution mode. The
  * parameter/output schema is omitted, and the guideline bullets are projected
  * once by the tool guidance path instead of being copied into the directory.
  *
@@ -515,15 +514,14 @@ export function installCapabilityCodemode(
 
   const computeWithheld = (
     branch: readonly unknown[] | null,
-    active: ReadonlySet<string>,
+    codemodeUsable: boolean,
     tools: readonly { readonly name: string; readonly exposure?: string | undefined; readonly namespace?: { readonly name: string; readonly aliases?: readonly string[] } | undefined }[],
     excluded: ReadonlySet<string>,
   ): ReadonlySet<string> => {
     const config = currentContext ? configFor(currentContext) : DEFAULT_HARNESS_CONFIG;
     const view = createToolAccessView(pi, branch, tools);
     const plan = planNoSchema({
-      host: { getActiveTools: () => [...active], getSettings: () => pi.getSettings?.() },
-      branch,
+      codemodeUsable,
       refs: config.capability.lazySchemas,
       selection: { mode: view.schemaMode },
       tools,
@@ -561,8 +559,8 @@ export function installCapabilityCodemode(
       // every incoming declaration, including script-only namespace owners.
       const snapshot = sessionCatalog(active, admits,
         currentContext === undefined ? undefined : pendingAllowedFor(currentContext), effectiveMode);
-      const lazy = computeWithheld(branch, active, catalog, snapshot.shadowedTools);
       const codemodeActive = active.has('codemode');
+      const lazy = computeWithheld(branch, codemodeActive && admits('codemode'), catalog, snapshot.shadowedTools);
       const hidden: string[] = [];
       const descriptions: Record<string, string> = {};
       for (const tool of loadout.declared) {
@@ -1019,11 +1017,12 @@ export function installCapabilityCodemode(
     const branch = branchOf();
     const allTools = pi.getAllTools();
     const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
-    const snapshot = sessionCatalog(active, permitsDeclarationFor(), pendingAllowedFor(ctx), mode, allTools);
+    const admits = permitsDeclarationFor();
+    const snapshot = sessionCatalog(active, admits, pendingAllowedFor(ctx), mode, allTools);
     // Guidance is assembled before Pi reapplies the loadout for this request.
     shadowed = snapshot.shadowedTools;
-    const lazy = computeWithheld(branch, active, allTools, shadowed);
-    const promptCatalog = promptCodemodeCatalog(snapshot);
+    const lazy = computeWithheld(branch, admits('codemode'), allTools, shadowed);
+    const promptCatalog = promptCodemodeCatalog(snapshot, lazy);
     const rendered = codemodeSection(promptCatalog.catalog, Number.MAX_SAFE_INTEGER, promptCatalog.inline);
     const section = rendered === undefined
       ? undefined
@@ -1038,16 +1037,16 @@ export function installCapabilityCodemode(
   return {
     shadowedTools: () => shadowed,
     previewLazyTools: (active, admits, pendingAllowed) => {
-      const snapshot = sessionCatalog(active, admits, pendingAllowed, 'only');
+      const mode = effectiveCodemodeMode(branchOf(), pi.getSettings?.()?.codemode?.mode);
+      const snapshot = sessionCatalog(active, admits, pendingAllowed, mode);
       return new Set(snapshot.visibleTools.map((tool) => tool.name));
     },
     declaredTools: () => {
       const active = pi.getActiveTools();
-      const activeSet = new Set(active);
-      const codemodeActive = activeSet.has('codemode');
+      const codemodeActive = active.includes('codemode');
       const branch = branchOf();
       const catalog = pi.getAllTools();
-      const lazy = computeWithheld(branch, activeSet, catalog, shadowed);
+      const lazy = computeWithheld(branch, codemodeActive && permitsDeclarationFor()('codemode'), catalog, shadowed);
       const mode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
       const ledger = mcpSurfaceLedger(pi);
       const byName = new Map(catalog.map((tool) => [tool.name, tool]));

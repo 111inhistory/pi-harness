@@ -119,14 +119,10 @@ export async function openInternalSession(
             blocked: (tool) => currentAccess.blocked(tool.name),
           });
           const admission = createToolAdmission(pi, currentBranch, catalog);
-          const perToolWithheld = new Set(catalog.tools
-            .filter((tool) => currentAccess.facts(tool.name).schemaWithheld)
-            .map((tool) => tool.name));
-          const withheld = new Set([
-            ...[...lazyNames].filter((name) => currentAccess.schemaMode(name) !== 'schema'),
-            ...perToolWithheld,
-          ]);
-          const callable = new Set(pi.getActiveTools().filter((name) => admission.admits(name) && !withheld.has(name)));
+          // Filter historical declarations with the whole parent mask, but
+          // publish instructions only for tools available in this request.
+          const callable = new Set(pi.getActiveTools().filter(admission.admits));
+          const withheld = new Set([...callable].filter(name => lazyNames.has(name)));
           const declared = new Set([...callable].filter((name) => !withheld.has(name)));
           const nativeRulesRendered = !event.systemPromptOptions.customPrompt;
           const guidance = [

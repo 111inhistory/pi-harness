@@ -184,6 +184,15 @@
       ]
     },
     {
+      "path": "invalid/tool-write-result-mode-not-only.json",
+      "kind": "frame",
+      "schema": "ToolWriteResult",
+      "valid": false,
+      "conformance": [
+        "payload"
+      ]
+    },
+    {
       "path": "valid/discovery-record.json",
       "kind": "frame",
       "schema": "HarnessRpcRecord",

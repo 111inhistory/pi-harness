@@ -378,7 +378,7 @@ test('help is read-only and covers collections, target modifiers and picker beha
   assert.match(text, /msg_write\[lazy\] subagent_list\[no-lazy\]/);
   assert.match(text, /-subagent_create/);
   assert.match(text, /base remove removes baseline membership/);
-  assert.match(text, /Codemode active and usable/);
+  assert.match(text, /\[lazy\].*active Codemode.*"on".*"only"/);
   assert.match(text, /hierarchical multi-select/);
   assert.equal(fixture.entries().length, before, 'help writes no records');
   assert.deepEqual(fixture.activeNames(), active, 'help changes no active tools');

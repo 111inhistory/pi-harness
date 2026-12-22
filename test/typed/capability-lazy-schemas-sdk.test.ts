@@ -17,9 +17,14 @@ import { CAPABILITY_STEP_TOOL_NAME } from '../../src/capability/contracts.ts';
 import type { CapabilityStepFeedback } from '../../src/capability/agent.ts';
 import { installCapabilityMcp } from '../../src/capability/native-discovery.ts';
 import { queryToolAccess } from '../../src/capability/tool-access-view.ts';
+import { appendCodemodeMode } from '../../src/capability/codemode-mode.ts';
 import { waitFor } from '../../test-support/async.ts';
 
-test('only mode + lazySchemas keeps matched group names but withholds only the schema from declarations and the Codemode directory', async () => {
+for (const mode of ['on', 'only'] as const) {
+  test(`${mode} mode keeps lazy tools discoverable without publishing their schemas`, () => runLazySession(mode));
+}
+
+async function runLazySession(mode: 'on' | 'only'): Promise<void> {
   const cwd = await mkdtemp(path.join(tmpdir(), 'pi-lazy-schemas-'));
   const oldAgentDir = process.env['PI_CODING_AGENT_DIR'];
   const agentDir = path.join(cwd, 'agent');
@@ -61,6 +66,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     let childStep = 0;
     let plainOnly = false;
     let directScript = false;
+    let directReport = false;
     let scriptCode = `
           const d = await describe('mcp__big__search');
           const raw = await describe('fixture-report');
@@ -80,6 +86,8 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
         internalToolNames.push(getCurrentTools(context.messages).map((entry) => entry.name));
         childStep++;
         if (childStep === 1) {
+          assert.doesNotMatch(JSON.stringify(getCurrentSystemMessage(context.messages)?.sections), /REPORT_GUIDELINE/,
+            'retrieval does not inherit guidelines for inactive tools');
           message = toolCall(CAPABILITY_STEP_TOOL_NAME, { queries: ['search'], refs: [] });
         } else if (childStep === 2) {
           const result = context.messages.findLast((entry) => entry.role === 'toolResult' && entry.toolName === CAPABILITY_STEP_TOOL_NAME);
@@ -95,7 +103,10 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
       } else {
         requests.push(structuredClone(context));
         rootStep++;
-        if (plainOnly) message = response([{ type: 'text', text: 'Done' }], 'stop');
+        if (directReport) {
+          directReport = false;
+          message = toolCall('fixture-report', { title: 'Direct' });
+        } else if (plainOnly) message = response([{ type: 'text', text: 'Done' }], 'stop');
         else if (directScript) { directScript = false; plainOnly = true; message = toolCall('codemode', { code: scriptCode }); }
         else if (rootStep % 3 === 1) message = toolCall('capability', {});
         else if (rootStep % 3 === 2) message = toolCall('codemode', { code: scriptCode });
@@ -141,7 +152,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     });
     const settingsManager = SettingsManager.inMemory({
       retry: { enabled: false }, compaction: { enabled: false }, cacheWarming: 'off',
-      codemode: { mode: 'only' }, defaultTools: ['+codemode'],
+      codemode: { mode }, defaultTools: ['+codemode'],
     });
     const controlled = {
       name: 'lazy-harness',
@@ -194,6 +205,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     const afterActivation = requests[1];
     assert.ok(afterActivation, 'the request after activation must be captured');
     const declared = getCurrentTools(afterActivation.messages as unknown as never);
+    assert.ok(!declared.some((entry) => entry.name === 'fixture-report'), 'the configured extension schema stays hidden');
     assert.ok(!declared.some((entry) => entry.name === 'mcp__big__search'),
       'the lazy member must not be independently declared');
     const codemode = declared.find((entry) => entry.name === 'codemode');
@@ -288,6 +300,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
         .map((message) => (message as { sections?: unknown }).sections ?? {}));
       return sections.split('REPORT_GUIDELINE').length - 1;
     });
+    assert.equal(guidanceCounts[0], 0, 'a configured tool must not publish its rules before activation');
     assert.ok(guidanceCounts.every((count) => count <= 1),
       'the withheld guideline is never duplicated in one request');
     assert.ok(guidanceCounts.includes(1), 'the withheld guideline is still projected once');
@@ -305,21 +318,53 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
       return directoryOf(request);
     };
 
+    const reportDeclared = () => getCurrentTools(requests.at(-1)!.messages as never)
+      .some((entry) => entry.name === 'fixture-report');
     await session.prompt('/capability activate fixture-report[no-lazy]');
-    assert.match(await inspectTurn('Inspect the explicit schema-backed report'),
-      /fixture_report\(args:/, 'no-lazy restores the inlined interface');
+    const restored = await inspectTurn('Inspect the explicit schema-backed report');
+    assert.equal(reportDeclared(), mode === 'on', 'no-lazy restores the mode-specific declaration');
+    if (mode === 'only') assert.match(restored, /fixture_report\(args:/);
+    else assert.doesNotMatch(restored, /fixture_report/);
 
     await session.prompt('/capability activate fixture-report[lazy]');
-    assert.doesNotMatch(await inspectTurn('Inspect the explicit schema-on-demand report'),
-      /fixture_report\(args:/, 'lazy withholds the interface again');
+    const directoryAfterLazy = await inspectTurn('Inspect the explicit schema-on-demand report');
+    assert.match(directoryAfterLazy, /Build a selected document report/);
+    assert.doesNotMatch(directoryAfterLazy, /fixture_report\(args:/);
+    assert.equal(reportDeclared(), false, 'lazy withholds the native declaration again');
+
+    // Simulate a client that already knows the interface. Hiding its schema
+    // must not change the execution boundary enforced on a real tool call.
+    for (const effective of [mode, mode === 'on' ? 'only' : 'on'] as const) {
+      if (effective !== mode) appendCodemodeMode(pi, effective);
+      const beforeCall: number = reports.length;
+      directReport = true;
+      await session.prompt('Call the report directly');
+      const direct: AgentSession['messages'][number] | undefined = session.messages.findLast(message => message.role === 'toolResult' && message.toolName === 'fixture-report');
+      assert.ok(direct?.role === 'toolResult');
+      assert.equal(direct.isError, effective === 'only');
+      assert.deepEqual(reports.slice(beforeCall), effective === 'only' ? [] : [{ title: 'Direct' }]);
+      assert.equal(reportDeclared(), false, 'a mode switch does not clear the lazy selection');
+      assert.match(directoryOf(requests.at(-1)!), /Build a selected document report/);
+    }
+    appendCodemodeMode(pi, null);
+
+    const active = pi.getActiveTools();
+    pi.setActiveTools(active.filter(name => name !== 'codemode'));
+    await inspectTurn('Inspect without Codemode');
+    assert.equal(reportDeclared(), true, 'an unavailable script entry restores the native declaration');
+    const beforeRejected = session.sessionManager.getLeafId();
+    await session.prompt('/capability activate fixture-report[lazy]');
+    assert.equal(session.sessionManager.getLeafId(), beforeRejected);
+    pi.setActiveTools(active);
+    await inspectTurn('Inspect after reactivating Codemode');
+    assert.equal(reportDeclared(), false, 'the saved lazy preference resumes with Codemode');
 
     await session.prompt('/capability activate fixture-report[lazy] fixture-report[no-lazy]');
     assert.doesNotMatch(await inspectTurn('Inspect after the rejected conflicting batch'),
       /fixture_report\(args:/, 'the rejected batch leaves the previous lazy mode in force');
 
-    // A manual lazy activation of a tool that was NEVER discovered must still
-    // show its name and description: the Codemode directory is the only catalog
-    // a only-mode model reads, and no discovery memory may be invented.
+    // A manually activated tool may have no discovery memory. Its name
+    // and description must remain visible in the directory in either mode.
     assert.ok(pi);
     pi.registerTool({
       name: 'fixture-late', label: 'Fixture late', description: 'Late undiscovered report.',
@@ -396,9 +441,7 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     assert.equal(lateListing().schemaWithheld, true);
     assert.equal(guidanceCount(), 1, 'lazy guidance returns with the script route');
 
-    // A dynamic member covered only by the local blacklist is denied. Base
-    // membership then overrides that same recorded ban (the ban stays stored),
-    // and removing base reasserts it immediately.
+    // A manual blacklist remains a hard fence even after a base addition.
     await session.prompt('/capability blacklist add fixture-report');
     scriptCode = `
           const out = await tools.mcp__big__search({ q: 'x', options: { mode: 'exact' } });
@@ -458,4 +501,4 @@ test('only mode + lazySchemas keeps matched group names but withholds only the s
     else process.env['PI_CODING_AGENT_DIR'] = oldAgentDir;
     await rm(cwd, { recursive: true, force: true });
   }
-});
+}

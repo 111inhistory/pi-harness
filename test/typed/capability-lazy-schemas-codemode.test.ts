@@ -178,20 +178,23 @@ test('the Codemode declaration itself can never be withheld', () => {
   assert.equal(declaredTools().has('codemode'), true);
 });
 
-test('lazySchemas is inert when Codemode is not in only mode', () => {
+test('on mode retains a lazy native tool in the directory and leaves its peer independently declared', () => {
   const { pi, applyLoadout, handlers } = registrationFixture('on');
   const { declaredTools } = installCapabilityCodemode(pi, () => () => true, () => () => true, () => lazyConfig(['mcp://docs']));
   const ctx = {} as ExtensionContext;
   for (const handler of handlers.get('session_start') ?? []) (handler as (event: unknown, ctx: ExtensionContext) => void)({}, ctx);
 
   const docs = tool('mcp__docs__search');
-  registerFixtureTools(pi, [docs], () => 'deferred', (name) => namespaceOf(name), () => []);
-  const changes = applyLoadout([docs]);
+  const peer = tool('mcp__other__run');
+  registerFixtureTools(pi, [docs, peer], () => 'direct', namespaceOf, () => []);
+  const changes = applyLoadout([docs, peer]);
   const section = runBeforeAgentStart(handlers, pi, ctx) ?? '';
 
-  assert.equal(changes?.hiddenDeclarations?.includes('mcp__docs__search') ?? false, false, 'on mode keeps the native declaration behaviour');
-  assert.match(section, /mcp__docs__search/);
-  assert.equal(declaredTools().has('mcp__docs__search'), true);
+  assert.deepEqual(changes?.hiddenDeclarations, ['mcp__docs__search']);
+  assert.match(section, /mcp__docs__search description/);
+  assert.doesNotMatch(section, /mcp__docs__search\(args:|mcp__other__run/);
+  assert.equal(declaredTools().has('mcp__docs__search'), false);
+  assert.equal(declaredTools().has('mcp__other__run'), true);
 });
 
 test('a withheld entry without an inline declaration never consumes the next entry', () => {

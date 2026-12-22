@@ -345,11 +345,11 @@ export function buildCodemodeCatalog(options: CodemodeCatalogOptions): CodemodeC
 /**
  * Project the shared catalog into the prompt-facing Codemode section.
  *
- * Direct native declarations stay out of the section while their declaration
- * is visible; in only mode they become codemode-only and join the section.
+ * A dual-entry tool needs a directory entry whenever its native declaration
+ * is absent, whether due to execution mode or a lazy schema.
  * Pending namespaces remain listed as connecting even before tools exist.
  */
-export function promptCodemodeCatalog(snapshot: CodemodeCatalogSnapshot): {
+export function promptCodemodeCatalog(snapshot: CodemodeCatalogSnapshot, withheld: ReadonlySet<string>): {
   readonly catalog: DiscoveryCatalog;
   readonly inline: ReadonlySet<string>;
   readonly guidelines: ReadonlyMap<string, readonly string[]>;
@@ -357,7 +357,7 @@ export function promptCodemodeCatalog(snapshot: CodemodeCatalogSnapshot): {
   const tools = snapshot.visibleTools.filter((tool) =>
     tool.surface.discovery === 'namespace'
     || tool.surface.discovery === 'search'
-    || (tool.surface.discovery === 'native' && !tool.surface.direct && tool.active));
+    || (tool.active && (!tool.surface.direct || withheld.has(tool.name))));
   const namespaceNames = new Set(tools.flatMap((tool) => tool.namespace === undefined ? [] : [tool.namespace.name]));
   const namespaces: DiscoveryNamespace[] = snapshot.discoveryCatalog.namespaces.filter(
     (namespace) => namespace.pending === true || namespaceNames.has(namespace.name),

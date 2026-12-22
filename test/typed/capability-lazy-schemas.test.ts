@@ -2,11 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  lazySchemasActive,
   matchesLazySchemaRef,
   parseLazySchemaRefs,
   planNoSchema,
-  type LazySchemaHost,
   type NoSchemaSelection,
   type NoSchemaTool,
 } from '../../src/capability/lazy-schemas.ts';
@@ -58,11 +56,6 @@ test('matchesLazySchemaRef matches MCP server, alias, tool prefix, namespace and
   assert.equal(matchesLazySchemaRef(parseLazySchemaRefs([]), 'mcp__docs__search', { name: 'mcp__docs' }), false);
 });
 
-const activeHost = (settings: unknown, tools: readonly string[] = ['codemode']): LazySchemaHost => ({
-  getActiveTools: () => [...tools],
-  getSettings: () => settings as ReturnType<NonNullable<LazySchemaHost['getSettings']>>,
-});
-
 const modeOf = (map: Readonly<Record<string, 'no-schema' | 'schema'>>): NoSchemaSelection => ({
   mode: (name) => map[name] ?? null,
 });
@@ -76,7 +69,7 @@ const catalog: readonly NoSchemaTool[] = [
 
 test('planNoSchema combines configured refs and the recorded selection, with a no-lazy override beating config', () => {
   const plan = planNoSchema({
-    host: activeHost({ codemode: { mode: 'only' } }),
+    codemodeUsable: true,
     refs: ['tool://plain_tool', 'namespace://docs'],
     selection: modeOf({ docs_search: 'schema', report_build: 'no-schema' }),
     tools: catalog,
@@ -90,7 +83,7 @@ test('planNoSchema combines configured refs and the recorded selection, with a n
 
 test('planNoSchema never withholds a model-only tool and reports its reason', () => {
   const plan = planNoSchema({
-    host: activeHost({ codemode: { mode: 'only' } }),
+    codemodeUsable: true,
     refs: [],
     selection: modeOf({ model_only_tool: 'no-schema' }),
     tools: catalog,
@@ -108,7 +101,7 @@ test('planNoSchema never withholds the Codemode entry itself', () => {
     { name: 'report_build' },
   ];
   const plan = planNoSchema({
-    host: activeHost({ codemode: { mode: 'only' } }),
+    codemodeUsable: true,
     refs: ['tool://codemode'],
     selection: modeOf({ codemode: 'no-schema', report_build: 'no-schema' }),
     tools,
@@ -118,55 +111,16 @@ test('planNoSchema never withholds the Codemode entry itself', () => {
   assert.equal(plan.withheld.has('report_build'), true);
 });
 
-test('planNoSchema stays inert and reports the reason when the projection gate is not met', () => {
-  for (const [settings, tools, reason] of [
-    [{ codemode: { mode: 'on' } }, ['codemode'], 'mode_not_only'],
-    [{ codemode: { mode: 'on' } }, ['read'], 'codemode_unavailable'],
-    [{ codemode: { mode: 'only' } }, ['read'], 'codemode_unavailable'],
-  ] as const) {
-    const plan = planNoSchema({
-      host: activeHost(settings, tools),
-      refs: ['tool://plain_tool'],
-      selection: modeOf({ report_build: 'no-schema' }),
-      tools: catalog,
-    });
-    assert.equal(plan.active, false, reason);
-    assert.equal(plan.withheld.size, 0, 'no schema is withheld while the projection is inert');
-    assert.deepEqual([...plan.requested].sort(), ['plain_tool', 'report_build']);
-    assert.equal(plan.inactive.get('plain_tool'), reason);
-    assert.equal(plan.inactive.get('report_build'), reason);
-  }
-});
-
-test('planNoSchema accepts a narrowed unusable Codemode call path as unavailable', () => {
+test('an unavailable Codemode keeps both preferences but withholds neither schema', () => {
   const plan = planNoSchema({
-    host: activeHost({ codemode: { mode: 'only' } }),
-    refs: ['tool://plain_tool'],
-    selection: modeOf({}),
-    tools: catalog,
     codemodeUsable: false,
+    refs: ['tool://plain_tool'],
+    selection: modeOf({ report_build: 'no-schema' }),
+    tools: catalog,
   });
   assert.equal(plan.active, false);
   assert.equal(plan.withheld.size, 0);
+  assert.deepEqual([...plan.requested].sort(), ['plain_tool', 'report_build']);
   assert.equal(plan.inactive.get('plain_tool'), 'codemode_unavailable');
-});
-
-test('lazySchemasActive requires an active Codemode in only mode', () => {
-  const host = (tools: string[], settings: unknown): LazySchemaHost => ({
-    getActiveTools: () => tools,
-    getSettings: () => settings as ReturnType<NonNullable<LazySchemaHost['getSettings']>>,
-  });
-
-  assert.equal(lazySchemasActive(host(['codemode'], { codemode: { mode: 'only' } })), true);
-  assert.equal(lazySchemasActive(host(['codemode'], { codemode: { mode: 'on' } })), false);
-  assert.equal(lazySchemasActive(host(['codemode'], {})), false);
-  assert.equal(lazySchemasActive(host(['codemode'], undefined)), false);
-  assert.equal(lazySchemasActive(host(['read', 'bash'], { codemode: { mode: 'only' } })), false,
-    'lazy projection needs Codemode itself to be active');
-  assert.equal(lazySchemasActive({
-    getActiveTools: () => ['codemode'],
-    getSettings: () => {
-      throw new Error('no settings');
-    },
-  }), false);
+  assert.equal(plan.inactive.get('report_build'), 'codemode_unavailable');
 });

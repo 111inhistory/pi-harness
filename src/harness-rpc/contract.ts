@@ -149,7 +149,6 @@ export const ToolBatchRejectionSchema = Type.Object({
   members: stringArray(description('Currently registered members considered for the refused selection.')),
   reason: Type.Optional(Type.Union([
     Type.Literal('codemode_unavailable'),
-    Type.Literal('mode_not_only'),
     Type.Literal('tool_not_codemode_callable'),
   ], { description: 'Concise reason for a no_schema_unsupported refusal; no separate error channel.' })),
 }, { additionalProperties: false, description: 'Whole-batch refusal; null means the write was considered normally. Nothing is written or applied when this is set.' });
@@ -191,7 +190,7 @@ export const ToolWriteResultSchema = Type.Object({
   selected: stringArray(description('Concrete positive members resolved by this batch, including snapshot-expanded container members.')),
   noSchema: stringArray(description('Selected names whose latest explicit modifier requests schema on demand (lazy).')),
   schema: stringArray(description('Selected names whose latest explicit modifier requests schema-backed (no-lazy).')),
-  schemaWithheld: stringArray(description('Selected names whose schema is actually withheld now by the live only-mode projection.')),
+  schemaWithheld: stringArray(description('Selected names whose schema is actually withheld now by the live lazy-schema projection.')),
   containers: Type.Array(ToolWriteContainerSchema, description('Containers loaded or selected by this batch; never represented as fake tools.')),
   excluded: stringArray(description('Exact -name exclusions applied to this selection only; they are neither blacklist writes nor membership removals.')),
   rejected: nullable(ToolBatchRejectionSchema),
@@ -236,7 +235,7 @@ const toolStatusFields = {
   blacklistSources: Type.Array(ToolBlacklistSourceSchema, description('Every source contributing to the blacklist for this tool.')),
   schemaMode: Type.Union([Type.Literal('no-schema'), Type.Literal('schema'), Type.Null()], description('Latest explicit branch schema override; null means none.')),
   configLazy: Type.Boolean(description('Configured lazy default explicitly matches this tool or group; independent of the branch override and actual projection.')),
-  schemaWithheld: Type.Boolean(description('The schema is actually withheld now by the live only-mode projection.')),
+  schemaWithheld: Type.Boolean(description('The schema is actually withheld now by the live lazy-schema projection.')),
 };
 
 export const ToolStatusSchema = Type.Object(toolStatusFields);

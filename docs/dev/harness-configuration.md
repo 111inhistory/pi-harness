@@ -216,11 +216,13 @@ implementation = [{ type = "injectHint", text = "Check the public contract befor
 
 `capability.lazySchemas` 默认为空数组，列出需要延迟暴露 schema 的 MCP 服务器、Namespace 或单个工具。每项使用 `mcp://<server>`、`namespace://<name>` 或 `tool://<exact-name>` 引用（成员引用 `mcp://<server>/<tool>` 归并到其 server；精确选择单个工具使用 `tool://`）；未知 scheme 被忽略，后一层配置整体替换前一层，不做合并。
 
-配置是默认策略。`/capability activate` 与 `base add` 中的目标后缀 `[lazy]`／`[no-lazy]` 为选中成员记录显式覆盖，后者也可覆盖配置命中；不带后缀的操作不改写已有策略。容器可组合使用 `[ns,lazy]` 或 `[ns,no-lazy]`，其中 `ns` 要求同批显式成员。成员自身的显式后缀优先于容器给出的策略。选择器分别展示配置命中、显式覆盖和实际 schema 投影状态；配置声明不等于当前模式下已生效。
+配置是默认策略。`/capability activate` 与 `base add` 中的目标后缀 `[lazy]`／`[no-lazy]` 为选中成员记录显式覆盖，后者也可覆盖配置命中；不带后缀的操作不改写已有策略。容器可组合使用 `[ns,lazy]` 或 `[ns,no-lazy]`，其中 `ns` 要求同批显式成员。成员自身的显式后缀优先于容器给出的策略。选择器分别展示配置命中、显式覆盖和实际 schema 投影状态；配置命中不代表当前已隐藏 schema。
 
 显式选择 `[lazy]` 前会检查该工具能否进入 Codemode 目录。若同名模块或更高优先级的 namespace 已占用入口，整批选择在写入前被拒绝。配置命中或已记录的偏好遇到后续冲突时，原本可直接调用的工具保留独立声明，`schemaWithheld` 为 `false`。冲突解除后，原有偏好重新生效。
 
-该配置仅在 Codemode 已启用且生效模式为 `only` 时生效；Codemode 未启用或为 `on` 模式时配置保留但不生效，沿用原生声明方式。生效模式可以来自 Pi 设置，也可由模型 Preset 通过分支记录覆盖（见下节）。命中组的成员仍以名称出现在发现结果与 `describe(namespace)` 中，但参数与返回值 schema 不进入原生工具声明，也不内联进 `sections.codemode` 目录；模型通过 `api(...)` 或 `describe(name)` 读取完整接口后经 Codemode 执行。命中组中 model-only 工具不能经 Codemode 调用，配置命中时应显式报告而不能隐藏其声明。命中组的内部继承检索同样不重发这些 schema。`lazySchemas` 只改变 schema 投影，不改变启用集合或黑名单授权；未生效的配置本身不是拒绝理由。
+Codemode 已激活且可用时，`on` 和 `only` 均支持延迟 schema。配置命中不会激活工具，也不会提前发布未启用工具的专属指引。两种模式下，已激活且延迟 schema 的工具都保留在 Codemode 目录中，显示名称与描述，参数与返回值 schema 不进入原生工具声明或目录。模型通过 `api(...)` 或 `describe(name)` 读取完整接口。Capability 内部检索也不重发这些 schema。配置命中 `model-only` 工具时保留原生声明并在发现结果中提示。
+
+延迟 schema 不改变启用集合、黑名单或调用权限。例如，`on` 下对一个普通工具设置 `[lazy]`，知道接口的调用方仍可直接调用它；切换到 `only` 后，进入目录的普通工具只能通过脚本调用。切换模式不改写偏好。Codemode 不可用时，配置与已记录的偏好暂不生效，新提交的显式 `[lazy]` 选择会整批拒绝。
 
 `describe(name)` 接受工具原名或 Codemode 调用标识，返回参数类型、工具指引与返回值类型（`api(...)` 同步支持查询与按名称检索）；没有输出 schema 的工具声明为 `Promise<string>`，与脚本实际收到的文本一致。MCP 工具保留其原生结果对象类型，包括结构化输出。
 
