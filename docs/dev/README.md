@@ -37,6 +37,7 @@
   - [Agent 发现与通信提案](proposals/agent-discovery-communication-proposal.md)
   - [Agent Preset 与 Seed 暂缓提案](proposals/agent-presets-proposal.md)
   - [Capability 业务 API 提案](proposals/capability-api-proposal.md)
+  - [简化 Codemode 中的 MCP 工具名提案](proposals/codemode-mcp-naming-proposal.md)
   - [独立外部编排提案](proposals/session-orchestration-proposal.md)
   - [Subagent 失败通知与原因分类提案](proposals/subagent-failure-notification-proposal.md)
   - [尾部文本工具接口提案](proposals/text-tool-interfaces-fallback-proposal.md)
