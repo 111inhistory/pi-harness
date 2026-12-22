@@ -94,6 +94,8 @@ export interface ToolAccessView {
   readonly banOverridden: (name: string) => boolean;
   readonly requested: (name: string) => boolean;
   readonly schemaMode: (name: string) => 'no-schema' | 'schema' | null;
+  /** True only when module activation is the sole membership source (not base). */
+  readonly moduleDefault: (name: string) => boolean;
   readonly facts: (name: string) => ToolAccessFacts;
   readonly factsFor: (tool: ToolTargetRecord) => ToolAccessFacts;
   readonly baseTargets: readonly ToolCollectionTarget[];
@@ -317,6 +319,11 @@ export function createToolAccessView(
   const facts = (name: string): ToolAccessFacts => factsOf(name, byName.get(name));
   const factsFor = (tool: ToolTargetRecord): ToolAccessFacts => factsOf(tool.name, tool);
 
+  const moduleDefault = (name: string): boolean => {
+    const sources = state.dynamic.get(name);
+    return sources !== undefined && sources.size === 1 && sources.has('activation')
+      && !facts(name).base;
+  };
   const nameTargets = <TSource extends string>(entries: Map<string, ReadonlySet<TSource>>): { target: ToolTarget; sources: readonly TSource[]; affectedTools: readonly string[] }[] =>
     [...entries].map(([name, sources]) => ({
       target: { target: name, kind: 'tool' as ToolTargetKind, name, id: `tool:${name}` },
@@ -407,6 +414,7 @@ export function createToolAccessView(
     banOverridden: (name) => facts(name).banOverridden,
     requested: (name) => facts(name).requested,
     schemaMode: (name) => facts(name).schemaMode,
+    moduleDefault,
     facts,
     factsFor,
     baseTargets: [...nameTargets(state.base), ...loadTargets(state.baseLoads, [])],
@@ -452,7 +460,7 @@ export function queryToolAccess(
   const plan = planNoSchema({
     codemodeUsable: codemodeAvailable, tools, shadowed,
     refs: options.schemaRefs ?? [],
-    selection: { mode: view.schemaMode },
+    selection: { mode: view.schemaMode, moduleDefault: view.moduleDefault },
   });
   const ledger = mcpSurfaceLedger(host);
   const eligible = (name: string): boolean => {

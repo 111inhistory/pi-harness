@@ -287,7 +287,7 @@ export default function capabilityExtension(
     const callable = new Set(active.filter(admission.admits));
     const plan = planNoSchema({
       refs: configFor(ctx).capability.lazySchemas,
-      selection: { mode: access.schemaMode },
+      selection: { mode: access.schemaMode, moduleDefault: access.moduleDefault },
       // A configuration match alone must not publish an inactive tool's rules.
       tools: catalog.tools.filter(tool => callable.has(tool.name)),
       shadowed: shadowedTools(),
@@ -495,7 +495,7 @@ export default function capabilityExtension(
     const baseline = sessionBaseNames(branch);
     if (configFor(ctx).capability.pruneOnCompaction || hasPresetBaseToolRemoval(branch, checkpointId, baseline)) {
       // Base membership is the session's availability choice and always
-      // survives a prune; only dynamic discovery memory is prunable.
+      // survives a prune. Automatic module selections share the discovery window.
       const protectedTools = new Set<string>(baseline);
       for (const entry of listBaseTools(pi, branch)) {
         for (const name of entry.affectedTools) protectedTools.add(name);
@@ -511,6 +511,14 @@ export default function capabilityExtension(
       for (const tool of allTools) {
         if (access.base(tool.name)) protectedTools.add(tool.name);
       }
+      // Manual dynamic membership is a deliberate availability choice and
+      // survives automatic pruning even when discovery history names it.
+      const automaticTools: string[] = [];
+      for (const { target, sources } of access.dynamicTargets) {
+        if (target.kind !== 'tool') continue;
+        if (sources.includes('branch')) protectedTools.add(target.name);
+        else if (sources.includes('activation')) automaticTools.push(target.name);
+      }
       // A blacklisted tool keeps its prohibition; pruning it back to
       // "rediscoverable" would contradict the blacklist notice.
       const excludedTools = allTools
@@ -522,7 +530,7 @@ export default function capabilityExtension(
         .filter((tool) => access.requested(tool.name))
         .map((tool) => tool.name));
       const pruning = recordCompactionPruning(pi, {
-        branch, checkpointId, protectedTools, excludedTools, availableTools,
+        branch, checkpointId, protectedTools, excludedTools, availableTools, automaticTools,
       });
       if (pruning?.removedTools.length) {
         const removed = new Set(pruning.removedTools);
@@ -1062,7 +1070,7 @@ function lazyGroupMemberNames(
   const plan = planNoSchema({
     codemodeUsable: view.requested('codemode') && scope.allows('codemode'),
     shadowed, refs: config.capability.lazySchemas,
-    selection: { mode: view.schemaMode }, tools,
+    selection: { mode: view.schemaMode, moduleDefault: view.moduleDefault }, tools,
   });
   return plan.withheld;
 }

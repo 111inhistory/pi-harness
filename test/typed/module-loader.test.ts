@@ -514,3 +514,204 @@ test('module descriptions are read lazily and cached after registration', async 
   await writeFile(filePath, '/** Third summary. */\nmodule.exports = {};');
   assert.equal(descriptor.description, 'Second summary.', 'description is cached per registration');
 });
+
+test('module requirements parse leading JSDoc with BOM, shebang, escaped components, and exact locations', async (t) => {
+  const root = await tempDir(t);
+  const entry = path.join(root, 'requires.js');
+  await writeFile(entry, [
+    '\uFEFF#!/usr/bin/env node',
+    '/**',
+    ' * Collect issues.',
+    ' * @requires tool://read',
+    ' * @requires mcp://github',
+    ' * @requires mcp://git%68ub/search%5Fissues',
+    ' * @requires mcp://github/raw%2Fname',
+    ' */',
+    'module.exports = {};',
+  ].join('\n'));
+  const single = path.join(root, 'single.js');
+  await writeFile(single, '/** @requires tool://read */\nmodule.exports = {};');
+  const late = path.join(root, 'late.js');
+  await writeFile(late, "const value = 1;\n/** @requires tool://read */\nmodule.exports = { value };\n");
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+
+  assert.deepEqual(registry.prepare('./requires.js').requirements, [
+    {
+      location: 'harness-module:./requires.js:4:4',
+      ref: 'tool://read',
+      kind: 'tool',
+      name: 'read',
+    },
+    {
+      location: 'harness-module:./requires.js:5:4',
+      ref: 'mcp://github',
+      kind: 'mcp',
+      server: 'github',
+    },
+    {
+      location: 'harness-module:./requires.js:6:4',
+      ref: 'mcp://git%68ub/search%5Fissues',
+      kind: 'mcp',
+      server: 'github',
+      member: 'search_issues',
+    },
+    {
+      location: 'harness-module:./requires.js:7:4',
+      ref: 'mcp://github/raw%2Fname',
+      kind: 'mcp',
+      server: 'github',
+      member: 'raw/name',
+    },
+  ]);
+  assert.deepEqual(registry.prepare('./single.js').requirements, [
+    { location: 'harness-module:./single.js:1:5', ref: 'tool://read', kind: 'tool', name: 'read' },
+  ]);
+  assert.deepEqual(registry.prepare('./late.js').requirements, []);
+  await writeFile(late, '#!/usr/bin/env node /** @requires tool://ignored */\rimportModule("./single.js");');
+  const withShebang = registry.prepare('./late.js');
+  assert.deepEqual(withShebang.requirements.map(({ ref }) => ref), ['tool://read'],
+    'a shebang cannot declare dependencies or hide imports on the next line');
+  assert.equal(extractModuleDescription(entry), 'Collect issues.');
+});
+
+test('module requirements reject malformed, unknown, and unsafe declarations during preparation', async (t) => {
+  const root = await tempDir(t);
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+  const cases: readonly (readonly [string, string, RegExp])[] = [
+    ['unknown-scheme.js', 'namespace://subagent', /unknown scheme/],
+    ['missing-scheme.js', 'read', /must use tool:\/\/ or mcp:\/\//],
+    ['empty-target.js', '', /needs one target/],
+    ['multiple-targets.js', 'tool://read mcp://github', /exactly one target per line/],
+    ['invalid-encoding.js', 'tool://%ZZ', /invalid percent encoding/],
+    ['raw-control.js', 'tool://a\u0007b', /contains control characters/],
+    ['encoded-control.js', 'tool://a%00b', /contains control characters/],
+    ['tool-whitespace.js', 'tool://a%20b', /tool name contains whitespace/],
+    ['tool-brackets.js', 'tool://read[lazy]', /tool name contains selection brackets/],
+    ['tool-leading-dash.js', 'tool://-read', /tool name starts with '-'/],
+    ['tool-wildcard.js', 'tool://read*', /tool name contains a wildcard prefix/],
+    ['tool-scheme-prefix.js', 'tool://mcp%3A%2F%2Fgithub', /tool name contains a scheme prefix/],
+    ['tool-encoded-slash.js', 'tool://a%2Fb', /tool name contains '\/'/],
+    ['tool-literal-slash.js', 'tool://a/b', /tool name contains '\/'/],
+    ['mcp-empty-server.js', 'mcp://', /empty MCP server/],
+    ['mcp-empty-member.js', 'mcp://github/', /empty MCP member/],
+    ['mcp-extra-slash.js', 'mcp://github/a/b', /extra path separators/],
+    ['mcp-server-slash.js', 'mcp://git%2Fhub', /MCP server contains '\/'/],
+    ['mcp-member-control.js', 'mcp://github/a%0Ab', /MCP member contains control characters/],
+    ['mcp-member-bracket.js', 'mcp://github/a[b]', /MCP member contains selection brackets/],
+    ['mcp-member-dash.js', 'mcp://github/-x', /MCP member starts with '-'/],
+  ];
+  for (const [name, value, message] of cases) {
+    await writeFile(path.join(root, name), `/**\n * @requires ${value}\n */\nmodule.exports = {};\n`);
+    assertLoadError(() => registry.prepare(`./${name}`), {
+      code: 'module_source_invalid',
+      moduleId: `./${name}`,
+      message,
+      root,
+    });
+  }
+  const bomInvalid = path.join(root, 'bom-invalid.js');
+  await writeFile(bomInvalid, '\uFEFF#!/usr/bin/env node\r\n/**\r\n * @requires nope\r\n */\r\nmodule.exports = {};\r\n');
+  assertLoadError(() => registry.prepare('./bom-invalid.js'), {
+    code: 'module_source_invalid',
+    moduleId: './bom-invalid.js',
+    message: /Module \.\/bom-invalid\.js:3:4 @requires must use tool:\/\/ or mcp:\/\//,
+    root,
+  });
+});
+
+test('module plan requirements deduplicate by decoded identity in graph order and keep the first site', async (t) => {
+  const root = await tempDir(t);
+  await writeFile(path.join(root, 'dep.js'), [
+    '/**',
+    ' * @requires mcp://github',
+    ' * @requires mcp://github/raw%2Fname',
+    ' * @requires tool://write',
+    ' */',
+    'module.exports = {};',
+  ].join('\n'));
+  await writeFile(path.join(root, 'main.js'), [
+    '/**',
+    ' * Entry.',
+    ' * @requires tool://read',
+    ' * @requires mcp://github',
+    ' * @requires tool://%72ead',
+    ' */',
+    "importModule('./dep.js');",
+    "importModule('./dep.js');",
+    'module.exports = {};',
+  ].join('\n'));
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+  assert.deepEqual(registry.prepare('./main.js').requirements, [
+    { location: 'harness-module:./main.js:3:4', ref: 'tool://read', kind: 'tool', name: 'read' },
+    { location: 'harness-module:./main.js:4:4', ref: 'mcp://github', kind: 'mcp', server: 'github' },
+    { location: 'harness-module:./dep.js:3:4', ref: 'mcp://github/raw%2Fname', kind: 'mcp', server: 'github', member: 'raw/name' },
+    { location: 'harness-module:./dep.js:4:4', ref: 'tool://write', kind: 'tool', name: 'write' },
+  ]);
+});
+
+test('module plan bounds distinct requirements to 256 across the graph', async (t) => {
+  const root = await tempDir(t);
+  const registry = new ModuleRegistry({ workspaceRoot: root, cwd: root });
+  const lines = (prefix: string, count: number): string[] =>
+    Array.from({ length: count }, (_, index) => ` * @requires tool://${prefix}${index}`);
+  await writeFile(path.join(root, 'ok.js'), `/**\n${lines('t', 256).join('\n')}\n */\nmodule.exports = {};\n`);
+  assert.equal(registry.prepare('./ok.js').requirements.length, 256);
+
+  await writeFile(path.join(root, 'duplicate.js'), [
+    '/**',
+    ...lines('d', 256),
+    ' * @requires tool://d0',
+    ' */',
+    'module.exports = {};',
+  ].join('\n'));
+  assert.equal(registry.prepare('./duplicate.js').requirements.length, 256);
+
+  await writeFile(path.join(root, 'overflow.js'), `/**\n${lines('o', 257).join('\n')}\n */\nmodule.exports = {};\n`);
+  assertLoadError(() => registry.prepare('./overflow.js'), {
+    code: 'module_source_invalid',
+    message: /256 requirements/,
+    root,
+  });
+
+  await writeFile(path.join(root, 'base.js'), `/**\n${lines('base-', 200).join('\n')}\n */\nmodule.exports = {};\n`);
+  await writeFile(path.join(root, 'combined.js'), [
+    '/**',
+    ...lines('combined-', 57),
+    ' */',
+    "importModule('./base.js');",
+    'module.exports = {};',
+  ].join('\n'));
+  assertLoadError(() => registry.prepare('./combined.js'), {
+    code: 'module_source_invalid',
+    message: /256 requirements/,
+    root,
+  });
+});
+
+test('module discovery and descriptions do not parse @requires; preparation reports them', async (t) => {
+  const root = await tempDir(t);
+  const packageDir = path.join(root, 'package');
+  await mkdir(packageDir);
+  await writeFile(path.join(packageDir, 'doc.js'), [
+    '/**',
+    ' * Summarize docs.',
+    ' * @requires tool://read',
+    ' * @requires bogus',
+    ' */',
+    'module.exports = {};',
+  ].join('\n'));
+  await writeFile(path.join(packageDir, 'only.js'), '/**\n * @requires tool://read\n */\nmodule.exports = {};\n');
+  assert.equal(extractModuleDescription(path.join(packageDir, 'doc.js')), 'Summarize docs.');
+  assert.equal(extractModuleDescription(path.join(packageDir, 'only.js')), undefined);
+  const registry = new ModuleRegistry({ packageDir });
+  const discovered = registry.registerDirectory(packageDir, 'package');
+  assert.deepEqual(discovered.map((module) => module.id), ['doc', 'only']);
+  assert.equal(discovered[0]?.description, 'Summarize docs.');
+  assertLoadError(() => registry.prepare('doc'), {
+    code: 'module_source_invalid',
+    moduleId: 'doc',
+    message: /Module doc:4:4 @requires must use tool:\/\/ or mcp:\/\//,
+    root,
+  });
+  assert.deepEqual(registry.prepare('only').requirements.map((requirement) => requirement.ref), ['tool://read']);
+});

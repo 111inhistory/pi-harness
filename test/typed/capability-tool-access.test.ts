@@ -605,6 +605,15 @@ test('a query accepts a bare host without an active-set reader', () => {
   assert.ok(result.entries.some((entry) => entry.name === 'read'));
 });
 
+test('recorded prune decisions remain authoritative when replaying mixed membership', () => {
+  const f = fixture(['read', 'codemode']);
+  ensureToolBase(f.api, f.api, f.branch());
+  f.branch().push(discoveryEntry(['docker_ps']));
+  activateToolTargets(f.api, f.api, f.branch(), ['docker_ps']);
+  f.branch().push(pruneEntry(['docker_ps']));
+  assert.equal(createToolAccessView(f.api, f.branch()).dynamic('docker_ps'), false);
+});
+
 test('a later explicit activation reintroduces a pruned member', () => {
   const f = fixture(['read']);
   ensureToolBase(f.api, f.api, f.branch());
@@ -821,6 +830,166 @@ test('modifier grammar: plain targets never mutate policy, container defaults an
   assert.deepEqual(loadOnly.noSchema, ['docker_ps']);
   assert.deepEqual(loadOnly.schema, ['docker_run']);
   assert.equal(loadOnly.containers.find((entry) => entry.target === 'namespace://docker')?.explicit, true);
+});
+
+test('module source defaults to lazy only for pure module membership and keeps schemaMode null', () => {
+  const f = fixture(['read', 'codemode']);
+  ensureToolBase(f.api, f.api, f.branch());
+  const count = f.branch().length;
+  const activated = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps'], { source: 'module' });
+  assert.equal(activated.rejected, null);
+  assert.deepEqual(activated.noSchema, []);
+  assert.deepEqual(activated.schema, []);
+  assert.deepEqual(activated.schemaWithheld, ['docker_ps']);
+  assert.equal(f.branch().length, count + 1);
+  const record = f.branch().at(-1) as { customType?: string; data?: Record<string, unknown> };
+  assert.equal(record.customType, TOOL_DYNAMIC_RECORD);
+  assert.equal(record.data?.['source'], 'module');
+  assert.equal(record.data?.['noSchema'], undefined);
+  assert.equal(record.data?.['schema'], undefined);
+  const view = createToolAccessView(f.api, f.branch());
+  assert.equal(view.dynamic('docker_ps'), true);
+  assert.equal(view.schemaMode('docker_ps'), null);
+  assert.equal(view.moduleDefault('docker_ps'), true);
+  const listing = () => queryToolAccess(f.api, f.branch(), f.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_ps')!;
+  assert.equal(listing().schemaMode, null);
+  assert.equal(listing().configLazy, false);
+  assert.equal(listing().schemaWithheld, true);
+
+  // Manual and base membership never acquire the module default.
+  const manual = activateToolTargets(f.api, f.api, f.branch(), ['docker_run']);
+  assert.deepEqual(manual.schemaWithheld, []);
+  const baseModule = activateToolTargets(f.api, f.api, f.branch(), ['read'], { source: 'module' });
+  assert.deepEqual(baseModule.schemaWithheld, []);
+  const mixed = createToolAccessView(f.api, f.branch());
+  assert.equal(mixed.moduleDefault('docker_run'), false);
+  assert.equal(mixed.moduleDefault('read'), false);
+  assert.equal(mixed.schemaMode('docker_run'), null);
+  assert.equal(mixed.schemaMode('read'), null);
+
+  // Discovery membership also breaks the pure-module provenance.
+  const discovered = fixture(['read', 'codemode']);
+  ensureToolBase(discovered.api, discovered.api, discovered.branch());
+  discovered.branch().push(discoveryEntry(['docker_ps']));
+  const required = activateToolTargets(discovered.api, discovered.api, discovered.branch(), ['docker_ps'], { source: 'module' });
+  assert.deepEqual(required.schemaWithheld, []);
+  const discoveredView = createToolAccessView(discovered.api, discovered.branch());
+  assert.equal(discoveredView.dynamic('docker_ps'), true);
+  assert.equal(discoveredView.moduleDefault('docker_ps'), false);
+  const discoveredListing = queryToolAccess(discovered.api, discovered.branch(), discovered.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_ps')!;
+  assert.equal(discoveredListing.schemaMode, null);
+  assert.equal(discoveredListing.schemaWithheld, false);
+});
+
+test('manual activation after module persists branch provenance even without modifiers', () => {
+  const f = fixture(['read', 'codemode']);
+  ensureToolBase(f.api, f.api, f.branch());
+  activateToolTargets(f.api, f.api, f.branch(), ['docker_ps'], { source: 'module' });
+  const before = f.branch().length;
+  const promoted = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps']);
+  assert.equal(promoted.rejected, null);
+  assert.deepEqual(promoted.alreadySet, []);
+  assert.deepEqual(promoted.alreadyActive, ['docker_ps']);
+  assert.equal(f.branch().length, before + 1);
+  const record = f.branch().at(-1) as { customType?: string; data?: Record<string, unknown> };
+  assert.equal(record.customType, TOOL_DYNAMIC_RECORD);
+  assert.equal(record.data?.['source'], undefined);
+  assert.deepEqual(record.data?.['activate'], ['docker_ps']);
+  assert.equal(record.data?.['noSchema'], undefined);
+  assert.equal(record.data?.['schema'], undefined);
+  assert.deepEqual(promoted.schemaWithheld, []);
+
+  const view = createToolAccessView(f.api, f.branch());
+  assert.equal(view.moduleDefault('docker_ps'), false);
+  assert.equal(view.schemaMode('docker_ps'), null);
+  assert.deepEqual(view.dynamicTargets.find((entry) => entry.target.target === 'docker_ps')?.sources, ['activation', 'branch']);
+  const listing = queryToolAccess(f.api, f.branch(), f.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_ps')!;
+  assert.equal(listing.schemaMode, null);
+  assert.equal(listing.configLazy, false);
+  assert.equal(listing.schemaWithheld, false);
+
+  // Once branch provenance exists, another plain manual activation is a no-op.
+  const after = f.branch().length;
+  const repeated = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps']);
+  assert.deepEqual(repeated.alreadySet, ['docker_ps']);
+  assert.equal(f.branch().length, after);
+
+  // A modified promotion records its explicit preference alongside branch membership.
+  const restricted = activateToolTargets(f.api, f.api, f.branch(), ['docker_ps[no-lazy]']);
+  assert.deepEqual(restricted.schema, ['docker_ps']);
+  assert.deepEqual(restricted.schemaWithheld, []);
+  const restrictedView = createToolAccessView(f.api, f.branch());
+  assert.equal(restrictedView.moduleDefault('docker_ps'), false);
+  assert.equal(restrictedView.schemaMode('docker_ps'), 'schema');
+  const restrictedRecord = f.branch().at(-1) as { data?: Record<string, unknown> };
+  assert.equal(restrictedRecord.data?.['source'], undefined);
+  assert.deepEqual(restrictedRecord.data?.['schema'], ['docker_ps']);
+  assert.equal(restrictedRecord.data?.['noSchema'], undefined);
+});
+
+test('module defaults preserve explicit schema preference and manual reactivation restores full schema', () => {
+  const preferred = fixture(['read', 'codemode']);
+  ensureToolBase(preferred.api, preferred.api, preferred.branch());
+  activateToolTargets(preferred.api, preferred.api, preferred.branch(), ['docker_ps[no-lazy]']);
+  deactivateToolTargets(preferred.api, preferred.api, preferred.branch(), ['docker_ps']);
+  const required = activateToolTargets(preferred.api, preferred.api, preferred.branch(), ['docker_ps'], { source: 'module' });
+  assert.deepEqual(required.schemaWithheld, []);
+  const preferredView = createToolAccessView(preferred.api, preferred.branch());
+  assert.equal(preferredView.moduleDefault('docker_ps'), true);
+  assert.equal(preferredView.schemaMode('docker_ps'), 'schema');
+  const preferredListing = queryToolAccess(preferred.api, preferred.branch(), preferred.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_ps')!;
+  assert.equal(preferredListing.schemaMode, 'schema');
+  assert.equal(preferredListing.schemaWithheld, false);
+
+  const revived = fixture(['read', 'codemode']);
+  ensureToolBase(revived.api, revived.api, revived.branch());
+  activateToolTargets(revived.api, revived.api, revived.branch(), ['docker_ps'], { source: 'module' });
+  assert.equal(queryToolAccess(revived.api, revived.branch(), revived.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_ps')?.schemaWithheld, true);
+  deactivateToolTargets(revived.api, revived.api, revived.branch(), ['docker_ps']);
+  assert.equal(createToolAccessView(revived.api, revived.branch()).dynamic('docker_ps'), false);
+  const reactivated = activateToolTargets(revived.api, revived.api, revived.branch(), ['docker_ps']);
+  assert.deepEqual(reactivated.schemaWithheld, []);
+  const revivedView = createToolAccessView(revived.api, revived.branch());
+  assert.equal(revivedView.moduleDefault('docker_ps'), false);
+  assert.equal(revivedView.schemaMode('docker_ps'), null);
+  assert.equal(queryToolAccess(revived.api, revived.branch(), revived.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_ps')?.schemaWithheld, false);
+
+  const pruned = fixture(['read', 'codemode']);
+  ensureToolBase(pruned.api, pruned.api, pruned.branch());
+  activateToolTargets(pruned.api, pruned.api, pruned.branch(), ['docker_run'], { source: 'module' });
+  pruned.branch().push(pruneEntry(['docker_run']));
+  assert.equal(createToolAccessView(pruned.api, pruned.branch()).dynamic('docker_run'), false);
+  const afterPrune = activateToolTargets(pruned.api, pruned.api, pruned.branch(), ['docker_run']);
+  assert.deepEqual(afterPrune.schemaWithheld, []);
+  const prunedView = createToolAccessView(pruned.api, pruned.branch());
+  assert.equal(prunedView.moduleDefault('docker_run'), false);
+  assert.equal(prunedView.schemaMode('docker_run'), null);
+  assert.equal(queryToolAccess(pruned.api, pruned.branch(), pruned.api.getActiveTools()).entries
+    .find((entry) => entry.name === 'docker_run')?.schemaWithheld, false);
+});
+
+test('deactivation captures the declaration state before removing module-default membership', () => {
+  const f = fixture(['read', 'codemode']);
+  ensureToolBase(f.api, f.api, f.branch());
+  setIndependentDeclarations(f.api as unknown as object, () => {
+    // Mimic declaredTools re-evaluating against the live branch: once the
+    // deactivate record lands, moduleDefault disappears and the tool would be
+    // seen as an inline native declaration if evaluated after the write.
+    const view = createToolAccessView(f.api, f.branch());
+    return view.moduleDefault('docker_ps') ? [] : ['docker_ps'];
+  });
+  activateToolTargets(f.api, f.api, f.branch(), ['docker_ps'], { source: 'module' });
+  assert.equal(createToolAccessView(f.api, f.branch()).moduleDefault('docker_ps'), true);
+  const removed = deactivateToolTargets(f.api, f.api, f.branch(), ['docker_ps']);
+  assert.deepEqual(removed.removedActive, ['docker_ps']);
+  assert.deepEqual(removed.pendingCompaction, []);
+  assert.equal(f.api.getActiveTools().includes('docker_ps'), false);
 });
 
 test('conflicting or malformed modifiers reject the whole batch before any write', () => {

@@ -141,6 +141,7 @@ export function parseBaseRecord(data: unknown): {
 }
 
 export function parseDynamicRecord(data: unknown): {
+  source: 'activation' | 'branch';
   load: readonly string[];
   activate: readonly string[];
   deactivate: readonly string[];
@@ -149,6 +150,7 @@ export function parseDynamicRecord(data: unknown): {
 } | null {
   if (!isRecord(data) || data['version'] !== TOOL_DYNAMIC_VERSION) return null;
   return {
+    source: data['source'] === 'module' ? 'activation' : 'branch',
     load: strings(data['load']), activate: strings(data['activate']), deactivate: strings(data['deactivate']),
     noSchema: strings(data['noSchema']), schema: strings(data['schema']),
   };
@@ -319,10 +321,10 @@ export function replay(host: { getAllTools(): readonly ToolTargetRecord[] }, bra
     if (customType === TOOL_DYNAMIC_RECORD) {
       const record = parseDynamicRecord(data);
       if (record === null) continue;
-      applyLoads(dynamicLoads, record.load, 'branch');
+      applyLoads(dynamicLoads, record.load, record.source);
       for (const name of record.activate) {
         dynamicActions.set(`tool:${name}`, 'activate');
-        addName(dynamic, name, 'branch');
+        addName(dynamic, name, record.source);
       }
       for (const name of record.noSchema) schemaModes.set(name, 'no-schema');
       for (const name of record.schema) schemaModes.set(name, 'schema');
@@ -359,7 +361,13 @@ export function replay(host: { getAllTools(): readonly ToolTargetRecord[] }, bra
       continue;
     }
     if (customType === CAPABILITY_PRUNE_RECORD) {
-      for (const name of prunedNames(data) ?? []) dynamic.delete(name);
+      for (const name of prunedNames(data) ?? []) {
+        // Pruning protects manual selections when choosing candidates.
+        // Replay the recorded removals as facts, even if policy changes later.
+        dynamic.delete(name);
+        // A later activation must write a fresh selection after a prune.
+        dynamicActions.delete(`tool:${name}`);
+      }
     }
   }
 

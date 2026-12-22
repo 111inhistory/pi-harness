@@ -3,7 +3,7 @@
  *
  * A user may withhold parameter and return schemas from the model while Codemode
  * is available. The model still sees member names and can read one
- * interface through Codemode's `api()` / `describe()`. Two inputs
+ * interface through Codemode's `api()` / `describe()`. Three inputs
  * request that projection:
  *
  * - configured `capability.lazySchemas` refs, a default policy: whole MCP
@@ -11,7 +11,9 @@
  * - an explicit target-local selection modifier (`tool_a[lazy]` /
  *   `tool_a[no-lazy]`, or a container default for its selected members) stored
  *   by the tool-access records, replayed by its owner and supplied here as a
- *   per-tool mode.
+ *   per-tool mode;
+ * - pure module activation provenance, which defaults an otherwise unmodified
+ *   tool to lazy without recording an explicit branch schema mode.
  *
  * This module owns the single projection calculation. It never caches, never
  * writes authority state, and never decides registration, membership or
@@ -135,6 +137,8 @@ export type ToolSchemaMode = 'no-schema' | 'schema';
  */
 export interface NoSchemaSelection {
   readonly mode: (name: string) => ToolSchemaMode | null;
+  /** True only when module activation is the tool's sole membership source. */
+  readonly moduleDefault?: ((name: string) => boolean) | undefined;
 }
 
 /** Why a requested no-schema tool is not withheld right now. */
@@ -143,7 +147,9 @@ export type NoSchemaInactiveReason = 'codemode_unavailable' | 'model_only' | 'sh
 /**
  * One operation's no-schema projection.
  *
- * Only the withheld set may be used to hide declarations.
+ * `requested` accounts for explicit preferences, configuration and module
+ * defaults. Only `withheld` may be used to hide declarations. `inactive`
+ * records why a requested tool still needs its schema.
  */
 export interface NoSchemaPlan {
   readonly active: boolean;
@@ -182,7 +188,8 @@ export function planNoSchema(input: NoSchemaPlanInput): NoSchemaPlan {
     const mode = input.selection.mode(tool.name);
     const matched = matchesLazySchemaRef(refs, tool.name, tool.namespace);
     if (matched) configured.add(tool.name);
-    if (mode === 'schema' || (mode === null && !matched)) continue;
+    const moduleDefault = mode === null && input.selection.moduleDefault?.(tool.name) === true;
+    if (mode === 'schema' || (mode === null && !matched && !moduleDefault)) continue;
     requested.add(tool.name);
     if (tool.name === 'codemode' || tool.exposure === 'model-only') {
       inactive.set(tool.name, 'model_only');

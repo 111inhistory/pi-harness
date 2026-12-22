@@ -43,8 +43,9 @@ import {
   resolveEffectiveToolSurface,
 } from './tool-surface.ts';
 import { clipText } from '../text-output.ts';
-import { ModuleRegistry, staticModuleSpecifiers, type ModuleDescriptor } from './module-loader.ts';
+import { ModuleRegistry, staticModuleSpecifiers, type ModuleDescriptor, type ModuleRequirement } from './module-loader.ts';
 import { injectModuleRuntime } from './module-runtime.ts';
+import { activateModuleDependencies, dependencyError, inactiveDependencyHint, planModuleDependencies } from './module-dependencies.ts';
 import {
   buildCodemodeCatalog,
   declaration,
@@ -415,8 +416,8 @@ async function waitForPendingEntries(
   callSignal: AbortSignal | undefined,
   execSignal: AbortSignal,
   deadline: number,
-): Promise<void> {
-  if (entries.length === 0) return;
+): Promise<readonly PromiseSettledResult<void>[] | undefined> {
+  if (entries.length === 0) return [];
   if (callSignal?.aborted || execSignal.aborted) {
     throw new DOMException('Codemode pending wait aborted.', 'AbortError');
   }
@@ -435,11 +436,11 @@ async function waitForPendingEntries(
     });
     const waitPromise = Promise.race([
       Promise.allSettled(entries.map((entry) => entry.ready)),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, waitMs);
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), waitMs);
       }),
     ]);
-    await Promise.race([waitPromise, abortPromise]);
+    return await Promise.race([waitPromise, abortPromise]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     if (onAbort !== undefined) {
@@ -523,7 +524,7 @@ export function installCapabilityCodemode(
     const plan = planNoSchema({
       codemodeUsable,
       refs: config.capability.lazySchemas,
-      selection: { mode: view.schemaMode },
+      selection: { mode: view.schemaMode, moduleDefault: view.moduleDefault },
       tools,
       shadowed: excluded,
     });
@@ -615,17 +616,7 @@ export function installCapabilityCodemode(
         const started = performance.now();
         const parsed = parseCodemodeSource(input.code);
         const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
-        const initialActive = new Set(pi.getActiveTools());
-        const initialRegistered = pi.getAllTools();
-        // Pi exposes inactive deferred members through ctx.tools even before
-        // their pending namespace settles. Freeze only the active tools here.
-        const initialCtxTools = ctx.tools.filter((tool) => initialActive.has(tool.name));
-        const initialAdmits = permitsFor(ctx);
-        const initialPendingAllowed = pendingAllowedFor(ctx);
-        const ledger = mcpSurfaceLedger(pi);
-        const branch = ctx.sessionManager.getBranch();
-        const codemodeMode = effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode);
-
+        const deadline = parsed.options.timeoutMs === undefined ? Infinity : started + parsed.options.timeoutMs;
         const needsWorkspaceCwd = moduleSpecifiers.some((specifier) => specifier.startsWith('.'));
         if (needsWorkspaceCwd && (typeof ctx.cwd !== 'string' || ctx.cwd.length === 0)) {
           throw new Error('Codemode workspace modules require a session cwd.');
@@ -635,24 +626,90 @@ export function installCapabilityCodemode(
         );
         const modules = moduleRegistry.list();
 
-        const initialPending = pi.getPendingNamespaces?.() ?? [];
-        const pendingCandidates = filterPendingNamespaces(initialPending, initialAdmits, initialPendingAllowed);
-        const pendingOutcomes = new Map<string, { readonly ok: true } | { readonly ok: false; readonly reason: string }>();
-        const initial = {
-          registered: initialRegistered,
-          tools: initialCtxTools,
-          active: initialActive,
-          admits: initialAdmits,
-          ledger,
-          codemodeMode,
-          modules,
-          pending: pendingCandidates,
+        const catalogInputs = () => {
+          const active = new Set(pi.getActiveTools());
+          const admits = permitsFor(ctx);
+          const branch = ctx.sessionManager.getBranch();
+          return {
+            registered: pi.getAllTools(), active, admits, branch, modules,
+            ledger: mcpSurfaceLedger(pi),
+            codemodeMode: effectiveCodemodeMode(branch, pi.getSettings?.()?.codemode?.mode),
+            pending: filterPendingNamespaces(pi.getPendingNamespaces?.() ?? [], admits, pendingAllowedFor(ctx)),
+          };
         };
+        // Pi exposes inactive deferred members through ctx.tools even before
+        // their pending namespace settles. Keep only active tools in the snapshot.
+        const scriptInputs = () => {
+          const inputs = catalogInputs();
+          return { ...inputs, tools: ctx.tools.filter((tool) => inputs.active.has(tool.name)) };
+        };
+        const dependencyContext = ({ registered, active, admits, branch, ledger, codemodeMode, pending }: ReturnType<typeof catalogInputs>) => ({
+          host: pi, registered, active, admits, branch,
+          preview(names: ReadonlySet<string>, waiting?: ReadonlyMap<PendingNamespace, ModuleRequirement>) {
+            // The ordinary pending catalog requires a previously loaded container.
+            // Preview first selections too, without publishing them to the sandbox.
+            const catalog = buildCodemodeCatalog({
+              registered, modules, ledger, codemodeMode,
+              pending: waiting?.size ? [...new Set([...pending, ...waiting.keys()])] : pending,
+              active: new Set([...active, ...names]), admits: (name) => names.has(name) || admits(name),
+            });
+            if (waiting?.size) {
+              const permitted = new Set(catalog.permittedPending);
+              for (const [entry, site] of waiting) {
+                if (!permitted.has(entry)) throw dependencyError(site, 'MCP namespace shadowed in Codemode');
+              }
+            }
+            return new Set(catalog.visibleTools.map((tool) => tool.name));
+          },
+        });
+
+        let initial = scriptInputs();
         let snapshot = buildCodemodeCatalog(initial);
+        // Named imports must win their claims before their source can request tools.
         moduleRegistry.restrictNamedModules(snapshot.modules);
-        const script = moduleSpecifiers.length === 0
-          ? parsed.code
-          : injectModuleRuntime(parsed.code, moduleRegistry.prepareMany(moduleSpecifiers));
+        const plan = moduleSpecifiers.length ? moduleRegistry.prepareMany(moduleSpecifiers) : undefined;
+        if (plan?.requirements.length) {
+          const checkCurrent = () => {
+            if (generation !== expectedGeneration || signal?.aborted || execController.signal.aborted) {
+              throw new DOMException('Codemode module preparation aborted.', 'AbortError');
+            }
+            if (performance.now() >= deadline) throw new Error('Codemode module preparation exceeded deadline.');
+          };
+          const workspace = plan.modules.some(({ descriptor }) => descriptor.kind === 'workspace');
+          const prepare = (inputs: ReturnType<typeof catalogInputs>, pending: readonly PendingNamespace[]) => {
+            checkCurrent();
+            const context = dependencyContext(inputs);
+            const selection = planModuleDependencies(context, plan.requirements, pending, !workspace || ctx.isProjectTrusted());
+            return { context, selection };
+          };
+          let batch = prepare(initial, pi.getPendingNamespaces?.() ?? []);
+          const waiting = [...batch.selection.waiting];
+          if (waiting.length) {
+            const results = await waitForPendingEntries(waiting.map(([entry]) => entry), signal, execController.signal, deadline);
+            checkCurrent();
+            if (!results) throw dependencyError(waiting[0]![1], 'MCP readiness timed out');
+            const failed = results.findIndex((result) => result.status === 'rejected');
+            if (failed >= 0) throw dependencyError(waiting[failed]![1], 'MCP connection failed');
+            // A reconnect can replace the attempt. Recheck the live registry,
+            // trust, scope and branch without carrying a stale selection forward.
+            const settled = new Set(waiting.map(([entry]) => entry));
+            const current = (pi.getPendingNamespaces?.() ?? []).filter((entry) => !settled.has(entry));
+            batch = prepare(catalogInputs(), current);
+            const replacement = batch.selection.waiting.values().next().value;
+            if (replacement) throw dependencyError(replacement, 'MCP connection changed during preparation');
+          }
+          checkCurrent();
+          activateModuleDependencies(batch.context, batch.selection, configFor(ctx).capability.lazySchemas);
+          initial = scriptInputs();
+          snapshot = buildCodemodeCatalog(initial);
+          const callable = new Set(snapshot.visibleTools.map(({ name }) => name));
+          for (const [name, site] of batch.selection.selected) {
+            if (!callable.has(name)) throw dependencyError(site, 'tool unavailable after activation; recorded selections are retained');
+          }
+        }
+        const { active: initialActive, registered: initialRegistered, tools: initialCtxTools } = initial;
+        const script = plan ? injectModuleRuntime(parsed.code, plan) : parsed.code;
+        const pendingOutcomes = new Map<string, { readonly ok: true } | { readonly ok: false; readonly reason: string }>();
         const permittedPending = snapshot.permittedPending;
         const permittedPendingNames = permittedPending.map((p) => p.namespace.name);
         for (const entry of permittedPending) {
@@ -699,8 +756,6 @@ export function installCapabilityCodemode(
           if (!next) return;
           usage = combineModelUsage(usage, next);
         };
-        const deadline = parsed.options.timeoutMs === undefined ? Infinity : started + parsed.options.timeoutMs;
-
         const runNestedToolCall = async (
           row: (typeof calls)[number],
           tool: AgentTool,
@@ -943,6 +998,13 @@ export function installCapabilityCodemode(
           if (!result.ok) {
             const { kind, message, stack } = result.error;
             output.push(`Script error: ${message}`);
+            if (plan && kind === 'script' && stack?.includes('harness-module:') && generation === expectedGeneration && !execController.signal.aborted) {
+              const lookup = /^tools\.([\w$.]+) does not exist\./.exec(message)?.[1];
+              if (lookup) {
+                const hint = inactiveDependencyHint(dependencyContext(catalogInputs()), lookup.replaceAll('.', '__'));
+                if (hint) output.push(hint);
+              }
+            }
             // Pi prefixes guest stacks with the error name and message. Only
             // expose guest frames, never host sandbox diagnostics.
             if (kind === 'script' && stack) {

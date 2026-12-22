@@ -317,6 +317,7 @@ interface ResolutionContext {
   readonly preBranch: readonly unknown[];
   readonly state: AccessState;
   readonly action: 'add' | 'activate';
+  readonly source?: 'module' | undefined;
 }
 
 function resolveAddition(
@@ -493,7 +494,11 @@ function resolveAddition(
     members: containerMembers.get(target.id) ?? selectedNames.filter((name) => ownedBy(name) === target.id),
   }));
   const actions = context.action === 'add' ? state.baseActions : state.dynamicActions;
-  const alreadySet = selectedNames.filter((name) => actions.get(`tool:${name}`) === context.action);
+  // An automatic activation does not satisfy a manual request for membership.
+  const manual = context.action === 'activate' && context.source !== 'module';
+  const alreadySet = selectedNames.filter((name) => manual
+    ? state.dynamic.get(name)?.has('branch')
+    : actions.get(`tool:${name}`) === context.action);
   const existingLoads = context.action === 'add' ? state.baseLoads : state.dynamicLoads;
   const newLoads = [...loads.values()].filter((target) => !existingLoads.has(target.id));
   const modeAlready = [...modes].every(([name, mode]) => state.schemaModes.get(name) === mode);
@@ -625,11 +630,15 @@ function blacklistCoverage(view: ReturnType<typeof createToolAccessView>, names:
   return { still, sources: [...sources] };
 }
 
-function splitActiveRemoval(host: ToolAccessApplyHost, names: readonly string[], active: ReadonlySet<string>): {
+function splitActiveRemoval(
+  host: ToolAccessApplyHost,
+  names: readonly string[],
+  active: ReadonlySet<string>,
+  declared: ReadonlySet<string> | null,
+): {
   readonly now: readonly string[];
   readonly pending: readonly string[];
 } {
-  const declared = independentDeclarations(host);
   const tools = new Map(host.getAllTools().map((tool) => [tool.name, tool]));
   const now: string[] = [];
   const pending: string[] = [];
@@ -694,12 +703,14 @@ function additionWrite(
   targets: readonly string[],
   options: ToolWriteOptions,
   action: 'base-add' | 'activate',
+  source?: 'module',
 ): ToolWriteResult {
   const preBranch = [...(branch ?? [])];
   const state = replay(host, preBranch);
   const parsed = parseSelection(host, targets, options);
   const resolution = resolveAddition({
     host, preBranch, state, action: action === 'base-add' ? 'add' : 'activate',
+    source,
   }, parsed);
   if (resolution.rejected !== null) {
     return emptyResult(action, null, { rejected: resolution.rejected, excluded: resolution.excluded });
@@ -713,7 +724,7 @@ function additionWrite(
   };
   const payload = payloadOf(action === 'base-add'
     ? { version: TOOL_BASE_VERSION, load: resolution.loads.map((target) => target.target), add: resolution.selected, ...modeFields }
-    : { version: TOOL_DYNAMIC_VERSION, load: resolution.loads.map((target) => target.target), activate: resolution.selected, ...modeFields });
+    : { version: TOOL_DYNAMIC_VERSION, source, load: resolution.loads.map((target) => target.target), activate: resolution.selected, ...modeFields });
   const nextBranch = postBranch(preBranch, resolution.changed.length > 0, recordType, payload);
   const tools = host.getAllTools();
   const scope = createCapabilityScopeView(host);
@@ -724,6 +735,7 @@ function additionWrite(
       refs: [],
       selection: {
         mode: (name) => resolution.modes.get(name) ?? pre.schemaMode(name),
+        moduleDefault: pre.moduleDefault,
       },
       tools, codemodeUsable,
     });
@@ -771,7 +783,7 @@ function additionWrite(
     withheld = planNoSchema({
       codemodeUsable: host.getActiveTools().includes('codemode'),
       tools: tools.filter((tool) => active.has(tool.name)),
-      selection: { mode: post.schemaMode },
+      selection: { mode: post.schemaMode, moduleDefault: post.moduleDefault },
       refs: options.schemaRefs ?? [],
       shadowed: shadowedCodemodeTools(host),
     }).withheld;
@@ -831,6 +843,10 @@ function removalWrite(
   const payload = payloadOf(action === 'base-remove'
     ? { version: TOOL_BASE_VERSION, remove: resolution.selected }
     : { version: TOOL_DYNAMIC_VERSION, deactivate: resolution.selected });
+  // Capture the declaration state before the removal branch record, so a
+  // module-default lazy member is removed now rather than deferred as if its
+  // post-removal schema had already been declared.
+  const declared = independentDeclarations(host);
   const recordError = resolution.changed.length === 0 ? null : appendRecord(writer, recordType, payload);
   if (recordError !== null) {
     return emptyResult(action, recordError, {
@@ -843,7 +859,7 @@ function removalWrite(
   const post = createToolAccessView(host, durable ? postBranch(preBranch, true, recordType, payload) : preBranch);
   const active = new Set(host.getActiveTools());
   const dropping = resolution.selected.filter((name) => !post.requested(name) && active.has(name));
-  const split = splitActiveRemoval(host, dropping, active);
+  const split = splitActiveRemoval(host, dropping, active, declared);
   const effectError = applyEffect(() => applyActiveRemoval(host, split.now));
   const coverage = blacklistCoverage(post, resolution.selected);
   return emptyResult(action, null, {
@@ -869,8 +885,11 @@ export function removeBaseTools(host: ToolAccessApplyHost, writer: ToolAccessWri
   return removalWrite(host, writer, branch, targets, options, 'base-remove');
 }
 
-export function activateToolTargets(host: ToolAccessApplyHost, writer: ToolAccessWriter, branch: readonly unknown[] | null | undefined, targets: readonly string[], options: ToolWriteOptions = {}): ToolWriteResult {
-  return additionWrite(host, writer, branch, targets, options, 'activate');
+export function activateToolTargets(
+  host: ToolAccessApplyHost, writer: ToolAccessWriter, branch: readonly unknown[] | null | undefined,
+  targets: readonly string[], options: ToolWriteOptions & { readonly source?: 'module' } = {},
+): ToolWriteResult {
+  return additionWrite(host, writer, branch, targets, options, 'activate', options.source);
 }
 
 export function deactivateToolTargets(host: ToolAccessApplyHost, writer: ToolAccessWriter, branch: readonly unknown[] | null | undefined, targets: readonly string[], options: ToolWriteOptions = {}): ToolWriteResult {
@@ -910,6 +929,7 @@ function blacklistWrite(
   const changed = resolved.filter((item) => state.blacklistActions.get(item.target.id) !== expected);
   const alreadySet = resolved.filter((item) => state.blacklistActions.get(item.target.id) === expected).map((item) => item.target.target);
   const payload = payloadOf({ version: TOOL_BLACKLIST_VERSION, [expected]: changed.map((item) => item.target.target) });
+  const declared = action === 'blacklist-add' ? independentDeclarations(host) : null;
   const recordError = changed.length === 0 ? null : appendRecord(writer, TOOL_BLACKLIST_RECORD, payload);
   if (recordError !== null) {
     return emptyResult(action, recordError, {
@@ -924,7 +944,7 @@ function blacklistWrite(
   const changedTargets = changed.map((item) => ({ ...item.target, affectedTools: item.affectedTools }));
   if (action === 'blacklist-add') {
     const dropping = affected.filter((name) => !post.requested(name) && active.has(name));
-    const split = splitActiveRemoval(host, dropping, active);
+    const split = splitActiveRemoval(host, dropping, active, declared);
     const effectError = applyEffect(() => applyActiveRemoval(host, split.now));
     const used = usedToolNames(preBranch);
     const noticed = appendBlacklistNotice(writer, affected.filter((name) => active.has(name) && used.has(name) && post.blocked(name)));

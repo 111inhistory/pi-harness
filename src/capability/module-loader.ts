@@ -5,10 +5,13 @@ export const MODULE_LIMITS = {
   maxBytesPerModule: 256 * 1024,
   maxModulesPerPlan: 64,
   maxDependencyDepth: 16,
+  maxRequirementsPerPlan: 256,
 } as const;
 
 const MAX_DESCRIPTION_READ_BYTES = 4096;
 const MAX_DESCRIPTION_CHARS = 400;
+const REQUIRES = /^\s*(?:\*\s*)?@requires(?![A-Za-z0-9_-])/;
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/;
 
 export type ModuleSourceKind = 'package' | 'agent' | 'workspace';
 
@@ -19,6 +22,11 @@ export interface ModuleDescriptor {
   readonly origin: ModuleOrigin;
   readonly description?: string | undefined;
 }
+
+export type ModuleRequirement = { readonly location: string; readonly ref: string } & (
+  | { readonly kind: 'tool'; readonly name: string }
+  | { readonly kind: 'mcp'; readonly server: string; readonly member?: string }
+);
 
 interface ModuleOrigin {
   readonly root: string;
@@ -52,6 +60,8 @@ export interface ModulePlan {
   readonly modules: readonly PreparedModule[];
   /** The original top-level specifiers mapped to their canonical module IDs. */
   readonly entries: readonly PreparedImport[];
+  /** Deduplicated `@requires` declarations in graph discovery order. */
+  readonly requirements: readonly ModuleRequirement[];
 }
 
 export class ModuleLoadError extends Error {
@@ -109,6 +119,82 @@ function sourcePosition(source: string, offset: number): { readonly line: number
   return { line, column: Math.max(1, limit - lineStart + 1) };
 }
 
+function leadingJsDoc(source: string) {
+  const start = /^\uFEFF?(?:#!.*[\r\n\u2028\u2029])?\s*\/\*\*/.exec(source)?.[0].length;
+  if (start === undefined) return undefined;
+  const end = source.indexOf('*/', start - 1);
+  if (end < start) return undefined;
+  return { ...sourcePosition(source, start), lines: source.slice(start, end).split(/\r\n|[\n\r\u2028\u2029]/) };
+}
+
+function invalidComponent(value: string, label: string, allowSlash: boolean): string | undefined {
+  if (!value) return `has an empty ${label}`;
+  if (CONTROL_CHARACTERS.test(value)) return `${label} contains control characters`;
+  if (/\s/.test(value)) return `${label} contains whitespace`;
+  if (value.includes('[') || value.includes(']')) return `${label} contains selection brackets`;
+  if (value.startsWith('-')) return `${label} starts with '-'`;
+  if (value.includes('*')) return `${label} contains a wildcard prefix`;
+  if (value.includes('://')) return `${label} contains a scheme prefix`;
+  if (!allowSlash && value.includes('/')) return `${label} contains '/'`;
+  return undefined;
+}
+
+/** Prefer the stable identity only when it round-trips through the header grammar. */
+export function moduleRequirementRef(name: string, server?: string, member?: string): string {
+  if (server && member && !invalidComponent(server, 'MCP server', false) && !invalidComponent(member, 'MCP member', true)) {
+    return `mcp://${encodeURIComponent(server)}/${encodeURIComponent(member)}`;
+  }
+  return `tool://${encodeURIComponent(name)}`;
+}
+
+function parseRequirement(moduleId: string, line: number, column: number, ref: string): ModuleRequirement {
+  const location = `harness-module:${moduleId}:${line}:${column}`;
+  const fail = (reason: string): never => {
+    throw new ModuleLoadError('module_source_invalid', `Module ${moduleId}:${line}:${column} @requires ${reason}.`, { moduleId });
+  };
+  if (!ref) return fail('needs one target');
+  if (CONTROL_CHARACTERS.test(ref)) return fail('contains control characters');
+  if (/\s/.test(ref)) return fail('must declare exactly one target per line');
+  const scheme = /^(tool|mcp):\/\//i.exec(ref);
+  if (!scheme) return fail(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(ref) ? 'uses an unknown scheme' : 'must use tool:// or mcp://');
+
+  const decode = (raw: string, label: string, allowSlash = false): string => {
+    let value: string;
+    try { value = decodeURIComponent(raw); }
+    catch { return fail('has invalid percent encoding'); }
+    const reason = invalidComponent(value, label, allowSlash);
+    if (reason) fail(reason);
+    return value;
+  };
+
+  const rest = ref.slice(scheme[0].length);
+  if (scheme[1]!.toLowerCase() === 'tool') return { location, ref, kind: 'tool', name: decode(rest, 'tool name') };
+  // Split before decoding: a slash in an original MCP member is written as %2F.
+  const [rawServer, rawMember, extra] = rest.split('/', 3);
+  if (extra !== undefined) return fail('has extra path separators in the MCP member');
+  const server = decode(rawServer!, 'MCP server');
+  return rawMember === undefined ? { location, ref, kind: 'mcp', server }
+    : { location, ref, kind: 'mcp', server, member: decode(rawMember, 'MCP member', true) };
+}
+
+function collectRequirements(source: string, moduleId: string, requirements: Map<string, ModuleRequirement>): void {
+  const header = leadingJsDoc(source);
+  if (!header) return;
+  for (const [index, line] of header.lines.entries()) {
+    const tag = REQUIRES.exec(line)?.[0];
+    if (!tag) continue;
+    const column = (index === 0 ? header.column : 1) + tag.indexOf('@');
+    const req = parseRequirement(moduleId, header.line + index, column, line.slice(tag.length).trim());
+    const key = req.kind === 'tool' ? `tool\0${req.name}` : `mcp\0${req.server}\0${req.member ?? ''}`;
+    if (requirements.has(key)) continue;
+    if (requirements.size >= MODULE_LIMITS.maxRequirementsPerPlan) {
+      throw new ModuleLoadError('module_source_invalid',
+        `Module plan exceeds ${MODULE_LIMITS.maxRequirementsPerPlan} requirements: ${moduleId}.`, { moduleId });
+    }
+    requirements.set(key, req);
+  }
+}
+
 function readModuleHead(filePath: string): string | undefined {
   let fd: number | undefined;
   try {
@@ -132,18 +218,10 @@ function readModuleHead(filePath: string): string | undefined {
 export function extractModuleDescription(filePath: string): string | undefined {
   const head = readModuleHead(filePath);
   if (head === undefined) return undefined;
-  let text = head.replace(/^\uFEFF/, '');
-  if (text.startsWith('#!')) {
-    const newline = text.indexOf('\n');
-    text = newline < 0 ? '' : text.slice(newline + 1);
-  }
-  text = text.trimStart();
-  if (!text.startsWith('/**') || text.startsWith('/**/')) return undefined;
-  const end = text.indexOf('*/', 3);
-  if (end < 0) return undefined;
-  const cleaned = text
-    .slice(3, end)
-    .split(/\r?\n/)
+  const header = leadingJsDoc(head);
+  if (!header) return undefined;
+  const cleaned = header.lines
+    .filter((line) => !REQUIRES.test(line))
     .map((line) => line.replace(/^\s*\* ?/, ''))
     .join('\n')
     .replace(/\u001b\[[0-9;]*[a-zA-Z]/g, '')
@@ -427,6 +505,7 @@ export class ModuleRegistry {
     type PreparedEntry = { readonly module: PreparedModule; readonly subtreeDepth: number };
     const prepared = new Map<ModuleDescriptor, PreparedEntry>();
     const visiting = new Set<ModuleDescriptor>();
+    const requirements = new Map<string, ModuleRequirement>();
     const assertDepth = (descriptor: ModuleDescriptor, depth: number): void => {
       if (depth > MODULE_LIMITS.maxDependencyDepth) {
         throw new ModuleLoadError('module_source_invalid', `Module ${descriptor.id}: dependency depth exceeds ${MODULE_LIMITS.maxDependencyDepth}.`, { moduleId: descriptor.id });
@@ -446,7 +525,10 @@ export class ModuleRegistry {
         throw new ModuleLoadError('module_source_invalid', `Module plan exceeds ${MODULE_LIMITS.maxModulesPerPlan} modules: ${descriptor.id}.`, { moduleId: descriptor.id });
       }
       visiting.add(descriptor);
-      const source = this.readSource(descriptor);
+      const original = this.readSource(descriptor);
+      collectRequirements(original, descriptor.id, requirements);
+      // A shebang is legal at file start, but not inside the sandbox factory.
+      const source = original.replace(/^\uFEFF?#!.*/, '');
       let subtreeDepth = 0;
       const imports = staticModuleSpecifiers(source, descriptor.id).map((specifier): PreparedImport => {
         const child = visit(this.resolve(specifier, descriptor), depth + 1);
@@ -462,7 +544,12 @@ export class ModuleRegistry {
       return entry;
     };
     const entries = specifiers.map((specifier): PreparedImport => ({ specifier, descriptor: visit(this.resolve(specifier), 0).module.descriptor }));
-    return { entry: prepared.get(entries[0]!.descriptor)!.module, modules: [...prepared.values()].map((entry) => entry.module), entries };
+    return {
+      entry: prepared.get(entries[0]!.descriptor)!.module,
+      modules: [...prepared.values()].map((entry) => entry.module),
+      entries,
+      requirements: [...requirements.values()],
+    };
   }
 
   private isTrustedAgentEntrySymlink(filePath: string, agentRoot: string): boolean {

@@ -95,11 +95,16 @@
         {
           "path": "docs/dev/harness-configuration.md",
           "heading": "### 模块加载限制"
+        },
+        {
+          "path": "docs/dev/harness-configuration.md",
+          "heading": "### 模块依赖自动激活"
         }
       ],
       "tests": [
         "test/typed/module-loader.test.ts",
-        "test/typed/module-runtime.test.ts"
+        "test/typed/module-runtime.test.ts",
+        "test/typed/codemode-module-dependencies-sdk.test.ts"
       ]
     },
     {
@@ -224,6 +229,7 @@
       "tests": [
         "test/typed/capability-compaction-prune.test.ts",
         "test/typed/capability-history-model.test.ts",
+        "test/typed/codemode-module-dependencies-sdk.test.ts",
         "test/typed/preset-sdk.test.ts"
       ]
     },

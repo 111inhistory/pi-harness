@@ -21,6 +21,7 @@
 
 import { discoveryRecords, prunedToolNames } from './discovery-record.ts';
 import { createToolAccessView } from './tool-access-view.ts';
+import { normalizeMcpNamespace } from './tool-surface.ts';
 import {
   createCapabilityScopeView,
   type CapabilityScopeView,
@@ -38,6 +39,17 @@ export function isNativeDiscoveryTool(name: string): boolean {
 /** Tools whose execution depends on an MCP selection recorded on the branch. */
 export function isMcpExecutionTool(name: string): boolean {
   return name.startsWith('mcp__') || name === 'read_mcp_resource';
+}
+
+/** A namespace may be eligible for a first selection without being loaded for execution. */
+export function pendingServerDenial(
+  server: string, blocked: (name: string) => boolean, scope: CapabilityScopeView,
+): 'blacklisted' | 'denied by session scope' | undefined {
+  const sanitized = `${normalizeMcpNamespace(server)}__`;
+  const raw = `mcp__${server}__`;
+  if (!scope.allows(`mcp://${server}`) || !scope.allows(sanitized) || !scope.allows(raw)) return 'denied by session scope';
+  if (blocked(sanitized) || blocked(raw)) return 'blacklisted';
+  return undefined;
 }
 
 /** The admission answers of one operation. */
@@ -167,10 +179,7 @@ export function createToolAdmission(
     const loaded = access.loadedContainers.find((container) =>
       container.kind === 'mcp' && container.target === `mcp://${server}` && !container.blocked);
     if (loaded === undefined) return false;
-    const sanitizedProbe = `mcp__${server.replace(/[^A-Za-z0-9_]/g, '_')}__`;
-    const rawProbe = `mcp__${server}__`;
-    if (blocked(sanitizedProbe) || blocked(rawProbe)) return false;
-    if (!scope.allows(`mcp://${server}`) || !scope.allows(sanitizedProbe) || !scope.allows(rawProbe)) return false;
+    if (pendingServerDenial(server, blocked, scope)) return false;
     if (loaded.members.length > 0 && !loaded.members.some((name) => !blocked(name) && scope.allows(name))) {
       return false;
     }

@@ -92,7 +92,7 @@ export async function openBtwConversation(
           const plan = planNoSchema({
             shadowed: shadowedCodemodeTools(pi),
             refs: harnessConfigFor(pi)(childCtx).capability.lazySchemas,
-            selection: { mode: parentAccess.schemaMode },
+            selection: { mode: parentAccess.schemaMode, moduleDefault: parentAccess.moduleDefault },
             tools: catalog.tools.filter(tool => visible.has(tool.name)),
             codemodeUsable: visible.has('codemode') && admission.admits('codemode'),
           });

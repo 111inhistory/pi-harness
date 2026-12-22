@@ -21,7 +21,7 @@ import { installNativeDiscoveryBoundary } from '../../src/capability/native-disc
 import { codemodeRenderers } from '../../src/capability/codemode-renderer.ts';
 import { capabilityHost } from './support/capability-host.ts';
 import { setCapabilityParent } from '../../src/capability/scope.ts';
-import { TOOL_BASE_RECORD, TOOL_BLACKLIST_RECORD } from '../../src/capability/tool-access.ts';
+import { TOOL_BASE_RECORD, TOOL_BLACKLIST_RECORD, TOOL_DYNAMIC_RECORD } from '../../src/capability/tool-access.ts';
 import {
   createMcpSurfaceLedger,
   publishMcpSurfaceLedger,
@@ -32,7 +32,7 @@ import { waitFor } from '../../test-support/async.ts';
 
 type EventHandler = (event: never, ctx: ExtensionContext) => unknown;
 
-function createHostHarness(options: { mode?: 'on' | 'only'; branch?: unknown[]; cwd?: string } = {}) {
+function createHostHarness(options: { mode?: 'on' | 'only'; branch?: unknown[]; cwd?: string; trusted?: boolean } = {}) {
   const definitions = new Map<string, ToolDefinition>();
   const handlers = new Map<string, EventHandler[]>();
   const entries: { type: string; customType: string; data?: unknown }[] = [...(options.branch ?? [])] as {
@@ -90,7 +90,7 @@ function createHostHarness(options: { mode?: 'on' | 'only'; branch?: unknown[]; 
       tools: registry as unknown as AgentTool[],
       sessionManager,
       modelRegistry: {},
-      isProjectTrusted: () => true,
+      isProjectTrusted: () => options.trusted ?? true,
       ui: { notify() {}, addAutocompleteProvider() {} },
       executeTool: async (name: string, args: unknown, execOpts?: { signal?: AbortSignal; parentToolCallId?: string }) => {
         const parentToolCallId = execOpts?.parentToolCallId ?? activeInvocationId;
@@ -900,6 +900,129 @@ test('pending settlement admits pre-registered members, freezes ordinary tools a
   assert.match(out.secretMessage, /Its tools: mcp__docs__search$/);
   assert.equal(secretCalls, 0);
   assert.equal(lateCalls, 0);
+});
+
+test('module preflight rejects unauthorized or shadowed dependencies without observing MCP readiness', async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-module-admission-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const namespace = { name: 'mcp__my_srv', aliases: ['my-srv'], description: 'Pending server' };
+  const cases = [
+    { trusted: false, reason: /trusted project/ },
+    { ban: 'mcp://my-srv', reason: /blacklisted/ },
+    { denied: 'mcp://my-srv', reason: /denied by session scope/ },
+    { shadow: true, reason: /shadowed/ },
+    { ban: 'mcp__my_srv__find', ref: 'tool://mcp__my_srv__find', reason: /blacklisted/ },
+    { ban: 'sibling', reason: /sibling.*blacklisted/ },
+  ];
+  for (const entry of cases) {
+    const host = createHostHarness({ cwd, trusted: entry.trusted ?? true });
+    if (entry.denied) setCapabilityParent(host.pi, createHostHarness().pi, [entry.denied]);
+    capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+    for (const name of ['sibling', 'my-srv']) {
+      host.pi.registerTool({
+        name, label: name, description: name,
+        parameters: { type: 'object', properties: {} },
+        execute: async () => ({ content: [], details: {} }),
+      } as unknown as ToolDefinition);
+    }
+    host.pi.setActiveTools(entry.shadow ? ['codemode', 'my-srv'] : ['codemode']);
+    await host.emit('session_start', {});
+    if (entry.ban) host.pi.appendEntry(TOOL_BLACKLIST_RECORD, { version: 1, add: [entry.ban] });
+    let observed = false;
+    const ready = Promise.resolve();
+    host.setPending([{ namespace, get ready() { observed = true; return ready; } }]);
+    await writeFile(path.join(cwd, 'job.js'),
+      `/**\n * @requires ${entry.ref ?? 'mcp://my-srv'}\n * @requires tool://sibling\n */`);
+    await assert.rejects(host.runCodemode('blocked', 'importModule("./job.js");'), entry.reason);
+    assert.equal(observed, false);
+    assert.ok(!host.entries.some(({ customType }) => customType === TOOL_DYNAMIC_RECORD));
+  }
+});
+
+test('module preparation waits for required MCP servers and admits only current eligible members', async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-module-ready-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(path.join(cwd, 'batch.js'), '/** @requires mcp://docs */\nmodule.exports = () => tools.mcp.docs.find({});');
+  const code = 'return importModule("./batch.js")();';
+  const host = createHostHarness({ cwd, mode: 'only' });
+  const parent = createHostHarness();
+  setCapabilityParent(host.pi, parent.pi, ['mcp__docs__denied']);
+  capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+  host.pi.setActiveTools(['codemode']);
+  await host.emit('session_start', {});
+  const namespace = { name: 'mcp__docs', aliases: ['docs'], description: 'Docs server' };
+  const records = () => host.entries.filter(({ customType }) => customType === TOOL_DYNAMIC_RECORD);
+  let ready!: () => void;
+  host.setPending([{ namespace, ready: new Promise<void>((resolve) => { ready = resolve; }) }]);
+  const controller = new AbortController();
+  const cancelled = host.runCodemode('cancel', code, controller.signal);
+  controller.abort();
+  await assert.rejects(cancelled, /aborted/);
+  await assert.rejects(host.runCodemode('deadline', '// @options: {"timeout_ms": 10}\n' + code), /deadline|timed out/);
+  const previous = host.runCodemode('old', code);
+  await host.emit('session_before_tree', {});
+  await assert.rejects(previous, /aborted/);
+  for (const member of ['find', 'denied', 'blocked']) {
+    host.pi.registerTool({
+      name: 'mcp__docs__' + member, label: member, description: member, namespace, exposure: 'deferred',
+      parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [{ type: 'text', text: 'FOUND' }], details: {} }),
+    } as unknown as ToolDefinition);
+  }
+  host.setPending([{ namespace, ready: Promise.resolve() }]);
+  const revoked = host.runCodemode('revoked', code);
+  host.setPending([]);
+  setCapabilityParent(host.pi, parent.pi, ['mcp://docs']);
+  await assert.rejects(revoked, /denied by session scope/);
+  assert.equal(records().length, 0);
+  setCapabilityParent(host.pi, parent.pi, ['mcp__docs__denied']);
+  host.setPending([{ namespace, ready: Promise.resolve() }]);
+  const reconnect = host.runCodemode('reconnect', code);
+  host.setPending([{ namespace, ready: Promise.resolve() }]);
+  await assert.rejects(reconnect, /connection changed/);
+  assert.equal(records().length, 0);
+  host.setPending([{ namespace, ready: Promise.reject(new Error('private transport detail')) }]);
+  await assert.rejects(host.runCodemode('failed', code), /batch\.js:1:5.*MCP connection failed\.$/);
+  let finish!: () => void;
+  host.setPending([{ namespace, ready: new Promise<void>((resolve) => { finish = resolve; }) }]);
+  const current = host.runCodemode('current', code);
+  assert.equal(records().length, 0, 'pre-registered members still wait for readiness');
+  host.pi.appendEntry(TOOL_BLACKLIST_RECORD, { version: 1, add: ['mcp__docs__blocked'] });
+  host.setPending([]);
+  ready();
+  finish();
+  const result = await current;
+  assert.match(scriptText(result), /Output:\nFOUND/);
+  assert.deepEqual(host.pi.getActiveTools(), ['codemode', 'mcp__docs__find']);
+  assert.equal(records().length, 1, 'no late activation from invalidated attempts');
+});
+
+test('module preflight rejects unavailable tools before writing and retains a selection after SDK refusal', async (t) => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-module-refusal-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const host = createHostHarness({ cwd });
+  capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+  for (const [name, exposure] of [['valid', 'direct'], ['native', 'model-only']] as const) {
+    host.pi.registerTool({
+      name, label: name, description: name, exposure, parameters: { type: 'object', properties: {} },
+      execute: async () => ({ content: [], details: {} }),
+    } as unknown as ToolDefinition);
+  }
+  host.pi.setActiveTools(['codemode']);
+  await host.emit('session_start', {});
+  const file = path.join(cwd, 'job.js');
+  const run = () => host.runCodemode('preflight', 'return importModule("./job.js");');
+  const records = () => host.entries.filter(({ customType }) => customType === TOOL_DYNAMIC_RECORD);
+  for (const [name, reason] of [['native', /not callable/], ['unknown', /not registered/]] as const) {
+    await writeFile(file, `/**\n * @requires tool://valid\n * @requires tool://${name}\n */`);
+    await assert.rejects(run(), reason);
+    assert.equal(records().length, 0);
+  }
+  await writeFile(file, '/** @requires tool://valid */\nthrow new Error("must not run");');
+  host.pi.setActiveTools = () => { throw new Error('private host detail'); };
+  await assert.rejects(run(), /SDK activation failed; recorded selections are retained\.$/);
+  assert.equal(records().length, 1);
+  assert.deepEqual(host.pi.getActiveTools(), ['codemode']);
 });
 
 test('Probe 6 & 8: workspace modules obey branch, blacklist, surface, subagent scope, and report error lines', async () => {

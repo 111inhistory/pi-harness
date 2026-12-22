@@ -46,6 +46,8 @@ type ToolState = Spec & {
   startupBaseline: boolean;
   base: boolean;
   dynamic: boolean;
+  /** A manual `/capability activate` branch membership exists. */
+  manual: boolean;
   blacklisted: boolean;
   declared: boolean;
   discovered: boolean;
@@ -324,11 +326,12 @@ function applyMembership(action: Action, tool: ToolState): void {
   }
   if (action === 'activate') {
     tool.dynamic = true;
+    tool.manual = true;
     if (requested(tool)) tool.declared = true;
     return;
   }
   if (action === 'base-remove') { tool.base = false; return; }
-  if (action === 'deactivate') { tool.dynamic = false; return; }
+  if (action === 'deactivate') { tool.dynamic = false; tool.manual = false; return; }
   if (action === 'blacklist-add') { tool.blacklisted = true; return; }
   if (action === 'blacklist-remove') {
     tool.blacklisted = false;
@@ -405,11 +408,12 @@ class Command implements AsyncCommand<State, World> {
       state.pruned = [];
       for (const [slot, current] of state.tools.entries()) {
         // Ordinary eviction is discovery-window based: only an unused member
-        // carried by discovery memory is pruned. An explicit `/capability
-        // activate` without discovery is not pruned, the captured startup
-        // baseline and current base membership are protected, and a blacklisted
-        // member keeps its prohibition instead of becoming rediscoverable.
-        const pruned = current.discovered && current.dynamic
+        // carried by discovery memory is pruned. A manual `/capability activate`
+        // branch membership protects even when discovery history names it, as do
+        // the captured startup baseline and current base membership; a
+        // blacklisted member keeps its prohibition instead of becoming
+        // rediscoverable.
+        const pruned = current.discovered && current.dynamic && !current.manual
           && !current.startupBaseline && !current.base && !current.blacklisted && !current.used;
         if (pruned) {
           current.dynamic = false;
@@ -780,7 +784,7 @@ export async function runCapabilityHistoryModel() {
   const runHistory = async (history: Iterable<AsyncCommand<State, World>>, restoreNative = false) => {
     const world = await fixture(restoreNative);
     const state: State = { tools: world.metadata.map((spec, slot) => ({ ...spec, startupBaseline: slot === 0,
-      base: slot === 0, dynamic: false, blacklisted: false, declared: slot === 0, discovered: false,
+      base: slot === 0, dynamic: false, manual: false, blacklisted: false, declared: slot === 0, discovered: false,
       discoveredDescription: null, used: false })), turn: 0, preset: null, pruned: [] };
     try {
       await new Command('request', 0, '', 0, restoreNative).run(state, world);
@@ -815,6 +819,14 @@ export async function runCapabilityHistoryModel() {
     new Command('base-remove', 1, '', 0, false),
     new Command('execute', 1, '', 0, false),
     new Command('compact', 0, '', 0, false),
+  ]);
+  // A manual selection protects an unused tool even with live discovery history.
+  await runHistory([
+    new Command('discover', 1, '', 0, false),
+    new Command('activate', 1, '', 0, false),
+    new Command('compact', 0, '', 0, false),
+    new Command('reopen', 0, '', 0, false),
+    new Command('execute', 1, '', 0, false),
   ]);
   // Explicit activation after a historical discovery prune restores dynamic
   // requested membership: the older prune record cannot override a later write,

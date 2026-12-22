@@ -1,9 +1,8 @@
 /**
  * Capability compaction pruning logic.
  *
- * Computes which Capability-discovered tools, MCP servers, and namespaces were
- * never used since the previous compaction and marks them for eviction at the
- * current compaction boundary.
+ * Compute which discovered or automatically activated tools were unused
+ * since the previous compaction, and which discovery groups become empty.
  *
  * Usage source of truth is the session branch history:
  * - Direct tool execution: `toolResult` messages (excluding detectable admission failures).
@@ -41,6 +40,8 @@ export interface PruneCalculationOptions {
    * that already happened at deactivation. Absent means no filter (unit callers).
    */
   readonly availableTools?: readonly string[] | ReadonlySet<string>;
+  /** Current automatic activations have no discovery hit of their own. */
+  readonly automaticTools?: readonly string[];
 }
 
 export interface PruneCalculationResult {
@@ -179,7 +180,7 @@ export function computePrunableCapabilities(options: PruneCalculationOptions): P
   }
 
   const groupMembers = new Map<string, Set<string>>();
-  const allDiscoveredTools = new Set<string>();
+  const allDiscoveredTools = new Set(options.automaticTools);
 
   for (const record of priorDiscoveries) {
     for (const category of ["tools", "mcp"] as const) {
