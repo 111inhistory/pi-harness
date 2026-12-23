@@ -104,7 +104,7 @@ export function installAsyncShellSurface(
         const environment: NodeJS.ProcessEnv = {
           PI_AGENT_ID: undefined, PI_AGENT_SOCKET: undefined,
           PI_ASYNC_SHELL_TOKEN: undefined, PI_ASYNC_SHELL_ROOT: undefined,
-          PI_ASYNC_SHELL_HOST_ERROR: undefined,
+          PI_ASYNC_SHELL_HOST_ERROR: undefined, PI_ASYNC_SHELL_TASK_ID: undefined,
         };
         let host: AsyncShellHost | undefined;
         try {

@@ -14,7 +14,7 @@ export async function runShellPolicy(
   if (signal?.aborted) return { decision: 'review', reason: 'The command policy check was cancelled.' };
   return new Promise(resolve => {
     const env = { ...process.env };
-    for (const key of ['PI_AGENT_ID', 'PI_AGENT_SOCKET', 'PI_ASYNC_SHELL_TOKEN', 'PI_ASYNC_SHELL_ROOT']) delete env[key];
+    for (const key of ['PI_AGENT_ID', 'PI_AGENT_SOCKET', 'PI_ASYNC_SHELL_TOKEN', 'PI_ASYNC_SHELL_ROOT', 'PI_ASYNC_SHELL_TASK_ID']) delete env[key];
     const child = spawn(program[0]!, program.slice(1), {
       cwd: action.cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
     });

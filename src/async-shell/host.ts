@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { sliceUtf8Head } from '../text-output.ts';
 import { AsyncShellError } from './errors.ts';
+import { ShellNotifications } from './notifications.ts';
 import { validateAsyncShellFrame, type ShellResult, type ShellStatus } from './protocol.ts';
 import { runJobCommand } from './job-command.ts';
 import type { NativeCancelStatus } from './cancel.ts';
@@ -50,6 +51,8 @@ export type JobInput = { readonly text: string; readonly enter: boolean } | { re
 interface Owner {
   readonly token: string;
   readonly tasks: Map<string, OwnedTask>;
+  // A synchronous Job may leave tasks before the Actor's tool batch ends.
+  readonly notifications: Map<string, ShellNotifications>;
   readonly launches: Map<string, {
     pty: boolean;
     metadata: Pick<BackgroundShellJob, 'shell' | 'cwd' | 'command' | 'commandTruncated'>;
@@ -74,6 +77,10 @@ export interface AsyncShellHostOptions {
    * ledger entry for that callback.
    */
   deliver(actorId: string, result: ShellResult): Promise<void | false>;
+  notifications?: {
+    state(actorId: string): 'idle' | 'busy' | 'closed';
+    queued(actorId: string, idle: boolean): void;
+  };
   wake(actorId: string): void;
   /**
    * Release one task's native backend and report the terminal state the release
@@ -129,6 +136,9 @@ export class AsyncShellHost {
 
   #finish(task: OwnedTask, result: Pick<ShellResult, 'status' | 'exitCode' | 'truncated'>): void {
     if (task.terminal !== undefined || result.status === 'running') return;
+    if (result.status !== 'completed' && result.status !== 'failed') {
+      this.#owners.get(task.job.agentId)?.notifications.delete(task.job.jobId);
+    }
     const terminal = { finishedAt: Date.now(), status: result.status, exitCode: result.exitCode, truncated: result.truncated };
     task.terminal = terminal;
     if (task.observed) this.#emit({ phase: 'finished', ...task.job, ...terminal });
@@ -164,7 +174,7 @@ export class AsyncShellHost {
     if (this.#closed || !this.#options.accepting()) throw new Error('The async shell host is retiring.');
     let owner = this.#owners.get(actorId);
     if (owner === undefined) {
-      owner = { token: randomBytes(24).toString('hex'), tasks: new Map(), launches: new Map(), retiring: false, release: null };
+      owner = { token: randomBytes(24).toString('hex'), tasks: new Map(), notifications: new Map(), launches: new Map(), retiring: false, release: null };
       this.#owners.set(actorId, owner);
     }
     if (owner.retiring) throw new Error('The previous async shell execution is still retiring.');
@@ -286,7 +296,7 @@ export class AsyncShellHost {
     const task = this.#requireTask(actorId, id);
     const assertWritable = (): void => {
       signal?.throwIfAborted();
-      if (this.#requireTask(actorId, id) !== task || !task.pty || task.status !== 'running' || task.stopping) {
+      if (this.#requireTask(actorId, id) !== task || !task.pty || task.status !== 'running' || task.terminal || task.stopping) {
         throw new AsyncShellError('execution_rejected', 'The Job is not accepting terminal input.');
       }
     };
@@ -316,6 +326,20 @@ export class AsyncShellHost {
       if (since === null || task.startedAt < since) since = task.startedAt;
     }
     return since === null ? null : { since, tasks };
+  }
+
+  /** Detach before SDK handoff, even when its outcome will be unknown. */
+  takeNotifications(actorId: string, id?: string): { id: string; content: string }[] {
+    const owner = this.#owners.get(actorId);
+    if (!owner || owner.retiring || this.#closed || !owner.notifications.size || !this.#options.accepting()) return [];
+    const batches = [];
+    for (const job of id === undefined ? owner.notifications.keys() : [id]) {
+      const queue = owner.notifications.get(job);
+      if (!queue) continue;
+      owner.notifications.delete(job);
+      batches.push({ id: job, content: queue.render(job) });
+    }
+    return batches;
   }
 
   async receive(actorId: string, input: unknown): Promise<void> {
@@ -361,6 +385,20 @@ export class AsyncShellHost {
       return;
     }
     const task = owner.tasks.get(frame.id);
+    if (frame.operation === 'notify') {
+      const port = this.#options.notifications;
+      if (!task || task.terminal || task.stopping || !port || !this.#options.accepting()) {
+        refuse('The Job is not accepting notifications.');
+      }
+      const state = port.state(actorId);
+      if (state === 'closed') refuse('The Agent no longer accepts notifications.');
+      if (frame.ifIdle && state !== 'idle') return;
+      const queue = owner.notifications.get(frame.id) ?? new ShellNotifications();
+      queue.add(frame, Date.now());
+      owner.notifications.set(frame.id, queue);
+      port.queued(actorId, state === 'idle');
+      return;
+    }
     if (task === undefined) {
       // A completion without a notification carries a result the caller already
       // received synchronously, so its owner entry may be released before the
@@ -370,9 +408,13 @@ export class AsyncShellHost {
       throw new Error(`Unknown async shell task ${frame.id}.`);
     }
     if (frame.notify && frame.result.status === 'cancelled' && task.stopping) {
+      owner.notifications.delete(frame.id);
       task.stopping.cancelled = frame.result;
       return;
     }
+    // Seal admission before delivery can wait on compaction. Keep the task
+    // owned until the result has been queued so a waiting child cannot exit.
+    this.#finish(task, frame.result);
     try {
       // Queue the result before releasing the wait: the runner must observe
       // either an outstanding task or its completion entry, with no gap.
@@ -385,7 +427,6 @@ export class AsyncShellHost {
     } finally {
       // An internal error ends the wait, but does not certify cleanup. The
       // existing owner release still holds and cancels that resource lease.
-      this.#finish(task, frame.result);
       if (frame.result.status === 'internal_error') task.status = 'internal_error';
       else owner.tasks.delete(frame.id);
       this.#options.wake(actorId);
@@ -398,6 +439,7 @@ export class AsyncShellHost {
     if (owner.release !== null) return owner.release;
     // Revoke first and keep the resource lease until cancellation finishes.
     owner.retiring = true;
+    owner.notifications.clear();
     owner.release = (async () => {
       const tasks = [...owner.tasks.values()];
       const settled = await Promise.allSettled(tasks.map(async task => {

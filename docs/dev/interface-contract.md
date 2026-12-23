@@ -585,7 +585,7 @@ Bash／PowerShell 工具接受 `background` 和 `pty`，长时间运行的命令
 - **`structuredContent`**：`bash`／`powershell` 保留原 SDK 的 `outputSchema` 字段，增加 `status` 与可选 `job_id`，`exit_code` 允许 `null`。非零退出在 `codemode` 中 resolve 而不抛错；`structuredContent` 不进入模型正文或持久化历史。
 - **TUI**：Shell 结果由结构化 `details` 渲染。工具调用头显示 `background`／`pty`；受管前台等待期推送仅用于展示的尾部预览；转后台、显式后台、`job_stop` 与 `async-shell-result` 卡片显示状态、`message`、`exitCode`、输出预览、截断提示与 `logPath`，不展示裸 JSON。折叠只影响显示，不改变已定稿的模型正文。
 
-注册和完成事件回到会话唯一的 Agent IPC 端点 `main.sock`，帧中携带发起调用的 `agentId` 与该执行租约的 `token`，由根路由到对应 Actor。Main 和子会话在每次 Shell 启动时获得各自的 `PI_AGENT_ID`、`PI_AGENT_SOCKET`（即 `main.sock`）、`PI_ASYNC_SHELL_TOKEN` 和私有任务根；事件不占用 Agent 消息发送者身份，也不产生消息工具授权。未完成异步 Shell 与直接子节点共同保留 Subagent 当前 Job；完成事件先入队，后释放等待。
+注册、运行中通知和完成事件回到会话唯一的 Agent IPC 端点 `main.sock`，帧中携带发起调用的 `agentId`、执行租约 `token` 和任务 `id`，由根路由到对应 Actor。受管命令可通过 [`pi-job notify`](async-shell.md#运行中通知) 发送模型和 TUI 可见的 `async-shell-notify` 消息，不产生消息工具授权或 `shell.jobs.subscribe` 事件。未完成异步 Shell 与直接子节点共同保留 Subagent 当前 Job；运行中通知可唤醒原 Job，完成事件先入队，后释放等待。
 
 ## 提示词与架构
 

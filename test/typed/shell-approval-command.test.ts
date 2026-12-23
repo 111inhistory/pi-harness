@@ -12,7 +12,7 @@ const action: ShellApprovalAction = {
 test('policy command receives exact JSON without interpreting command text or retaining callback authority', async () => {
   const source = `let input=''; process.stdin.on('data', c=>input+=c); process.stdin.on('end',()=>{
     const request=JSON.parse(input);
-    const authority=['PI_AGENT_ID','PI_AGENT_SOCKET','PI_ASYNC_SHELL_TOKEN','PI_ASYNC_SHELL_ROOT'];
+    const authority=['PI_AGENT_ID','PI_AGENT_SOCKET','PI_ASYNC_SHELL_TOKEN','PI_ASYNC_SHELL_TASK_ID','PI_ASYNC_SHELL_ROOT'];
     process.stdout.write(JSON.stringify({decision:authority.some(k=>process.env[k])?'deny':'allow',reason:request.command}));
   });`;
   const result = await runShellPolicy([process.execPath, '-e', source], action);

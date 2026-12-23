@@ -1020,6 +1020,9 @@ func RunnerMain(dir string) (exit int) {
 		child.Stdout = os.Stdout
 		child.Stderr = os.Stderr
 		child.Dir = task.Cwd
+		if CallbackFromEnv() != nil {
+			child.Env = append(child.Environ(), TaskIDEnv+"="+task.ID)
+		}
 		if command.Verbatim {
 			proc.ApplyVerbatim(child, command.File, command.Args)
 		}

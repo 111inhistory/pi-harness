@@ -205,6 +205,7 @@ async function fixture(t: test.TestContext, name: string, notify: boolean, compl
   const host = new AsyncShellHost({
     mainAddress: () => main,
     accepting: () => true,
+    notifications: { state: () => 'busy', queued: () => {} },
     deliver: async () => {},
     wake: () => {},
     cancel: nativeCancel ? cancelTask : async (directory, root) => {
@@ -339,9 +340,14 @@ test('a native cancelled stop result finishes the observation without a callback
   assert.deepEqual(f.events.map(event => event.phase), ['backgrounded']);
   assert.equal(f.host.observe(undefined, () => {}).jobs.length, 1);
 
+  const note = { kind: 'async-shell', agentId: 'Main', token: f.token, operation: 'notify', id: ID, message: 'working' };
+  await sendShellFrame(f.main, note);
   // host.stop invokes the stub `__host cancel <id>`, which only answers for the
   // active registered task directory and reports the native cancelled result.
-  const stopped = await f.host.stop('Main', ID, work);
+  const stopping = f.host.stop('Main', ID, work);
+  await assert.rejects(f.host.receive('Main', note), /not accepting notifications/);
+  const stopped = await stopping;
+  assert.deepEqual(f.host.takeNotifications('Main'), [], 'a confirmed cancellation discards the pending batch');
   assert.equal(stopped.id, ID);
   assert.equal(stopped.status, 'cancelled');
   assert.equal(stopped.exitCode, null);
@@ -406,10 +412,13 @@ test('a stop that confirms a natural terminal result releases the lease without 
   assert.equal((await started).status, 'running');
   assert.equal(f.host.hasPending('Main'), true);
   // The Job ends on its own before the stop reaches the native release.
+  await sendShellFrame(f.main, { kind: 'async-shell', agentId: 'Main', token: f.token,
+    operation: 'notify', id: ID, message: 'ready' });
   await fsp.writeFile(path.join(f.directory, 'natural-completed'), '');
 
   const stopped = await f.host.stop('Main', ID, work);
   assert.equal(stopped.status, 'completed', 'a Job that ended on its own reports that terminal status');
+  assert.deepEqual(f.host.takeNotifications('Main'), [{ id: ID, content: `Job ${ID} notifications:\n\nready` }]);
   assert.equal(stopped.exitCode, 0);
   assert.equal(f.host.hasPending('Main'), false, 'a confirmed terminal stop owns no wait');
   assert.deepEqual(f.events.map(event => event.phase === 'finished' ? event.status : event.phase), ['backgrounded', 'completed']);

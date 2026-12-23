@@ -318,7 +318,7 @@ function resultTexts(session: AgentSession): string[] {
 }
 
 function stripCallbackEnvironment(): { restore(): void } {
-  const keys = ["PI_AGENT_ID", "PI_AGENT_SOCKET", "PI_ASYNC_SHELL_TOKEN", "PI_ASYNC_SHELL_ROOT", "PI_CODING_AGENT_DIR"];
+  const keys = ["PI_AGENT_ID", "PI_AGENT_SOCKET", "PI_ASYNC_SHELL_TOKEN", "PI_ASYNC_SHELL_TASK_ID", "PI_ASYNC_SHELL_ROOT", "PI_CODING_AGENT_DIR"];
   const previous = new Map(keys.map(key => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
   return {

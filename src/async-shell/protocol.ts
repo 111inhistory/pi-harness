@@ -19,6 +19,8 @@ export const ASYNC_SHELL_KIND = "async-shell";
 /** Upper bound of one result's `output`, in bytes of UTF-8. */
 export const MAX_RESULT_BYTES = 32 * 1024;
 export const MAX_FOREGROUND_RESULT_BYTES = 50 * 1024;
+const MAX_NOTIFY_MESSAGE_BYTES = 4 * 1024;
+const MAX_NOTIFY_KEY_BYTES = 64;
 
 const MAX_ID_CHARS = 12;
 const MAX_AGENT_ID_CHARS = 64;
@@ -77,7 +79,24 @@ export interface AsyncShellCompleteFrame {
   readonly result: ShellResult;
 }
 
-export type AsyncShellFrame = AsyncShellRegisterFrame | AsyncShellCompleteFrame;
+export interface AsyncShellNotifyFrame {
+  readonly kind: typeof ASYNC_SHELL_KIND;
+  /** The Actor that owns this execution lease; the root routes by it. */
+  readonly agentId: string;
+  readonly token: string;
+  readonly operation: "notify";
+  readonly id: string;
+  /** Absent only for an idle-only wake, whose body the host supplies. */
+  readonly message?: string;
+  /** Latest state slot for this Job; mutually exclusive with `ifIdle`. */
+  readonly key?: string;
+  /** Deliver only if the owning Actor can begin a model turn at receipt. */
+  readonly ifIdle?: boolean;
+  /** Include the host's receipt time in the notification prefix. */
+  readonly time?: boolean;
+}
+
+export type AsyncShellFrame = AsyncShellRegisterFrame | AsyncShellCompleteFrame | AsyncShellNotifyFrame;
 
 /** A malformed or out-of-bounds frame. The host refuses it, never repairs it. */
 export class AsyncShellFrameError extends Error {
@@ -95,6 +114,17 @@ const record = (value: unknown): value is Record<string, unknown> =>
 function text(value: unknown, field: string, maxChars: number): string {
   if (typeof value !== "string" || value === "" || value.length > maxChars) {
     throw new AsyncShellFrameError(`${field} must be a non-empty string of at most ${maxChars} characters.`);
+  }
+  return value;
+}
+
+function notifyText(value: unknown, field: 'key' | 'message', maxBytes: number): string {
+  // JSON escapes may encode lone surrogates; UTF-8 byte counting would replace them.
+  if (typeof value !== 'string' || !value || /\p{Surrogate}/u.test(value) || Buffer.byteLength(value) > maxBytes) {
+    throw new AsyncShellFrameError(`${field} must be non-empty UTF-8 text of at most ${maxBytes} bytes.`);
+  }
+  if (field === 'key' && /[\p{Cc}\u2028\u2029]/u.test(value)) {
+    throw new AsyncShellFrameError('key must be a single line without control characters.');
   }
   return value;
 }
@@ -209,7 +239,19 @@ export function validateAsyncShellFrame(value: unknown): AsyncShellFrame {
       result,
     };
   }
-  throw new AsyncShellFrameError("operation must be register or complete.");
+  if (operation === "notify") {
+    const { message, key, ifIdle = false, time = false } = value;
+    if (typeof ifIdle !== 'boolean' || typeof time !== 'boolean') {
+      throw new AsyncShellFrameError('ifIdle and time must be booleans.');
+    }
+    if (ifIdle && key !== undefined) throw new AsyncShellFrameError('key and ifIdle are mutually exclusive.');
+    return {
+      kind: ASYNC_SHELL_KIND, agentId, token, operation, id, ifIdle, time,
+      ...(ifIdle && message === undefined ? {} : { message: notifyText(message, 'message', MAX_NOTIFY_MESSAGE_BYTES) }),
+      ...(key === undefined ? {} : { key: notifyText(key, 'key', MAX_NOTIFY_KEY_BYTES) }),
+    };
+  }
+  throw new AsyncShellFrameError("operation must be register, complete, or notify.");
 }
 
 /** Whether a value is a well-formed async-shell frame. */

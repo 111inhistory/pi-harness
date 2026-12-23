@@ -11,16 +11,18 @@ function renderers() {
   let resolver: ToolRendererResolver | undefined;
   let delivery: MessageRenderer | undefined;
   let shell: MessageRenderer | undefined;
+  let notification: MessageRenderer | undefined;
   installResultRendering({
     registerToolRenderer(value) { resolver = value; },
     registerMessageRenderer(type, value) {
       if (type === 'agent-delivery') delivery = value as MessageRenderer;
       else if (type === 'async-shell-result') shell = value as MessageRenderer;
+      else if (type === 'async-shell-notify') notification = value as MessageRenderer;
       else assert.fail(`Unexpected message renderer ${type}`);
     },
   });
-  assert.ok(resolver && delivery && shell);
-  return { resolver, delivery, shell };
+  assert.ok(resolver && delivery && shell && notification);
+  return { resolver, delivery, shell, notification };
 }
 
 function tool(definition: ToolRenderers, result: { content: Array<{ type: 'text'; text: string }>; details: unknown }, isError = false) {
@@ -114,6 +116,20 @@ test('Subagent peer messages fold with sender and round visible, and expand full
     component.setExpanded(false);
   }
   assert.deepEqual(message, before);
+});
+
+test('shell notifications keep the Job header, entry boundaries and literal multiline text', () => {
+  initTheme('dark');
+  const message = { role: 'custom' as const, customType: 'async-shell-notify', display: true, timestamp: 0,
+    content: 'Job job_11111111 notifications:\n\n[build] **ready**\n  [warning] unused\nConnected',
+    details: { source: 'host', id: 'job_11111111' } };
+  const component = new CustomMessageComponent(message, renderers().notification);
+  const lines = component.render(80).map(line => stripVTControlCharacters(line).trimEnd());
+  assert.equal(lines.filter(line => line.includes('job_11111111')).length, 1);
+  const start = lines.findIndex(line => line.endsWith('[build] **ready**'));
+  assert.ok(start >= 0);
+  assert.equal(lines[start + 1]!.indexOf('[warning]'), lines[start]!.indexOf('[build]') + 2);
+  assert.equal(lines[start + 2]!.indexOf('Connected'), lines[start]!.indexOf('[build]'));
 });
 
 test('async shell terminal card keeps the warning, tail, and log path visible without mutating history', () => {

@@ -411,6 +411,7 @@ export async function createSdkFixture(options: SdkFixtureOptions): Promise<SdkF
       cwd, agentDir, socketDir, sessionSocketDir,
       session: activeSession, sessionManager, chats, notificationChats, classifications, controls,
       call, create, item, settled, gate: controlledGate, controlledGate, textAnswer, toolAnswer,
+      activeBudget: id => observedRoot?.runtime.jobs().jobs.find(job => job.agentId === id && job.status === 'running')?.budget,
       model: fixtureModel, assistant, durable, childManagers, abortable, listener, events: readTranscriptEvents,
       resourceLoader, networkAttempts, uiErrors,
       releaseGates() { for (const gate of gates) gate.resolve(); },

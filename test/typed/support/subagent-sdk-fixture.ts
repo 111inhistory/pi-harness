@@ -112,6 +112,7 @@ export interface ScenarioFixture {
   call(name: string, params: JsonObject): Promise<FixtureToolResult>;
   create(goal: string, extra?: JsonObject): Promise<FixtureActor>;
   item(id: string): Promise<FixtureActor | undefined>;
+  activeBudget(id: string): { readonly jobId: string | null; readonly running: boolean } | undefined;
   settled(id: string): Promise<FixtureActor>;
   gate(): FixtureGate;
   textAnswer(text: string): AssistantMessage;

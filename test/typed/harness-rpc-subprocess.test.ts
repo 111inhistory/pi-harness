@@ -69,6 +69,7 @@ function childEnvironment(fx: Fixture): NodeJS.ProcessEnv {
     "PI_AGENT_SOCKET",
     "PI_ASYNC_SHELL_ROOT",
     "PI_ASYNC_SHELL_TOKEN",
+    "PI_ASYNC_SHELL_TASK_ID",
     "PI_SESSION_FILE",
     "PI_SESSION_ID",
   ]) {

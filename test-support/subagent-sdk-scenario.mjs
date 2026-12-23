@@ -15,7 +15,7 @@ import {
   runExternalSocketScenario, runListenerCacheScenario, runPeerSenderScenario,
   runRestoreInvalidScenario,
 } from "../test/typed/support/subagent-sdk-scenarios.ts";
-import { runAsyncShellScenario } from "../test/typed/support/async-shell-sdk-scenario.ts";
+import { runAsyncShellNotifyScenario, runAsyncShellScenario } from "../test/typed/support/async-shell-sdk-scenario.ts";
 import {
   runPackageSkillsScenario,
   runResponsesOnlyScenario,
@@ -27,8 +27,10 @@ import {
 import { createSdkFixture } from "./subagent-sdk-fixture.ts";
 
 const scenario = process.argv[2];
-const fixture = await createSdkFixture({ scenario, ...(scenario === "continuation-crash" ? { durable: true } : {}),
-  ...(scenario.startsWith('async-shell') ? { config: { shell: { autoBackgroundAfterMs: 1000, maxForegroundWaitMs: 3000 } } } : {}),
+const notifyShellScenario = scenario === "async-shell-notify" || scenario === "async-shell-notify-powershell";
+const fixture = await createSdkFixture({ scenario,
+  ...(scenario === "continuation-crash" || notifyShellScenario ? { durable: true } : {}),
+  ...(scenario.startsWith('async-shell') && !notifyShellScenario ? { config: { shell: { autoBackgroundAfterMs: 1000, maxForegroundWaitMs: 3000 } } } : {}),
 });
 const { cwd, agentDir, sessionSocketDir, session, sessionManager, model, controls, chats, notificationChats, classifications, textAnswer, toolAnswer, assistant, call, create, item, settled, listener, events, controlledGate, abortable, durable, childManagers } = fixture;
 const mainAddress = formatMainEndpointPath(sessionSocketDir);
@@ -38,6 +40,8 @@ let scenarioError;
 try {
   if (scenario === 'async-shell' || scenario === 'async-shell-powershell') {
     await runAsyncShellScenario(fixture, scenario === 'async-shell-powershell' ? 'powershell' : 'bash');
+  } else if (notifyShellScenario) {
+    await runAsyncShellNotifyScenario(fixture, scenario === 'async-shell-notify-powershell' ? 'powershell' : 'bash');
   } else if (scenario === "listener-cache") {
     await runListenerCacheScenario(fixture);
   } else if (scenario === "reviewer-sol") {

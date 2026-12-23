@@ -43,7 +43,7 @@
 | `inherited-context.ts` | 共享分支捕获，在清理未决工具前锁定物理模型，并捕获独立的出站缓存标识 | 伪造身份或跨分支泄漏 |
 | `provider-session.ts`、`session-transcript.ts` | 按明确模型能力判断原生追加路径并投影工具声明；请求编码交给 Pi | 路由、执行授权、手写协议请求 |
 | `session-cache.ts`、`session-cache-runtime.ts` | Main 最终 payload 缓存标识观察、Responses 继承适配、原生分支记录与生命周期围栏 | 改写本地 Session ID、账号路由或保证缓存命中 |
-| `go/internal/asyncshell/{cli,tmux,output,window}.go` | 异步命令接口、每任务终端资源、完整过滤日志、限额输出窗口和完成回调 | Agent 拓扑、模型轮次或执行授权 |
+| `go/internal/asyncshell/{cli,tmux,output,window,notify}.go` | 异步命令接口、每任务终端资源、完整过滤日志、限额输出窗口、运行中通知和完成回调 | Agent 拓扑、模型轮次或执行授权 |
 | `go/internal/asyncshell/{backend,ipc,proc,private}/*` | POSIX tmux Socket／Windows psmux label、终端启动与输入、进程归属查询、Windows batch 参数传输、命名管道与私有目录校验 | 任务状态、输出游标或通知路由 |
 | `async-shell/{host,surface,presentation}.ts`、`async-shell/{task-path,executable,cancel,create-args}.ts` | 每次 Shell 的调用者环境、执行代次归属、未完成任务登记与取消；TS 侧保留路径/可执行文件/取消/审批参数桥，并按结果字段装配模型正文、`structuredContent` 与 TUI `details` | tmux 状态机、消息工具授予、跨主机调度或重新裁剪已发送结果 |
 | `request-instructions.ts`、`tool-guidance.ts`、`capability/tool-instructions.ts` | 向 SDK 原生 sections 写入当前动态指令，格式化必要边界的 user 状态同步 | 历史放置重放、改写既有 SDK 历史、执行授权 |
@@ -66,7 +66,7 @@ Runner 通过 `openSessionExecution` 获得 SDK Session。共享执行句柄负�
 
 父 Subagent 回复结束后，若直接子节点仍处于 `running`、`stopping` 或 `finalizing`，或当前执行仍持有未完成的异步 Shell 任务，Runner 保留会话并等待事件，不结束当前 Job。Runtime 暂停活跃时间并重排到 lifetime 截止时间；消息、子节点终结或最后一项工作结束会唤醒原循环，恢复活跃时间后重排 deadline。队列和所属工作均为空才进入正常收尾：先排空在途交接与停放输入，再检查最近工具轮次是否有 `msg_write`，必要时在同一 Job／Budget 内追加一次自提醒并再次排空。期间不分配新 Job 或 Budget。取消会释放等待；失败或取消后的晚到子节点状态只追加保留历史。
 
-异步 Shell 的注册与完成写回会话唯一的 Agent IPC 端点 `main.sock`，帧中携带 `agentId` 与该执行租约的 `token`，由根路由到所属 Actor；身份与租约不匹配即拒绝，不伪装成普通 Agent 消息。完成结果先进入原生输入队列，再撤销未完成登记并唤醒 Runner；不伪造发送者，不创建续跑 Job。子会话关闭与 Root 退役取消所持任务，底层资源未退出时不释放归属围栏。命令接口见[异步 Shell](async-shell.md)。
+异步 Shell 的注册、运行中通知和完成回调共用会话的 Agent IPC 端点 `main.sock`，由根按 `agentId`、执行租约 `token` 和任务 `id` 路由。`AsyncShellHost` 在执行租约下按任务持有 `ShellNotifications` 批次，允许前台任务移出活跃表后仍在工具批次末尾交接。运行中通知只唤醒原 Actor；完成结果先进入原生输入队列，再撤销未完成登记并唤醒 Runner。子会话关闭与 Root 退役取消所持任务，底层资源未退出时不释放归属围栏。命令接口见[异步 Shell](async-shell.md)。
 
 最后一个直接子节点终结时，Runtime 只发出内部唤醒，不向创建者模型投递结果消息。该唤醒不创建执行轮次，模型不需要轮询或调用等待工具。显式消息仍可将停止节点唤醒为新 Job。
 

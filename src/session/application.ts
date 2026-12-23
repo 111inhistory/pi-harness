@@ -135,8 +135,11 @@ export function installHarnessSession(api: ExtensionAPI): HarnessSessionApplicat
     if (lifecycle.service?.continueForMainDelivery(event)) return { continue: true };
     return undefined;
   });
-  api.on('agent_settled', () => lifecycle.service?.acknowledgeMainShellResults());
-  api.on('session_compact', () => { lifecycle.service?.endCompaction(); });
+  api.on('agent_settled', event => {
+    lifecycle.service?.flushMainShellNotifications(event.aborted ? 'passive' : 'turn');
+    lifecycle.service?.acknowledgeMainShellResults();
+  });
+  api.on('session_compact', event => { lifecycle.service?.endCompaction(event.reason === 'manual'); });
   api.on('session_compact_failed', () => { lifecycle.service?.endCompaction(); });
   api.on('session_info_changed', async (event, ctx) => {
     // The native rename event is the lifecycle source; the directory mirrors it
@@ -174,6 +177,7 @@ export function installHarnessSession(api: ExtensionAPI): HarnessSessionApplicat
     }
   });
   api.on('agent_start', async (_event, ctx) => {
+    lifecycle.service?.mainAgentStarted();
     // A later extension may cancel a navigation after our BEFORE hook. The
     // next real root run safely reopens the stopped registry, never old Jobs.
     if (transitionPending && !lifecycle.retiring) { const service = await activate(ctx); await armRpc(ctx, service); }

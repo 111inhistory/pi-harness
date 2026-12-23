@@ -30,7 +30,8 @@ func cliEnvironment(root string) []string {
 	env := make([]string, 0, len(os.Environ())+1)
 	for _, entry := range os.Environ() {
 		key := strings.ToUpper(strings.SplitN(entry, "=", 2)[0])
-		if key == "PI_AGENT_SOCKET" || key == "PI_ASYNC_SHELL_TOKEN" || key == "PI_ASYNC_SHELL_HOST_ERROR" || key == "PI_ASYNC_SHELL_ROOT" {
+		if key == "PI_AGENT_ID" || key == "PI_AGENT_SOCKET" || key == "PI_ASYNC_SHELL_TOKEN" ||
+			key == "PI_ASYNC_SHELL_TASK_ID" || key == "PI_ASYNC_SHELL_ROOT" || key == "PI_ASYNC_SHELL_HOST_ERROR" || key == "PI_ASYNC_SHELL_CALL_ID" {
 			continue
 		}
 		env = append(env, entry)

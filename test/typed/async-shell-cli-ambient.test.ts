@@ -88,6 +88,7 @@ test('an ambient callback endpoint receives no frames from a standalone CLI task
     PI_AGENT_ID: process.env.PI_AGENT_ID,
     PI_AGENT_SOCKET: process.env.PI_AGENT_SOCKET,
     PI_ASYNC_SHELL_TOKEN: process.env.PI_ASYNC_SHELL_TOKEN,
+    PI_ASYNC_SHELL_TASK_ID: process.env.PI_ASYNC_SHELL_TASK_ID,
     PI_ASYNC_SHELL_ROOT: process.env.PI_ASYNC_SHELL_ROOT,
   };
   t.after(() => {
@@ -103,10 +104,11 @@ test('an ambient callback endpoint receives no frames from a standalone CLI task
   process.env.PI_AGENT_ID = 'AmbientActor';
   process.env.PI_AGENT_SOCKET = host.socket;
   process.env.PI_ASYNC_SHELL_TOKEN = 'ambient-token';
+  process.env.PI_ASYNC_SHELL_TASK_ID = 'job_12345678';
   process.env.PI_ASYNC_SHELL_ROOT = ambientRoot;
   assert.equal(process.env.PI_AGENT_SOCKET, host.socket, 'the ambient callback is live for this test');
 
-  const script = 'const e=process.env; process.stdout.write([e.PI_AGENT_ID,e.PI_AGENT_SOCKET,e.PI_ASYNC_SHELL_TOKEN,e.PI_ASYNC_SHELL_ROOT].some(Boolean)?"leaked\\n":"standalone\\n")';
+  const script = 'const e=process.env; process.stdout.write([e.PI_AGENT_ID,e.PI_AGENT_SOCKET,e.PI_ASYNC_SHELL_TOKEN,e.PI_ASYNC_SHELL_TASK_ID,e.PI_ASYNC_SHELL_ROOT].some(Boolean)?"leaked\\n":"standalone\\n")';
   const result = await runCli(bundle, ['create', '--wait', '10s', '--', process.execPath, '-e', script]);
   assert.equal(result.code, 0, `pi-job create failed: ${result.stdout}${result.stderr}`);
   const task = parseJobOutput(result.stdout) as ShellResult;

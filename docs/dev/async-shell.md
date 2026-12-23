@@ -75,6 +75,48 @@ pi-job cancel TASK_ID
 
 Windows 按实际目录 ACL 验证私有性，共享临时目录中的宽泛访问授权会被拒绝，Harness 不会自动改写已有目录权限。
 
+## 运行中通知
+
+受管 Shell Job 中的脚本可用 `pi-job notify` 向启动它的 Main 或 Subagent 报告事件。需要在命令结束前处理消息时，用 `background: true` 启动命令。例如，服务通过健康检查后报告就绪，Agent 收到通知再运行测试。只等任务结束时，使用自动完成通知即可。
+
+```sh
+pi-job notify 'Server ready'
+pi-job notify --key build --time 'Compilation succeeded'
+pi-job notify --if-idle 'New work available'
+pi-job notify --if-idle
+generate_report | pi-job notify --key report -
+```
+
+正文是一个非空参数，`-` 表示从标准输入读取至 EOF，`--` 结束选项解析。按 UTF-8 计，正文最多 4 KiB（含换行），单行非空 key 最多 64 字节，不含控制字符。输入超限时拒收，不截断。
+
+- 普通事件在 Agent 空闲时唤醒，忙碌时排队。仅当队尾同样无 key、正文完全相同且 `--time` 选项一致时合并并累计次数。
+- `--key KEY` 只保留本 Job 尚未交接的同名状态。更新后移至队尾，使用最新正文和时间选项，不累计次数或旧时间。
+- `--if-idle` 在宿主接收时判断一次。忙碌时直接忽略，不排队或补发。仅此模式可省略正文，由宿主提供 `Job requested attention.`。与 `--key` 互斥。
+- `--time` 可与任一模式组合。默认不显示时间；开启后显示宿主收到通知时的本地时间 `HH:MM:SS`。同一秒内的重复触发也分别保留。超过 8 次只显示最早和最近各 4 个时间，中间用 `…` 分隔，末尾附 `; ×总次数`。
+
+每个 Job 保留最近 8 条合并后的待交付通知。满队列仍可合并或覆盖；新增条目淘汰最早一条。批次标题下方仅在溢出时显示遗漏条数，不占通知槽位。淘汰一组合并事件计一条，覆盖状态不计遗漏。多行正文的续行额外缩进两个空格。以下为批次开头示例：
+
+```text
+Job job_12345678 notifications:
+
+[2 earlier notifications omitted]
+[build; 14:32:01] Compilation succeeded
+  [warning] Unused import in index.ts
+[14:32:03, 14:32:08] Connection lost
+[×3] Retrying connection
+Connection restored
+```
+
+`notify` 成功和失败时都不写 stdout 或 stderr。退出码 `0` 表示宿主已接收（包括合并、覆盖、淘汰旧条目后接收）或按 `--if-idle` 忽略，不保证模型已读取。参数无效、缺少受管环境、归属失效、拒收或通信结果未知时返回 `1`。不自动重发。队列上限只限制每个 Job 的积压，不限制调用或唤醒频率。
+
+宿主按执行租约持有各 Job 的内存队列。交接 `async-shell-notify` 消息时一并取出该批次及遗漏计数，后续通知进入新批次。通知不推进输出游标、不提前结束前台等待、不释放任务资源，也不计作终态确认。
+
+- Main 忙碌时在工具批次后交付。按 Escape 中断轮次时，未取消的 Job 已接收的通知被动写入原分支历史，不主动开启下一轮。压缩期间暂缓交接，结束后复核归属。
+- 等待后台工作的 Subagent 在原 Job 和会话中唤醒，恢复活动时间预算计时；处理完输入后仍需等待时再次暂停。
+- 自然结束（`completed`、`failed`）时，先交接该 Job 的剩余通知，再交接异步终态结果。压缩期间两者都已到达时，Main 在同一次请求中按此顺序读取。若通知已开始唤醒 Main，后到的终态等该轮启动后再交接，避免出现在唤醒消息之前。
+- 前台同步返回时，通知保留到当前工具批次结束，在工具结果之后交付，不另发终态通知。
+- 任务停止中或进入终态后拒收新通知。取消、超时、`internal_error` 或所属执行退役时丢弃尚未交接的条目。停止与自然退出竞争时以实际结果为准。切换分支、分叉、重载或重启只保留目标历史中已有的消息，不恢复内存队列或重复唤醒。
+
 ## 输入
 
 `create --` 后的内容按可执行文件与参数传递。Windows 上宜使用 PowerShell 7；使用 Git Bash 调用原生程序时，路径参数宜使用 `C:/project/script.mjs` 形式，复杂脚本宜写入文件后调用，避免在 `-e` 正文中嵌入反斜杠路径。需要 Shell 语法时显式启动 Shell：
@@ -121,8 +163,9 @@ Windows 的 `.cmd`／`.bat` 目标经 `cmd.exe` 启动并转义参数，包括 `
 | `PI_AGENT_SOCKET` | 当前根服务的 `main.sock` 端点地址（Windows 为对应 Named Pipe） |
 | `PI_ASYNC_SHELL_TOKEN` | 当前执行代次的归属标识 |
 | `PI_ASYNC_SHELL_ROOT` | 宿主分配的任务根目录，供 CLI 和后代进程一致定位 |
+| `PI_ASYNC_SHELL_TASK_ID` | 原生运行器为受管命令设置的当前任务 ID，嵌套 Job 使用自己的 ID |
 
-wrapper 从环境读取回调地址。注册与完成帧通过同一个根端点送入，携带 `agentId` 与该轮执行的 `token`；根服务验证 Actor 和租约后路由给所属执行。结果不伪装成 Agent 消息，不授予消息工具权限，也不转发给父节点代为处理。
+CLI 从环境读取回调地址。注册、运行中通知和完成帧通过同一个根端点送入，携带 `agentId`、该轮执行的 `token` 和任务 `id`。根服务验证 Actor、租约和任务归属，`notify` 帧另带正文 `message` 和选项 `key`、`ifIdle`、`time`。回调不授予消息工具权限，也不转发给父节点。
 
 当受管回调宿主无法初始化时，原生 Bash 与 PowerShell 执行仍然可用。wrapper 会清除继承的回调租约并将回调宿主标记为不可用。在此状态下，`pi-job create` 会在分配任务或启动命令前报告失败；普通 Shell 执行以及对既有任务的查询仍可正常使用。Harness 之外的独立 CLI 用法保持原有行为。
 
@@ -134,7 +177,7 @@ Subagent 有未完成 Shell 任务时，Runner 保留当前 Job 和会话，并�
 
 IPC 投递失败或超时不证明结果未入队，因此不会自动重发未知结果。明确拒收的注册不发送完成回调；注册结果未知时保留原有清理围栏。CLI 的日志可用于后续人工查询。
 
-测试入口会移除继承自真实会话的 Actor、回调地址、执行 token 与任务根目录；CLI 定向测试同样隔离这些环境。回调测试只使用显式创建的测试端点，不向运行测试的真实对话发送事件。
+测试入口会移除继承自真实会话的 Actor、回调地址、执行 token、任务 ID 与任务根目录；CLI 定向测试同样隔离这些环境。回调测试只使用显式创建的测试端点，不向运行测试的真实对话发送事件。
 
 ### 会话恢复证据
 

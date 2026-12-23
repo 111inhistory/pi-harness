@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { formatMainEndpointPath } from '../../../src/subagent/address.ts';
-import { lastToolResult, waitForCondition, type ScenarioFixture } from './subagent-sdk-fixture.ts';
+import { lastToolResult, waitForCondition, type FixtureChat, type ScenarioFixture } from './subagent-sdk-fixture.ts';
 
 const posixQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 const powerShellQuote = (value: string): string => `'${value.replaceAll("'", "''")}'`;
@@ -643,4 +643,134 @@ export async function runAsyncShellScenario(fixture: ScenarioFixture, shellName:
   assert.notEqual(stopped.isError, true, JSON.stringify(stopped.content));
   await fixture.settled(second.id);
   assert.equal('activity' in (await fixture.item(second.id))!, false);
+}
+
+function branchCustomContents(fixture: ScenarioFixture, customType: string): string[] {
+  return fixture.sessionManager.getBranch().flatMap(entry =>
+    entry.type === 'custom_message' && entry.customType === customType
+      ? [typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content)] : []);
+}
+
+/** End-to-end `pi-job notify`: foreground batch coalescing and Subagent wake/completion. */
+export async function runAsyncShellNotifyScenario(fixture: ScenarioFixture, shellName: 'bash' | 'powershell' = 'bash'): Promise<void> {
+  const cli = process.env.PI_ASYNC_SHELL_CLI;
+  assert.ok(cli);
+  const quote = shellName === 'powershell' ? powerShellQuote : posixQuote;
+  const command = (args: string[]) => shellName === 'powershell'
+    ? `& ${args.map(quote).join(' ')}` : args.map(quote).join(' ');
+  const notify = (args: string[]) => command([cli.replaceAll('\\', '/'), 'notify', ...args]);
+  const chain = (steps: readonly string[]) => shellName === 'powershell'
+    ? steps.map(step => `${step}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`).join('; ')
+    : steps.join(' && ');
+  const rootSessionId = fixture.sessionManager.getSessionId();
+
+  // 1) Synchronous foreground: coalesced/keyed batch after the tool result.
+  {
+    const requests: FixtureChat[] = [];
+    fixture.controls.chat = request => {
+      assert.equal(request.options.sessionId, rootSessionId);
+      requests.push(request);
+      if (requests.length > 1) return fixture.textAnswer('Foreground batch handled.');
+      const print = shellName === 'powershell'
+        ? `Write-Output ${quote('FOREGROUND_DONE')}` : `printf '%s\\n' ${quote('FOREGROUND_DONE')}`;
+      return fixture.toolAnswer(shellName, { timeout: 20, command: chain([
+        notify(['FOREGROUND_REPEAT']), notify(['FOREGROUND_REPEAT']),
+        notify(['--key', 'build', 'FOREGROUND_OLD']), notify(['--key', 'build', 'FOREGROUND_NEW']),
+        print,
+      ]) }, 'notify-foreground');
+    };
+    await fixture.session.prompt('FOREGROUND_NOTIFY_PROMPT');
+    await fixture.session.waitForIdle();
+    assert.equal(requests.length, 2, 'foreground completion adds no synthetic model turn');
+    const second = requests[1]!;
+    const toolResult = lastToolResult(second.context.messages, shellName);
+    assert.ok(toolResult && toolResult.isError !== true);
+    assert.equal(textOf(toolResult.content).trim(), 'FOREGROUND_DONE', 'notify leaves stdout/stderr empty');
+    const delivered = branchCustomContents(fixture, 'async-shell-notify');
+    assert.equal(delivered.length, 1);
+    const content = delivered[0]!;
+    assert.match(content, /^Job job_[0-9a-f]{8} notifications:\n\n\[×2\] FOREGROUND_REPEAT\n\[build\] FOREGROUND_NEW$/);
+    const messages = second.context.messages as readonly unknown[];
+    const last = messages.at(-1) as { content?: readonly { type: string; text?: string }[] };
+    assert.ok(messages.indexOf(toolResult) >= 0 && messages.length - 1 > messages.indexOf(toolResult)
+      && textOf(last.content ?? []).includes(content), 'the notification follows the tool result in the model input');
+    assert.deepEqual(branchCustomContents(fixture, 'async-shell-result'), []);
+  }
+
+  // 2) Subagent waiting on a shell Job: notify wakes it, then completion follows.
+  {
+    const script = path.join(fixture.cwd, 'notify-waiter.mjs');
+    const release = path.join(fixture.cwd, 'notify-release');
+    const finish = path.join(fixture.cwd, 'notify-finish');
+    await fsp.writeFile(script, [
+      "import fs from 'node:fs';",
+      "import { spawnSync } from 'node:child_process';",
+      'const [cli, release, finish] = process.argv.slice(2);',
+      "const wait = async file => { while (!fs.existsSync(file)) await new Promise(resolve => setTimeout(resolve, 10)); };",
+      'await wait(release);',
+      "const result = spawnSync(cli, ['notify', '--if-idle', 'SUBAGENT_READY'], { encoding: 'utf8' });",
+      "if (result.status !== 0 || result.stdout !== '' || result.stderr !== '') process.exit(2);",
+      'await wait(finish);',
+      "process.stdout.write('SUBAGENT_JOB_DONE\\n');",
+    ].join('\n'));
+    const requests: FixtureChat[] = [];
+    const notifySeen = observedTurn();
+    const completionSeen = observedTurn();
+    let jobId: string | undefined;
+    fixture.controls.chat = request => {
+      assert.notEqual(request.options.sessionId, rootSessionId, 'a Subagent notification is not forwarded to Main');
+      requests.push(request);
+      if (requests.length === 1) {
+        const args = [process.execPath, script, cli, release, finish]
+          .map(value => value.replaceAll('\\', '/'));
+        return fixture.toolAnswer(shellName, { command: command(args), background: true, timeout: 60 }, 'notify-subagent');
+      }
+      if (requests.length === 2) {
+        const toolResult = lastToolResult(request.context.messages, shellName);
+        assert.ok(toolResult);
+        jobId = jobIdOf(textOf(toolResult.content));
+        return fixture.textAnswer('SUBAGENT_WAITING');
+      }
+      if (requests.length === 3) {
+        assert.equal(fixture.activeBudget(actor.id)?.running, true, 'the notification resumes active time');
+        notifySeen.resolve();
+        return fixture.textAnswer('NOTIFY_ACKNOWLEDGED');
+      }
+      if (requests.length === 4) {
+        completionSeen.resolve();
+        return fixture.textAnswer('SUBAGENT_FINAL_ANSWER');
+      }
+      assert.match(request.text, /finishing this Job without having sent a msg_write/);
+      return fixture.textAnswer('SUBAGENT_REMINDER_ANSWER');
+    };
+    const actor = await fixture.create('ASYNC_NOTIFY_CHILD run a background job and wait');
+    const childFile = path.join(fixture.agentDir, 'subagent-sessions', rootSessionId, `${actor.id}.jsonl`);
+    const parked = () => fixture.activeBudget(actor.id)?.running === false;
+    await waitForCondition(() => requests.length === 2 && parked(), 'Subagent waiting for its background notification');
+    const originalJob = fixture.activeBudget(actor.id)?.jobId;
+    assert.ok(originalJob);
+    await fsp.writeFile(release, 'release');
+    await notifySeen.promise;
+    await waitForCondition(parked, 'the same Job pauses again while waiting for completion');
+    assert.equal(fixture.activeBudget(actor.id)?.jobId, originalJob);
+    const waitingTurn = requests[2]!;
+    assert.ok(waitingTurn.text.includes(`Job ${jobId} notifications:\n\nSUBAGENT_READY`));
+    assert.doesNotMatch(waitingTurn.text, new RegExp(`^Job ${jobId} completed`, 'm'));
+    await fsp.writeFile(finish, 'finish');
+    await completionSeen.promise;
+    await fixture.settled(actor.id);
+    assert.equal(new Set(requests.map(request => request.options.sessionId)).size, 1,
+      'notify continues the same Subagent Job/session');
+    const completionTurn = requests[3]!;
+    assert.ok(completionTurn.text.includes(`Job ${jobId} notifications:\n\nSUBAGENT_READY`));
+    assert.ok(completionTurn.text.includes(`Job ${jobId} completed`));
+    assert.ok(completionTurn.text.includes('NOTIFY_ACKNOWLEDGED'));
+    assert.ok(branchCustomContents(fixture, 'async-shell-notify').every(content => !content.includes('SUBAGENT_READY'))
+      && branchCustomContents(fixture, 'async-shell-result').length === 0, 'Subagent notifications stay with their Actor');
+    const persisted = await fsp.readFile(childFile, 'utf8');
+    assert.equal((persisted.match(/"customType":"async-shell-notify"/g) ?? []).length, 1, 'notification persisted once');
+    assert.equal((persisted.match(/"customType":"async-shell-result"/g) ?? []).length, 1, 'completion persisted once');
+    assert.ok(persisted.indexOf('"customType":"async-shell-notify"') < persisted.indexOf('"customType":"async-shell-result"'),
+      'notification precedes completion');
+  }
 }

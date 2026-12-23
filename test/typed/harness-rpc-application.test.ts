@@ -483,7 +483,7 @@ test('Shell Job subscription snapshots live jobs and receives background and ter
   }
 });
 
-test('Main retains a background Shell result across Escape and reopen', {
+test('Main retains a running Shell notification and a separate terminal result across Escape and reopen', {
   skip: process.platform === 'win32', timeout: 20000,
 }, async t => {
   const { cwd, root, session, runtime, client, reopen } = await startApplication(t, false, undefined, true);
@@ -492,8 +492,18 @@ test('Main retains a background Shell result across Escape and reopen', {
   const bash = session.getToolDefinition('bash');
   assert.ok(bash);
   const marker = path.join(cwd, 'release-background-fixture');
+  const watcher = await bash.execute('notify-fixture', {
+    command: `while [ ! -f release-background-fixture ]; do sleep 0.02; done
+      "$PI_ASYNC_SHELL_CLI" notify --key build 'watcher ready' && touch acknowledged
+      while :; do sleep 1; done`, background: true, timeout: 15,
+  }, undefined, undefined, session.extensionRunner.createToolContext('notify-fixture', undefined));
+  const watcherId = asString(asRecord(watcher.structuredContent)?.['job_id']);
+  const notices = (target: AgentSession) => target.sessionManager.getBranch().filter(entry =>
+    entry.type === 'custom_message' && entry.customType === 'async-shell-notify');
   const launch = await bash.execute('background-fixture', {
-    command: 'while [ ! -f release-background-fixture ]; do sleep 0.02; done; printf background', background: true, timeout: 10,
+    command: `while [ ! -f release-background-fixture ]; do sleep 0.02; done
+      printf background
+      "$PI_ASYNC_SHELL_CLI" notify 'final update'`, background: true, timeout: 10,
   }, undefined, undefined, session.extensionRunner.createToolContext('background-fixture', undefined));
   const jobId = asString(asRecord(launch.structuredContent)?.['job_id']);
   const ledgerFile = shellLedgerPath(path.join(cwd, 'agent'), root.sessionId);
@@ -512,7 +522,8 @@ test('Main retains a background Shell result across Escape and reopen', {
     };
     if (++requests === 1) provider.resolve({ finish });
     else {
-      deliveredToModel = JSON.stringify(context.messages).includes(jobId);
+      const modelInput = JSON.stringify(context.messages);
+      deliveredToModel = modelInput.includes(`Job ${jobId} notifications:`) && modelInput.includes('[build] watcher ready');
       finish();
     }
     return stream;
@@ -521,6 +532,8 @@ test('Main retains a background Shell result across Escape and reopen', {
   const reply = await provider.promise;
   try {
     await writeFile(marker, '');
+    await waitFor(() => existsSync(path.join(cwd, 'acknowledged')), { label: 'running Job notification accepted' });
+    assert.equal(notices(session).length, 0, 'still pending while the provider is busy');
     await waitFor(() => client.events.some(event => asRecord(event)?.['phase'] === 'finished'), { label: 'Shell terminal handoff' });
     assert.equal(pending(), true, 'enqueue does not acknowledge the Shell result');
     session.clearQueue();
@@ -528,13 +541,22 @@ test('Main retains a background Shell result across Escape and reopen', {
     reply.finish();
     await aborting;
     await run;
-    const delivered = session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === 'async-shell-result');
+    const history = session.sessionManager.getBranch();
+    const delivered = history.filter(entry => entry.type === 'custom_message' && entry.customType === 'async-shell-result');
     assert.equal(delivered.length, 1, 'the result survives Escape exactly once');
+    const updates = notices(session);
+    assert.equal(updates.length, 2);
+    const finalUpdate = updates.find(entry => entry.type === 'custom_message' && entry.content === `Job ${jobId} notifications:\n\nfinal update`);
+    assert.ok(finalUpdate && history.indexOf(finalUpdate) < history.indexOf(delivered[0]!));
+    assert.match(JSON.stringify(updates), new RegExp(watcherId));
+    assert.equal(root.shell.hasPending('main'), true, 'notification does not release the watcher');
     assert.match(JSON.stringify(delivered[0]), new RegExp(jobId));
+    assert.match(JSON.stringify(delivered[0]), /background/, 'the notice does not consume the output cursor');
     assert.equal(pending(), false, 'a persisted result clears recovery evidence');
     assert.equal(requests, 1, 'the retained notification does not wake Main on abort');
     await session.prompt('Continue after Escape');
-    assert.equal(deliveredToModel, true, 'the next user prompt includes the result');
+    assert.equal(deliveredToModel, true, 'the next user prompt includes the result and the running notice');
+    await root.shell.stop('main', watcherId, cwd);
   } finally {
     if (!session.isIdle) reply.finish();
     await run;
@@ -542,8 +564,86 @@ test('Main retains a background Shell result across Escape and reopen', {
   // Recreate the disk state of a process exit after the history append but before ledger settlement.
   new ShellJobLedger({ file: ledgerFile }).record({ id: jobId, agentId: 'main', startedAt: Date.now() });
   const reopened = await reopen();
+  assert.equal(notices(reopened).length, 2, 'reopen preserves history without reissuing notices');
   assert.deepEqual(recoveryNotices(reopened), []);
   assert.equal(pending(), false, 'reopen acknowledges the persisted result');
+});
+
+test('Main receives only the latest state after manual compaction, including a cancelled compaction', {
+  skip: process.platform === 'win32', timeout: 25000,
+}, async t => {
+  const { cwd, root, session, api } = await startApplication(t);
+  installShellCli(t, cwd);
+  const bash = session.getToolDefinition('bash');
+  assert.ok(bash);
+  const command = `set -e
+    for step in first second final; do
+      while [ ! -f "$step" ]; do sleep 0.02; done
+      "$PI_ASYNC_SHELL_CLI" notify --key state stale
+      "$PI_ASYNC_SHELL_CLI" notify --if-idle ignored
+      "$PI_ASYNC_SHELL_CLI" notify --key state "$step"
+      touch "$step-ok"
+    done`;
+  const launch = await bash.execute('compact-fixture', { command, background: true, timeout: 20 },
+    undefined, undefined, session.extensionRunner.createToolContext('compact-fixture', undefined));
+  const id = asString(asRecord(launch.structuredContent)?.['job_id']);
+  let finished = false;
+  const observer = root.shell.observe('main', event => {
+    if (event.jobId === id && event.phase === 'finished') finished = true;
+  });
+  t.after(observer.unsubscribe);
+  const received: string[] = [];
+  api.on('before_agent_start', event => {
+    if (event.messageType === 'custom') received.push(String(event.message.content));
+  });
+  session.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+  await session.prompt('Earlier history');
+  for (const step of ['first', 'second', 'final']) {
+    await session.prompt(`Prepare ${step} compaction`);
+    const before = received.length;
+    const off = api.on('session_before_compact', async ({ preparation }) => {
+      await writeFile(path.join(cwd, step), '');
+      await waitFor(() => existsSync(path.join(cwd, `${step}-ok`)), { label: 'accepted notifications during compaction' });
+      if (step === 'second') return { cancel: true };
+      if (step === 'final') await waitFor(() => finished, { label: 'terminal callback during compaction' });
+      return { compaction: { summary: 'Offline summary', firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } };
+    });
+    if (step === 'second') await assert.rejects(session.compact(), /cancelled/);
+    else await session.compact();
+    off();
+    await waitFor(() => received.length > before && session.isIdle, { label: 'notification wake after compaction' });
+    const notice = `Job ${id} notifications:\n\n[state] ${step}`;
+    if (step !== 'final') assert.deepEqual(received.slice(before), [notice]);
+    else {
+      const entries = session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message').slice(-2);
+      assert.equal(entries[0]?.content, notice);
+      assert.equal(entries[1]?.customType, 'async-shell-result');
+      assert.deepEqual(received.slice(before), [entries[1]?.content], 'one wake sees the update before the terminal result');
+    }
+  }
+});
+
+test('a fast Job cannot put completion ahead of the notification starting a Main run', {
+  skip: process.platform === 'win32', timeout: 20000,
+}, async t => {
+  const { cwd, root, session, api } = await startApplication(t);
+  installShellCli(t, cwd);
+  const bash = session.getToolDefinition('bash');
+  assert.ok(bash);
+  const launch = await bash.execute('early-result', {
+    command: `while [ ! -f release ]; do sleep 0.02; done
+      "$PI_ASYNC_SHELL_CLI" notify 'ready'`, background: true, timeout: 15,
+  }, undefined, undefined, session.extensionRunner.createToolContext('early-result', undefined));
+  const id = asString(asRecord(launch.structuredContent)?.['job_id']);
+  api.on('before_agent_start', async () => {
+    await waitFor(() => !root.shell.hasPending('main'), { label: 'completion accepted during wake preparation' });
+  });
+  await writeFile(path.join(cwd, 'release'), '');
+  await waitFor(() => !root.shell.hasPending('main') && session.isIdle, { label: 'notification and completion delivered' });
+  const entries = session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message');
+  assert.deepEqual(entries.map(entry => entry.customType), ['async-shell-notify', 'async-shell-result']);
+  assert.equal(entries[0]?.content, `Job ${id} notifications:\n\nready`);
+  assert.match(String(entries[1]?.content), new RegExp(`Job ${id} completed`));
 });
 
 test('Tree rewind defers a cancelled Shell Job notice to the target branch next user prompt', {
@@ -563,7 +663,9 @@ test('Tree rewind defers a cancelled Shell Job notice to the target branch next 
 
   const bash = session.getToolDefinition('bash');
   assert.ok(bash);
-  const command = 'while true; do sleep 0.02; done';
+  const command = `while [ ! -f wake-main ]; do sleep 0.02; done
+    "$PI_ASYNC_SHELL_CLI" notify --if-idle
+    while :; do sleep 1; done`;
   const cancelledCall = 'rewind-already-cancelled-job';
   session.sessionManager.appendMessage(assistantShellCall(cancelledCall, command));
   const abort = new AbortController();
@@ -592,9 +694,18 @@ test('Tree rewind defers a cancelled Shell Job notice to the target branch next 
   await waitFor(() => new ShellJobLedger({ file: shellLedgerPath(path.join(cwd, 'agent'), root.sessionId) })
     .pending().some(job => job.id === jobId), { label: 'admitted Shell Job evidence' });
 
+  const runningNotices = () => session.sessionManager.getBranch().filter(entry =>
+    entry.type === 'custom_message' && entry.customType === 'async-shell-notify');
+  await writeFile(path.join(cwd, 'wake-main'), '');
+  await waitFor(() => agentStarts > 0 && session.isIdle, { label: 'idle wake before navigation' });
+  assert.equal(runningNotices().length, 1);
+  assert.match(JSON.stringify(runningNotices()), new RegExp(jobId));
+  const notifiedTip = session.sessionManager.getLeafId()!;
+
   agentStarts = 0;
   assert.equal((await session.navigateTree(branchATip)).cancelled, false);
   assert.equal(session.sessionManager.getLeafId(), branchATip);
+  assert.equal(runningNotices().length, 0, 'a sibling cannot see the notification');
   assert.equal(recoveryNotices(session).length, 0, 'tree navigation appends no notice');
   assert.equal(agentStarts, 0, 'tree navigation starts no model turn');
   assert.equal(session.sessionManager.getBranch().some(entry => entry.id === assistantEntry), false,
@@ -604,6 +715,7 @@ test('Tree rewind defers a cancelled Shell Job notice to the target branch next 
 
   agentStarts = 0;
   assert.equal((await session.navigateTree(branchB)).cancelled, false);
+  assert.equal(runningNotices().length, 0, 'the launch alone does not recreate its notification');
   assert.equal(recoveryNotices(session).length, 0, 'returning to branch B appends no notice');
   assert.equal(agentStarts, 0, 'returning to branch B starts no model turn');
   await session.sendCustomMessage({ customType: 'fixture-rewind-wake', content: 'Wake without a user prompt.', display: false },
@@ -616,6 +728,10 @@ test('Tree rewind defers a cancelled Shell Job notice to the target branch next 
   assert.equal(notices.length, 1, 'the next user prompt appends one notice');
   assert.equal(String(notices[0]?.content).split('\n').filter(line => line.startsWith('- ')).join('\n'),
     `- ${jobId}: cancelled`);
+  agentStarts = 0;
+  assert.equal((await session.navigateTree(notifiedTip)).cancelled, false);
+  assert.equal(runningNotices().length, 1, 'the original notification is still in its own history');
+  assert.equal(agentStarts, 0, 'returning to a notified branch never repeats its wake');
 });
 
 function presetEntries(session: AgentSession): JsonObject[] {

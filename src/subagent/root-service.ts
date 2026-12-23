@@ -68,6 +68,7 @@ interface RootServiceOptions {
 }
 
 type RootPhase = 'initializing' | 'open' | 'quiescing' | 'detached' | 'failed';
+type NotificationBoundary = 'turn' | 'passive' | 'manual-compaction';
 
 const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const errorOf = (error: unknown): Error => error instanceof Error ? error : new Error(String(error));
@@ -185,6 +186,22 @@ export class RootService implements ManagedWriteHost {
       accepting: () => this.active,
       wake: (actorId) => { if (this.#canAdmit()) return this.runner.wake(actorId); },
       deliver: (actorId, result) => this.#shellResult(actorId, result),
+      notifications: {
+        state: actorId => {
+          if (!this.#canAdmit()) return 'closed';
+          if (actorId === MAIN_ACTOR) return !this.#compaction && options.context.isIdle() ? 'idle' : 'busy';
+          const recipient = this.runner.shellRecipient(actorId);
+          return !recipient ? 'closed' : recipient.idle ? 'idle' : 'busy';
+        },
+        queued: (actorId, idle) => {
+          if (idle) this.#flushShellNotifications(actorId);
+          else if (actorId === MAIN_ACTOR && !this.#compaction) {
+            // Pi projects the entire branch per turn_end handler. Subscribe
+            // only while this root actually has a batch to hand off.
+            this.#offShellTurn ??= options.api.on('turn_end', () => this.flushMainShellNotifications());
+          }
+        },
+      },
       cancel: cancelTask,
     });
     this.listeners = new RootListener({
@@ -234,6 +251,7 @@ export class RootService implements ManagedWriteHost {
       usage: { record: (agentId, usage) => this.#recordUsage(agentId, usage) },
       work: {
         hasPending: (agentId) => this.runtime.hasActiveChildren(agentId) || this.shell.hasPending(agentId),
+        flushNotifications: agentId => this.#flushShellNotifications(agentId),
         recoveryNotice: (agentId, manager) => this.recoveryNotice(agentId, manager),
       },
       notify: (message) => this.#report(new Error(message)),
@@ -295,10 +313,12 @@ export class RootService implements ManagedWriteHost {
   readonly #socketRoot: string;
   readonly #socketDir: string;
   /** Compaction holds SDK handoff; admitted messages remain owned by this root. */
-  #compaction: { readonly promise: Promise<void>; readonly resolve: () => void } | null = null;
+  #compaction: { readonly promise: Promise<void>; readonly resolve: () => void; mainResult?: 'pending' | 'wake' } | null = null;
   readonly #mainDeliveries: Array<{ message: DeliveryCustomMessage; triggerTurn: boolean }> = [];
   readonly #mainDeliveryWakes = new WeakSet<object>();
   readonly #pendingShellReceipts = new Set<string>();
+  #offShellTurn: (() => void) | undefined;
+  #startingShellWake: { id: string; result?: ShellResult } | undefined;
   #mainDeliveryDrain: Promise<void> | null = null;
   /** The resolved nesting limit of this root's snapshot. */
   get maxDepth(): number { return this.#options.config.subagent.maxDepth; }
@@ -560,10 +580,50 @@ export class RootService implements ManagedWriteHost {
     return this.runner.liveSnapshot(jobId);
   }
 
+  flushMainShellNotifications(boundary: NotificationBoundary = 'turn'): void {
+    this.#offShellTurn?.();
+    this.#offShellTurn = undefined;
+    this.#flushShellNotifications(MAIN_ACTOR, { boundary });
+  }
+
+  #flushShellNotifications(actorId: string, { taskId, boundary }: { taskId?: string; boundary?: NotificationBoundary } = {}): void {
+    if (actorId === MAIN_ACTOR && this.#compaction !== null) return;
+    const batches = this.shell.takeNotifications(actorId, taskId);
+    if (!batches.length) return;
+    const child = actorId === MAIN_ACTOR ? undefined : this.runner.shellRecipient(actorId);
+    for (const { id, content } of batches) {
+      const message = { customType: 'async-shell-notify', content, display: true, details: { source: 'host', id } };
+      // Each handoff starts synchronously and transfers ownership before a
+      // terminal result can follow. An uncertain send must never be replayed.
+      if (actorId === MAIN_ACTOR) {
+        // Only the last batch needs to request a turn. A terminal result
+        // following the batch supplies its own wake instead.
+        const wake = boundary !== 'passive' && id === batches.at(-1)?.id && this.#canAdmit();
+        const idle = boundary === 'manual-compaction' || this.#options.context.isIdle();
+        if (wake && idle) this.#startingShellWake = { id };
+        void this.#deliverMain(message, wake, idle).catch(error => this.#report(errorOf(error)));
+      } else if (child) {
+        void this.runner.handoffCustom(child.jobId, { from: 'async-shell', ...message })
+          .catch(error => this.#report(errorOf(error)));
+      }
+    }
+  }
+
   async #shellResult(actorId: string, result: ShellResult): Promise<void | false> {
     const gate = this.#compaction;
-    if (gate !== null) await gate.promise;
+    if (gate !== null) {
+      if (actorId === MAIN_ACTOR) gate.mainResult = 'pending';
+      await gate.promise;
+    }
     this.assertOperational();
+    // Pi appends passive messages received during run preparation BEFORE
+    // the trigger. Hold only that wake's terminal result until agent_start;
+    // the ledger still owns recovery until the result reaches history.
+    if (actorId === MAIN_ACTOR && this.#startingShellWake?.id === result.id && !this.#options.context.isIdle()) {
+      this.#startingShellWake.result = result;
+      return false;
+    }
+    this.#flushShellNotifications(actorId, { taskId: result.id, boundary: 'passive' });
     const message = {
       customType: 'async-shell-result',
       content: shellText(describeShellResult(result, 'terminal')),
@@ -574,11 +634,13 @@ export class RootService implements ManagedWriteHost {
       if (this.#shellLedger !== undefined && result.status !== 'running' && result.status !== 'internal_error') {
         this.#pendingShellReceipts.add(result.id);
       }
-      await this.#deliverMain(message, this.#canAdmit());
+      const idle = gate?.mainResult === 'wake' || this.#options.context.isIdle();
+      if (gate) delete gate.mainResult;
+      await this.#deliverMain(message, this.#canAdmit(), idle);
       if (this.#options.context.isIdle()) this.acknowledgeMainShellResults();
       return false;
     }
-    const job = this.runtime.jobs().jobs.find(item => item.agentId === actorId && item.status === 'running');
+    const job = this.runner.shellRecipient(actorId);
     // Cancellation may already have closed input before surface shutdown
     // revokes the lease. Keep that result in task logs; never revive a cancelled
     // Actor just to consume its command's terminal event.
@@ -644,8 +706,14 @@ export class RootService implements ManagedWriteHost {
     await this.#deliverMain(message, triggerTurn && this.#canAdmit());
   }
 
-  async #deliverMain(message: { customType: string; content: string; display: boolean; details: object }, wake: boolean): Promise<void> {
-    if (wake && !this.#options.context.isIdle()) {
+  mainAgentStarted(): void {
+    const result = this.#startingShellWake?.result;
+    this.#startingShellWake = undefined;
+    if (result) void this.#shellResult(MAIN_ACTOR, result).catch(error => this.#report(errorOf(error)));
+  }
+
+  async #deliverMain(message: { customType: string; content: string; display: boolean; details: object }, wake: boolean, idle = this.#options.context.isIdle()): Promise<void> {
+    if (wake && !idle) {
       // Escape clears the editable steer queue. Pi's passive queue instead
       // writes after the tool batch, including when the run is aborted.
       this.#mainDeliveryWakes.add(message.details);
@@ -719,11 +787,15 @@ export class RootService implements ManagedWriteHost {
     this.#compaction = { promise, resolve };
   }
 
-  endCompaction(): void {
+  endCompaction(manual = false): void {
     const gate = this.#compaction;
     if (gate === null) return;
     this.#compaction = null;
+    // Manual compaction has committed but Pi still reports non-idle. Give
+    // the first waiting result the wake so the model sees both in one run.
+    if (gate.mainResult && manual) gate.mainResult = 'wake';
     gate.resolve();
+    this.flushMainShellNotifications(gate.mainResult ? 'passive' : manual ? 'manual-compaction' : 'turn');
     this.#flushMainDeliveries();
   }
 
@@ -759,6 +831,9 @@ export class RootService implements ManagedWriteHost {
   retire(): Promise<void> {
     if (this.#retirement !== null) return this.#retirement;
     this.#phase = 'quiescing';
+    this.#startingShellWake = undefined;
+    this.#offShellTurn?.();
+    this.#offShellTurn = undefined;
     // Release the compaction hold and retain accepted messages in the original
     // context before detaching; quiescence prevents them from waking Main.
     this.endCompaction();

@@ -991,6 +991,24 @@
       ]
     },
     {
+      "id": "async-shell.notify",
+      "kind": "design",
+      "docs": [
+        {
+          "path": "docs/dev/async-shell.md",
+          "heading": "## 运行中通知"
+        }
+      ],
+      "tests": [
+        "test/typed/async-shell-notifications.test.ts",
+        "test/typed/async-shell-host.test.ts",
+        "test/typed/async-shell-observation-start.test.ts",
+        "test/typed/result-rendering.test.ts",
+        "test/typed/harness-rpc-application.test.ts",
+        "test/async-shell-sdk.test.mjs"
+      ]
+    },
+    {
       "id": "async-shell.resume-evidence",
       "kind": "design",
       "docs": [

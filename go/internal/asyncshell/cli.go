@@ -22,6 +22,8 @@ var Usage = strings.Join([]string{
 	"pi-job send <id> [--enter]   (literal stdin bytes; --enter adds one Enter key)",
 	"pi-job key <id> <key>",
 	"pi-job cancel <id>",
+	"pi-job notify [--time] [--key <key>] [--] <message|->",
+	"pi-job notify [--time] --if-idle [--] [message|-]",
 	"pi-job __host <create|cancel|send|key> ...   (host protocol; one JSON result on stdout)",
 	"pi-job __host cancel <id> --status   (terminal state only; never consumes output)",
 }, "\n")
@@ -217,6 +219,8 @@ func run(argv []string, machine bool) (err error) {
 			callID = os.Getenv("PI_ASYNC_SHELL_CALL_ID")
 		}
 		_ = os.Unsetenv("PI_ASYNC_SHELL_CALL_ID")
+		// A nested launch must not inherit the calling Job's identity.
+		_ = os.Unsetenv(TaskIDEnv)
 		options := CreateTaskOptions{
 			Argv: parsed.Argv, Cwd: parsed.Cwd, TimeoutMs: parsed.TimeoutMs, WaitMs: parsed.WaitMs,
 			Pipe: parsed.Pipe, Foreground: parsed.Foreground, Host: machine, CallID: callID,
@@ -227,6 +231,8 @@ func run(argv []string, machine bool) (err error) {
 			return taskErr
 		}
 		return report(result, machine)
+	case "notify":
+		return notify(rest)
 	case "poll":
 		id := ""
 		if len(rest) > 0 {
@@ -470,18 +476,24 @@ func Main(fullArgv []string) (exitCode int) {
 		argv = fullArgv[1:]
 	}
 	machine := len(argv) > 0 && argv[0] == "__host"
+	// notify reports only through its exit code, for success and failure alike.
+	silent := !machine && len(argv) > 0 && argv[0] == "notify"
 	if machine {
 		argv = argv[1:]
 	}
 	internal := len(argv) > 0 && (argv[0] == "__run" || argv[0] == "__monitor")
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			writeMainError(internal, aserr.AsError(recovered))
+			if !silent {
+				writeMainError(internal, aserr.AsError(recovered))
+			}
 			exitCode = 1
 		}
 	}()
 	if err := run(argv, machine); err != nil {
-		writeMainError(internal, err)
+		if !silent {
+			writeMainError(internal, err)
+		}
 		return 1
 	}
 	return 0

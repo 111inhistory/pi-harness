@@ -221,6 +221,16 @@ export class NativeJobRunner {
     }
   }
 
+  /** A parked Job is running but can accept a wake without a second model loop. */
+  shellRecipient(agentId: string): { jobId: string; idle: boolean } | undefined {
+    for (const live of this.#jobs.values()) {
+      if (live.agentId === agentId && !live.closed) {
+        return { jobId: live.jobId, idle: live.wake !== null && live.pending.length === 0 };
+      }
+    }
+    return undefined;
+  }
+
   /** The installed child surface of an actor's live run (capability parent scope). */
   childScope(agentId: string): NativeChildApi | null {
     for (const live of this.#jobs.values()) {
@@ -698,6 +708,7 @@ export class NativeJobRunner {
           // Track msg_write presence before observers run; the guard must see
           // the same turn this event belongs to.
           live.writes.observe(event);
+          if (event.type === 'turn_end' && !live.cancelled) deps.work.flushNotifications?.(live.agentId);
           // Execution status reads the earliest active tool start. Identity is
           // the SDK toolCallId, so parallel calls keep independent start clocks
           // and one call ending never hides another.
@@ -868,6 +879,9 @@ async function drainLiveMessages(
     if (live.cancelled) return;
     while (live.steers.size > 0) await Promise.all([...live.steers]);
     if (live.cancelled) return;
+    // Also take arrivals between the last turn boundary and parking. Idle
+    // handoff synchronously appends to live.pending before the snapshot.
+    work.flushNotifications?.(live.agentId);
     const parked = takeParkedMessages(session);
     const buffered = live.pending.splice(0);
     if (parked.length === 0 && buffered.length === 0) {

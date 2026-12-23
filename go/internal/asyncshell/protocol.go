@@ -3,7 +3,7 @@ package asyncshell
 // protocol.go translates the TYPE portion of src/async-shell/protocol.ts that the
 // Go side needs to emit. The inbound frame VALIDATORS in protocol.ts stay in TS
 // (host-side admission); only the wire types/constants are translated here so the
-// Go engine can build register/complete frames with the exact JSON shape.
+// Go engine can build register, notify and complete frames with the exact JSON shape.
 
 // AsyncShellKind is the frame discriminator (TS: ASYNC_SHELL_KIND).
 const AsyncShellKind = "async-shell"
@@ -97,4 +97,17 @@ type AsyncShellCompleteFrame struct {
 	ID        string      `json:"id"`
 	Notify    bool        `json:"notify"`
 	Result    ShellResult `json:"result"`
+}
+
+// AsyncShellNotifyFrame is TS `interface AsyncShellNotifyFrame`.
+type AsyncShellNotifyFrame struct {
+	Kind      string `json:"kind"`
+	AgentID   string `json:"agentId"`
+	Token     string `json:"token"`
+	Operation string `json:"operation"`
+	ID        string `json:"id"`
+	Message   string `json:"message,omitempty"`
+	Key       string `json:"key,omitempty"`
+	IfIdle    bool   `json:"ifIdle"`
+	Time      bool   `json:"time"`
 }

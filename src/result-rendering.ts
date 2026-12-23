@@ -45,9 +45,10 @@ function fold(component: Component, expanded: boolean, theme: Theme, onToggle?: 
   };
 }
 
+const safe = (text: string): string => stripVTControlCharacters(text).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\r\uFFF9-\uFFFB]/g, '');
+
 const renderResult: NonNullable<ToolDefinition['renderResult']> = (result, options, theme, context) => {
-  const blocks = result.content.filter(part => part.type === 'text').map(part =>
-    stripVTControlCharacters(part.text).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\r\uFFF9-\uFFFB]/g, ''));
+  const blocks = result.content.filter(part => part.type === 'text').map(part => safe(part.text));
   if (!getCapabilities().images || !context.showImages) {
     for (const image of result.content.filter(part => part.type === 'image')) {
       blocks.push(imageFallback(image.mimeType, getImageDimensions(image.data, image.mimeType) ?? undefined));
@@ -59,7 +60,6 @@ const renderResult: NonNullable<ToolDefinition['renderResult']> = (result, optio
 /** Only the already bounded output body folds: status and recovery hints stay visible. */
 export function renderShellPresentation(view: ShellPresentation, expanded: boolean, theme: Theme, onToggle?: (expanded: boolean) => void): Component {
   const box = new Box(0, 0);
-  const safe = (text: string): string => stripVTControlCharacters(text).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\r\uFFF9-\uFFFB]/g, '');
   if (view.summary) box.addChild(new Text(theme.fg('toolTitle', safe(view.summary)), 0, 0));
   if (view.message) box.addChild(new Text(theme.fg('warning', safe(view.message)), 0, 0));
   const body = fold(new Text(theme.fg('toolOutput', safe(view.output)), 0, 0), expanded, theme, onToggle, view.terminal);
@@ -71,7 +71,7 @@ export function renderShellPresentation(view: ShellPresentation, expanded: boole
   });
 }
 
-function createDeliveryRenderer(): MessageRenderer<DeliveryCustomMessage['details'] | { source: 'host'; result: ShellResult }> {
+function createDeliveryRenderer(): MessageRenderer<DeliveryCustomMessage['details'] | { source: 'host'; result: ShellResult } | { source: 'host'; id: string }> {
   // CustomMessageComponent rebuilds renderers on invalidation. Keep pointer state
   // per message across those rebuilds; a changed Ctrl+O state takes precedence.
   const states = new WeakMap<object, { expanded: boolean; globalExpanded: boolean }>();
@@ -92,10 +92,16 @@ function createDeliveryRenderer(): MessageRenderer<DeliveryCustomMessage['detail
         expanded => { current.expanded = expanded; }));
       return box;
     }
-    const title = !details || 'result' in details ? message.customType : `${details.sourceId} · round ${details.round}`;
-    box.addChild(new Text(theme.fg('customMessageLabel', theme.bold(`[${title}]`)), 0, 0));
-    box.addChild(new Spacer(1));
-    const content = new Markdown(text, 0, 0, getMarkdownTheme(), { color: line => theme.fg('customMessageText', line) });
+    const notice = message.customType === 'async-shell-notify';
+    if (!notice) {
+      const title = details && 'sourceId' in details ? `${details.sourceId} · round ${details.round}` : message.customType;
+      box.addChild(new Text(theme.fg('customMessageLabel', theme.bold(`[${title}]`)), 0, 0));
+      box.addChild(new Spacer(1));
+    }
+    // The Job header and continuation indentation are literal plain text.
+    const content = notice
+      ? new Text(theme.fg('customMessageText', safe(text)), 0, 0)
+      : new Markdown(text, 0, 0, getMarkdownTheme(), { color: line => theme.fg('customMessageText', line) });
     const body = fold(content, current.expanded, theme, expanded => { current.expanded = expanded; });
     box.addChild(body);
     return new MouseRegion(box, event => {
@@ -113,4 +119,5 @@ export function installResultRendering(pi: Pick<ExtensionAPI, 'registerToolRende
   });
   pi.registerMessageRenderer(DELIVERY_CUSTOM_TYPE, createDeliveryRenderer());
   pi.registerMessageRenderer('async-shell-result', createDeliveryRenderer());
+  pi.registerMessageRenderer('async-shell-notify', createDeliveryRenderer());
 }

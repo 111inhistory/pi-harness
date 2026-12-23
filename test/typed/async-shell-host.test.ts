@@ -26,11 +26,16 @@ function fixture(options: {
   deliver?: () => Promise<void | false>;
   cancel?: () => Promise<NativeCancelStatus>;
   settle?: (job: { readonly id: string }) => void;
+  state?: () => 'idle' | 'busy' | 'closed';
 } = {}) {
   const events: string[] = [];
   const host = new AsyncShellHost({
     accepting: () => true,
     mainAddress: () => '/tmp/project/main.sock',
+    notifications: {
+      state: options.state ?? (() => 'busy'),
+      queued: (actor, idle) => { if (idle) events.push(`notify:${actor}`); },
+    },
     deliver: async owner => { events.push(`deliver:${owner}`); return options.deliver?.(); },
     wake: owner => { events.push(`wake:${owner}`); },
     cancel: async () => { events.push('cancel'); return options.cancel === undefined ? cancelled : options.cancel(); },
@@ -43,6 +48,49 @@ function fixture(options: {
   return { host, events, frame };
 }
 
+test('running notifications belong to one lease, one Job and one pending batch', async () => {
+  let state: 'idle' | 'busy' | 'closed' = 'busy';
+  const { host, frame, events } = fixture({ state: () => state });
+  const a = frame('main');
+  const b = { ...a, id: 'job_22222222', directory: path.join(path.dirname(directory), 'job_22222222') };
+  const notify = { ...a, operation: 'notify', message: 'ready', key: 'state' };
+  await assert.rejects(host.receive('main', notify));
+  await host.receive('main', a);
+  await host.receive('main', b);
+  await assert.rejects(host.receive('main', { ...notify, token: 'wrong' }));
+  await assert.rejects(host.receive('sub_1', notify));
+  await host.receive('main', { ...notify, id: b.id, message: 'other' });
+  await host.receive('main', notify);
+  await host.receive('main', { ...a, operation: 'notify', ifIdle: true });
+  assert.deepEqual(events, []);
+  assert.deepEqual(host.takeNotifications('main', a.id), [{ id, content: `Job ${id} notifications:\n\n[state] ready` }]);
+  assert.deepEqual(host.takeNotifications('main'), [{ id: b.id, content: `Job ${b.id} notifications:\n\n[state] other` }]);
+  state = 'idle';
+  await host.receive('main', { ...a, operation: 'notify', ifIdle: true });
+  assert.deepEqual(events, ['notify:main']);
+  assert.match(host.takeNotifications('main')[0]!.content, /requested attention/);
+  state = 'closed';
+  await assert.rejects(host.receive('main', { ...a, operation: 'notify', ifIdle: true }));
+  await host.close();
+});
+
+test('only natural synchronous completion retains the batch after task release; no late or replayed notifications', async () => {
+  for (const status of ['completed', 'failed', 'cancelled', 'timed_out', 'internal_error'] as const) {
+    const { host, frame } = fixture();
+    const a = frame('main');
+    await host.receive('main', a);
+    const note = { ...a, operation: 'notify', message: 'summary' };
+    await host.receive('main', note);
+    await host.receive('main', { ...a, operation: 'complete', notify: false,
+      result: { ...result, status, ...(status === 'internal_error' ? { message: 'cleanup not confirmed' } : {}) } });
+    assert.equal(host.hasPending('main'), false);
+    await assert.rejects(host.receive('main', note));
+    assert.equal(host.takeNotifications('main').length, status === 'completed' || status === 'failed' ? 1 : 0, status);
+    assert.deepEqual(host.takeNotifications('main'), []);
+    await host.close();
+  }
+});
+
 test('completion stays owned until its result is queued, then releases the same Agent', async () => {
   const gate = deferred();
   const { host, events, frame } = fixture({ deliver: () => gate.promise });
@@ -51,6 +99,7 @@ test('completion stays owned until its result is queued, then releases the same 
   assert.equal(host.hasPending('sub_1'), true);
   assert.equal(host.hasPending('Main'), false);
   const delivery = host.receive('sub_1', { ...register, operation: 'complete', notify: true, result });
+  await assert.rejects(host.receive('sub_1', { ...register, operation: 'notify', message: 'late' }));
   assert.equal(host.hasPending('sub_1'), true);
   assert.deepEqual(events, ['deliver:sub_1']);
   gate.resolve();
@@ -113,9 +162,11 @@ test('execution tokens isolate recipients and fence revoked execution callbacks'
   await assert.rejects(host.receive('sub_1', { ...old, directory: '/tmp/project/foreign-task' }), /does not match/);
   assert.equal(host.hasPending('sub_1'), false);
   await host.receive('sub_1', old);
+  await host.receive('sub_1', { ...old, operation: 'notify', message: 'old lease' });
   await host.release('sub_1');
   const next = frame('sub_1');
   assert.notEqual(next.token, old.token);
+  assert.deepEqual(host.takeNotifications('sub_1'), [], 'a new execution never inherits an old batch');
   await assert.rejects(host.receive('sub_1', old), /no longer owns/);
   await assert.rejects(host.receive('sub_1', { ...next, operation: 'complete', notify: true, result }), /Unknown async shell/);
   await host.close();
@@ -143,6 +194,7 @@ test('retiring execution retains its resource fence until task cancellation fini
   await host.receive('sub_1', register);
   const retiring = host.release('sub_1');
   assert.throws(() => host.environment('sub_1'), /still retiring/);
+  await assert.rejects(host.receive('sub_1', { ...register, operation: 'notify', message: 'late' }));
   await host.receive('sub_1', { ...register, operation: 'complete', notify: true, result });
   assert.deepEqual(events, ['cancel'], 'retirement accepts cleanup without another model turn');
   assert.equal(host.hasPending('sub_1'), true);
@@ -227,7 +279,7 @@ test('resume evidence is dropped here only when the handoff keeps no settling ri
 
 test('native shell still executes when callback IPC is unavailable and clears inherited leases', async t => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'shell-without-ipc-'));
-  const keys = ['PI_CODING_AGENT_DIR', 'PI_AGENT_ID', 'PI_AGENT_SOCKET', 'PI_ASYNC_SHELL_TOKEN', 'PI_ASYNC_SHELL_ROOT', 'PI_ASYNC_SHELL_HOST_ERROR'] as const;
+  const keys = ['PI_CODING_AGENT_DIR', 'PI_AGENT_ID', 'PI_AGENT_SOCKET', 'PI_ASYNC_SHELL_TOKEN', 'PI_ASYNC_SHELL_TASK_ID', 'PI_ASYNC_SHELL_ROOT', 'PI_ASYNC_SHELL_HOST_ERROR'] as const;
   const previous = keys.map(key => process.env[key]);
   t.after(async () => {
     keys.forEach((key, index) => {
@@ -255,7 +307,7 @@ test('native shell still executes when callback IPC is unavailable and clears in
     assert.notEqual(answer.isError, true);
     const text = answer.content.filter(item => item.type === 'text').map(item => item.text).join('');
     assert.deepEqual(JSON.parse(text), {
-      PI_AGENT_ID: null, PI_AGENT_SOCKET: null, PI_ASYNC_SHELL_TOKEN: null, PI_ASYNC_SHELL_ROOT: null,
+      PI_AGENT_ID: null, PI_AGENT_SOCKET: null, PI_ASYNC_SHELL_TOKEN: null, PI_ASYNC_SHELL_TASK_ID: null, PI_ASYNC_SHELL_ROOT: null,
       PI_ASYNC_SHELL_HOST_ERROR: 'fixture IPC endpoint unavailable',
     });
     // Native fallback keeps Pi's own result fields but adds the same status
