@@ -106,6 +106,22 @@ return answer
 
 `image(block)` 不向脚本返回路径。宿主在每张展示图片前附上临时路径、格式和大小，同次执行中相同图片只写一份。临时文件按随机名排他创建，POSIX 权限为 `0600`，Windows 继承临时目录 ACL。支持 PNG、JPEG、GIF 和 WebP。沙盒先限制单次输出的文本与 base64 总计最多 16,777,216 个字符，宿主解码另限每张 16 MiB。临时保存失败时仍展示图片并说明原因，不重新生成。
 
+`await saveImage(path, block)` 是 Codemode 全局函数，可直接保存任意来源的标准图片块，不调用模型、不展示图片。会话未提供工作目录时拒绝保存。相对路径按会话工作目录解析，父目录须已存在。宿主用 `wx` 排他创建目标，已有文件或符号链接均不覆盖；并发写同一路径时最多一个创建成功。文件权限沿用系统 umask 或目标目录 ACL。成功返回 `{ path, mimeType, bytes }`，分别是绝对路径、实际格式和字节数。
+
+```js
+const pic = await importModule("gen_image").generate("雪山日出")
+const ext = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" }
+const saved = await saveImage(`cover.${ext[pic.mimeType]}`, pic)
+store("cover", saved.path)
+return saved
+```
+
+显式保存校验 base64、解码大小（最多 16 MiB）、文件签名、声明的 MIME 和目标扩展名。JPEG 可用 `.jpg` 或 `.jpeg`。校验不通过就拒绝写入，不转码。这些检查用于识别格式，不保证整张图片可解码或内容安全。
+
+脚本启动时必须能调用 Pi 内置 `write`，保存时仍须满足当前启用状态、黑名单和作用域限制。同名替代工具不能授予此权限。**`saveImage()` 不执行 `write`，因此第三方仅为 `write` 注册的 `tool_call` 审批和路径规则不适用。** 父目录按系统文件路径规则解析，不限制在工作区内。需要禁止显式保存时应撤销内置 `write` 的执行资格。
+
+取消或写入失败时宿主尝试清理本次创建的未完成文件。进程被强制终止或清理失败时可能残留文件。成功写入后即使脚本随后失败，文件也会保留，但 Store 更改不提交。结果不明时先检查目标，不自动重发模型请求。
+
 后续脚本可用 `await tools.read({ path })` 读回图片，或用 `store("cover", path)` 保留路径。读取受当前工具权限约束；Pi 可能缩放或转码，即使尺寸不变也应以返回块的 `mimeType` 为准。回溯不会撤销写入，分叉不会复制文件，重开会话不重建文件。临时文件可能被清理，路径失效时读取失败，不重放模型请求。
 
 ### 本地与远端分流

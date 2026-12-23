@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
@@ -188,6 +188,52 @@ function scriptJson<T>(result: unknown): T {
 function isBlocked(verdict: unknown): verdict is { block: true; reason?: string } {
   return typeof verdict === 'object' && verdict !== null && (verdict as { block?: unknown }).block === true;
 }
+
+test('saveImage requires native write in the script snapshot and rechecks current eligibility', async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), 'pi-save-admission-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const host = createHostHarness({ cwd, mode: 'only' });
+  capabilityExtension(host.pi, { discovery: false, config: DEFAULT_HARNESS_CONFIG });
+  const base = ['codemode', 'change_access'];
+  const writable = [...base, 'write'];
+  const write = {
+    name: 'write', label: 'write', description: 'Write text', sourceInfo: { source: 'builtin' },
+    parameters: { type: 'object' as const, properties: {} },
+    execute: async () => assert.fail('saveImage must not execute text write'),
+  };
+  host.pi.registerTool(write);
+  let change: () => void;
+  host.pi.registerTool({
+    name: 'change_access', label: 'change', description: 'Change access during a script',
+    parameters: { type: 'object', properties: {} },
+    async execute() { change(); return { content: [], details: {} }; },
+  });
+  const save = (name: string) => `return await saveImage(${JSON.stringify(`${name}.gif`)}, {
+    type: 'image', mimeType: 'image/gif', data: 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='
+  });`;
+  const denied = async (name: string, action: () => void) => {
+    change = action;
+    const result = await host.runCodemode(name, `await tools.change_access({}); ${save(name)}`);
+    assert.match(scriptText(result), /saveImage.*built-in write/);
+  };
+  host.pi.setActiveTools(base);
+  await denied('late', () => host.pi.setActiveTools(writable));
+  const next = await host.runCodemode('next', save('next'));
+  assert.equal(scriptJson<{ path: string }>(next).path, path.join(cwd, 'next.gif'));
+  const relative = path.relative(process.cwd(), path.join(cwd, 'no-cwd'));
+  const noCwd = await host.definitions.get('codemode')!.execute('no-cwd', { code: save(relative) },
+    undefined, undefined, { ...host.makeCtx(), cwd: '' });
+  assert.match(scriptText(noCwd), /saveImage.*session cwd/);
+  await denied('disabled', () => host.pi.setActiveTools(base));
+  host.pi.setActiveTools(writable);
+  await denied('replaced', () => host.pi.registerTool({ ...write, sourceInfo: { source: 'extension' } } as ToolDefinition));
+  host.pi.registerTool(write);
+  const parent = createHostHarness();
+  await denied('scope', () => setCapabilityParent(host.pi, parent.pi, ['write']));
+  setCapabilityParent(host.pi, parent.pi);
+  await denied('blacklist', () => host.pi.appendEntry(TOOL_BLACKLIST_RECORD, { version: 1, add: ['write'] }));
+  assert.deepEqual(await readdir(cwd), ['next.gif']);
+});
 
 test('Probe 1: surface matrix enforced at both top-level tool_call and Codemode nested execution', async () => {
   const host = createHostHarness({

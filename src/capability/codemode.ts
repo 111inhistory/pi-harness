@@ -9,6 +9,7 @@ import {
   type ExtensionContext,
   type ExtensionToolContext,
   type PendingNamespace,
+  type ToolInfo,
 } from '@earendil-works/pi-coding-agent';
 import {
   CODEMODE_SOURCE_GRAMMAR,
@@ -33,7 +34,7 @@ import {
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
 import { combineModelUsage } from '../model-usage.ts';
-import { displayImages } from './codemode-images.ts';
+import { displayImages, saveImage } from './codemode-images.ts';
 import { DEFAULT_HARNESS_CONFIG, type HarnessConfig, type HarnessConfigProvider } from '../harness-config.ts';
 import { promptString } from '../prompt-text.ts';
 import { planNoSchema } from './lazy-schemas.ts';
@@ -218,6 +219,10 @@ function textOf(value: AgentToolResult<unknown>): string {
 function argsOf(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new Error('Expected function arguments.');
   return value;
+}
+
+function hasNativeWrite(tools: readonly ToolInfo[]): boolean {
+  return tools.some(tool => tool.name === 'write' && tool.sourceInfo?.source === 'builtin');
 }
 
 function modelType(value: unknown): ModelType {
@@ -623,13 +628,11 @@ export function installCapabilityCodemode(
         const parsed = parseCodemodeSource(input.code);
         const moduleSpecifiers = staticModuleSpecifiers(parsed.code);
         const deadline = parsed.options.timeoutMs === undefined ? Infinity : started + parsed.options.timeoutMs;
-        const needsWorkspaceCwd = moduleSpecifiers.some((specifier) => specifier.startsWith('.'));
-        if (needsWorkspaceCwd && (typeof ctx.cwd !== 'string' || ctx.cwd.length === 0)) {
+        const sessionCwd = typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? ctx.cwd : undefined;
+        if (sessionCwd === undefined && moduleSpecifiers.some((specifier) => specifier.startsWith('.'))) {
           throw new Error('Codemode workspace modules require a session cwd.');
         }
-        const moduleRegistry = preparePresetModules(
-          typeof ctx.cwd === 'string' && ctx.cwd.length > 0 ? ctx.cwd : undefined,
-        );
+        const moduleRegistry = preparePresetModules(sessionCwd);
         const modules = moduleRegistry.list();
 
         const catalogInputs = () => {
@@ -751,6 +754,7 @@ export function installCapabilityCodemode(
           return snapshot;
         };
         const sandboxTools = snapshot.visibleTools.flatMap((entry) => entry.tool === undefined ? [] : [entry.tool]);
+        const startedWithWrite = sandboxTools.some(tool => tool.name === 'write') && hasNativeWrite(initialRegistered);
 
         const calls: { id: string; name: string; args: string; status: 'running' | CodemodeNestedCallStatus; durationMs?: number; error?: string }[] = [];
         const publish = () => onUpdate?.({
@@ -938,6 +942,23 @@ export function installCapabilityCodemode(
                   const [ms] = argsOf(value);
                   await sleepForCodemode(ms, sleepSignal, execController.signal, deadline);
                   return undefined;
+                },
+              },
+              {
+                name: 'saveImage',
+                spread: true,
+                execute(value, { signal: saveSignal }) {
+                  execController.signal.throwIfAborted();
+                  if (performance.now() >= deadline) throw new Error('saveImage() exceeded the script deadline.');
+                  // This is a host operation, not a nested text write. Never derive
+                  // local filesystem authority from a replacement tool named write.
+                  if (!startedWithWrite || !pi.getActiveTools().includes('write') || !hasNativeWrite(pi.getAllTools())
+                      || !ctx.tools.some(tool => tool.name === 'write') || !permitsFor(ctx)('write')) {
+                    throw new Error('saveImage() requires the built-in write tool to be available to this script.');
+                  }
+                  if (sessionCwd === undefined) throw new Error('saveImage() requires a session cwd.');
+                  const [target, block] = argsOf(value);
+                  return saveImage(sessionCwd, target, block, saveSignal);
                 },
               },
               ...modelGlobals(ctx, config, addUsage),

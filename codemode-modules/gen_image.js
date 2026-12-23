@@ -1,7 +1,7 @@
 /**
  * `const { generate } = importModule("gen_image")`
  * `generate(prompt, { images?, aspectRatio?, size? }?)` returns the first image block.
- * `image(block)` displays it.
+ * `image(block)` displays it; `await saveImage(path, block)` saves it without overwriting.
  * Store: `image.models` overrides global [{provider,id}]; [] disables. `image.options` sets aspectRatio/size defaults; call overrides.
  */
 'use strict';

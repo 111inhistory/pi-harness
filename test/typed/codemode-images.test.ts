@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, win32 } from 'node:path';
 import test from 'node:test';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 import {
   MAX_IMAGE_BYTES,
   decodeImage,
   displayImages,
+  saveImage,
 } from '../../src/capability/codemode-images.ts';
 
 // The same 2x2 solid color encoded in each accepted format.
@@ -170,6 +171,196 @@ test('displayImages honors an aborted signal without writing a temp file', async
   assert.deepEqual(collectSavedPaths(result), []);
 });
 
+test('saveImage writes exact bytes to relative and absolute targets with default mode', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const nested = join(root, 'nested');
+  await mkdir(nested);
+  const signal = new AbortController().signal;
+
+  const relative = join('nested', 'cover.PNG');
+  const pngResult = await saveImage(root, relative, imageBlock(PNG_BYTES, 'image/png'), signal);
+  assert.deepEqual(pngResult, {
+    path: join(root, relative),
+    mimeType: 'image/png',
+    bytes: PNG_BYTES.length,
+  });
+  assert.deepEqual(await readFile(pngResult.path), PNG_BYTES);
+  if (process.platform !== 'win32') {
+    const info = await stat(pngResult.path);
+    assert.equal(info.mode & 0o777, 0o666 & ~process.umask());
+  }
+
+  const absolute = join(root, 'absolute.jpeg');
+  const jpegResult = await saveImage(root, absolute, imageBlock(JPEG_BYTES, 'image/jpeg'), signal);
+  assert.deepEqual(jpegResult, {
+    path: absolute,
+    mimeType: 'image/jpeg',
+    bytes: JPEG_BYTES.length,
+  });
+  assert.deepEqual(await readFile(absolute), JPEG_BYTES);
+});
+
+test('saveImage requires an existing parent and validates path and block before writing', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-invalid-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const png = imageBlock(PNG_BYTES, 'image/png');
+
+  await assert.rejects(saveImage(root, join('missing', 'cover.png'), png, signal), { code: 'ENOENT' });
+  await assert.rejects(stat(join(root, 'missing')), { code: 'ENOENT' });
+
+  for (const invalid of ['', '   ', null, 17, {}, '\0.png']) {
+    await assert.rejects(saveImage(root, invalid, png, signal), /path/i);
+  }
+
+  await assert.rejects(saveImage(root, 'cover.jpg', png, signal), /must end with \.png/);
+  await assert.rejects(stat(join(root, 'cover.jpg')), { code: 'ENOENT' });
+
+  await assert.rejects(
+    saveImage(root, 'cover.png', { type: 'image', data: '***', mimeType: 'image/png' }, signal),
+    /not valid base64/,
+  );
+  await assert.rejects(stat(join(root, 'cover.png')), { code: 'ENOENT' });
+});
+
+test('saveImage never overwrites and competing exclusive creates have one winner', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-race-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const firstBytes = Buffer.concat([PNG_BYTES, Buffer.from('first')]);
+  const secondBytes = Buffer.concat([PNG_BYTES, Buffer.from('second')]);
+  const target = join(root, 'race.png');
+
+  const [first, second] = await Promise.allSettled([
+    saveImage(root, 'race.png', imageBlock(firstBytes, 'image/png'), signal),
+    saveImage(root, 'race.png', imageBlock(secondBytes, 'image/png'), signal),
+  ]);
+  const outcomes = [first, second];
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+  const rejected = outcomes.find((outcome) => outcome.status === 'rejected');
+  assert.ok(rejected && rejected.status === 'rejected');
+  assert.equal(rejected.reason.code, 'EEXIST');
+
+  const expected = first.status === 'fulfilled' ? firstBytes : secondBytes;
+  assert.deepEqual(await readFile(target), expected);
+
+  await assert.rejects(saveImage(root, 'race.png', imageBlock(PNG_BYTES, 'image/png'), signal), { code: 'EEXIST' });
+  assert.deepEqual(await readFile(target), expected);
+});
+
+test('saveImage does not follow or overwrite symlinks', { skip: process.platform === 'win32' }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-link-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const original = join(root, 'original.png');
+  await writeFile(original, PNG_BYTES);
+  const link = join(root, 'link.png');
+  await symlink(original, link);
+
+  await assert.rejects(
+    saveImage(root, 'link.png', imageBlock(Buffer.concat([PNG_BYTES, Buffer.from('x')]), 'image/png'), signal),
+    { code: 'EEXIST' },
+  );
+  assert.deepEqual(await readFile(original), PNG_BYTES);
+  assert.equal((await lstat(link)).isSymbolicLink(), true);
+
+  const danglingTarget = join(root, 'missing-target.png');
+  const danglingLink = join(root, 'dangling.png');
+  await symlink(danglingTarget, danglingLink);
+  await assert.rejects(saveImage(root, 'dangling.png', imageBlock(PNG_BYTES, 'image/png'), signal), { code: 'EEXIST' });
+  assert.equal((await lstat(danglingLink)).isSymbolicLink(), true);
+  await assert.rejects(stat(danglingTarget), { code: 'ENOENT' });
+});
+
+test('saveImage accepts special path characters', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-paths-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const directory = '目录 一';
+  await mkdir(join(root, directory));
+  const special = join(directory, '雪山 图 (1).png');
+  const saved = await saveImage(root, special, imageBlock(PNG_BYTES, 'image/png'), signal);
+  assert.equal(saved.path, join(root, special));
+  assert.deepEqual(await readFile(saved.path), PNG_BYTES);
+});
+
+test('saveImage rejects Windows device names, streams, and namespaces', { skip: process.platform !== 'win32' }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-paths-win-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const png = imageBlock(PNG_BYTES, 'image/png');
+  for (const dangerous of [
+    'image.png:stream.png',
+    'CON.png',
+    join('nested', 'nul.png'),
+    '\\\\?\\C:\\tmp\\image.png',
+    '\\\\.\\C:\\tmp\\image.png',
+    '\\??\\C:\\tmp\\image.png',
+  ]) {
+    await assert.rejects(saveImage(root, dangerous, png, signal), /device|stream|namespace/i);
+  }
+  assert.deepEqual(await readdir(root), []);
+});
+
+test('saveImage allows POSIX names that resemble Windows devices or streams', { skip: process.platform === 'win32' }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-paths-posix-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = new AbortController().signal;
+  const png = imageBlock(PNG_BYTES, 'image/png');
+  for (const name of ['CON.png', 'image.png:stream.png']) {
+    const saved = await saveImage(root, name, png, signal);
+    assert.equal(saved.path, join(root, name));
+    assert.deepEqual(await readFile(saved.path), PNG_BYTES);
+  }
+});
+
+test('saveImage checks cancellation and removes its own partial file', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-abort-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const png = imageBlock(PNG_BYTES, 'image/png');
+  const isAbort = (error: unknown) => (error as { name?: unknown }).name === 'AbortError';
+
+  const cancelledBefore = new AbortController();
+  cancelledBefore.abort();
+  await assert.rejects(saveImage(root, 'before.png', png, cancelledBefore.signal), isAbort);
+  await assert.rejects(stat(join(root, 'before.png')), { code: 'ENOENT' });
+
+  const cancelledDuring = new AbortController();
+  const pending = saveImage(root, 'during.png', png, cancelledDuring.signal);
+  cancelledDuring.abort();
+  await assert.rejects(pending, isAbort);
+  await assert.rejects(stat(join(root, 'during.png')), { code: 'ENOENT' });
+});
+
+test('saveImage cleanup leaves a replacement file untouched', { skip: process.platform === 'win32' }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pi-codemode-save-owner-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const target = join(root, 'owned.png');
+  const probe = await open(join(root, 'probe'), 'w');
+  const proto = Object.getPrototypeOf(probe) as {
+    writeFile: (...args: unknown[]) => Promise<void>;
+  };
+  await probe.close();
+  await rm(join(root, 'probe'));
+  const originalWriteFile = proto.writeFile;
+  const replacement = Buffer.from('replacement image bytes');
+  try {
+    proto.writeFile = async function (this: unknown) {
+      await rm(target, { force: true });
+      await writeFile(target, replacement);
+      throw new Error('simulated write failure');
+    };
+    await assert.rejects(
+      saveImage(root, 'owned.png', imageBlock(PNG_BYTES, 'image/png'), new AbortController().signal),
+      /simulated write failure/,
+    );
+  } finally {
+    proto.writeFile = originalWriteFile;
+  }
+  assert.deepEqual(await readFile(target), replacement);
+});
+
 test('decodeImage validates PNG, JPEG, GIF, and WebP bytes and returns canonical metadata', () => {
   const cases = [
     { bytes: PNG_BYTES, mimeType: 'image/png', extension: '.png' },
@@ -190,6 +381,33 @@ test('decodeImage validates PNG, JPEG, GIF, and WebP bytes and returns canonical
     data: `${wrapped.data.slice(0, 12)}\n${wrapped.data.slice(12)}`,
   };
   assert.deepEqual(decodeImage(withWhitespace).bytes, PNG_BYTES);
+});
+
+test('decodeImage validates target path extensions including jpg and jpeg without writing', () => {
+  const png = imageBlock(PNG_BYTES, 'image/png');
+  const jpeg = imageBlock(JPEG_BYTES, 'image/jpeg');
+  assert.equal(decodeImage(png, join('assets', 'mascot.png')).mimeType, 'image/png');
+  assert.equal(decodeImage(png, join('assets', 'mascot.PNG')).extension, '.png');
+  assert.equal(decodeImage(jpeg, join('assets', 'mascot.jpg')).extension, '.jpg');
+  assert.equal(decodeImage(jpeg, join('assets', 'mascot.jpeg')).extension, '.jpg');
+  assert.equal(decodeImage(jpeg, join('assets', 'mascot.JPEG')).extension, '.jpg');
+
+  assert.throws(
+    () => decodeImage(png, join('assets', 'mascot.jpg')),
+    /must end with \.png/,
+  );
+  assert.throws(
+    () => decodeImage(jpeg, join('assets', 'mascot.png')),
+    /must end with \.jpg or \.jpeg/,
+  );
+  assert.throws(() => decodeImage(png, join('assets', 'mascot')), /must end with \.png/);
+  assert.throws(() => decodeImage(png, join('assets', 'mascot.bmp')), /must end with \.png/);
+});
+
+test('decodeImage validates Windows target path extensions on Windows', { skip: process.platform !== 'win32' }, () => {
+  const jpeg = imageBlock(JPEG_BYTES, 'image/jpeg');
+  assert.equal(decodeImage(jpeg, win32.join('C:\\temp\\dir.v1', 'mascot.jpeg')).extension, '.jpg');
+  assert.throws(() => decodeImage(jpeg, win32.join('C:\\temp\\dir.v1', 'mascot.png')), /must end with/);
 });
 
 test('decodeImage rejects unsupported formats, mismatched types, malformed blocks, and oversized data', () => {

@@ -1,16 +1,17 @@
 import { randomBytes } from 'node:crypto';
 import { lstat, open, unlink, type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { extname, join, resolve } from 'node:path';
 import type { ImageContent, TextContent } from '@earendil-works/pi-ai';
 
-/** Maximum decoded image size accepted for temporary display. */
+/** Maximum decoded image size accepted for temporary display or explicit save. */
 export const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_BASE64_LENGTH = 4 * Math.ceil(MAX_IMAGE_BYTES / 3);
 const TEMP_FILE_PREFIX = 'pi-codemode';
 // POSIX mode bits keep the temp file private on Unix; Windows relies on the
 // per-user temp directory and exclusive create instead.
 const TEMP_FILE_MODE = 0o600;
+const WINDOWS_DEVICE_NAMES = /^(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])(?: *\.| *$)/i;
 
 export interface DecodedImage {
   readonly bytes: Buffer;
@@ -37,9 +38,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Decode and validate one image block. Format detection uses the decoded bytes;
- * the declared mime type must agree. No file is written or transcoded here.
+ * the declared mime type must agree and a supplied target path must carry the
+ * matching extension. No file is written or transcoded here.
  */
-export function decodeImage(value: unknown): DecodedImage {
+export function decodeImage(value: unknown, path?: string): DecodedImage {
   if (!isRecord(value)) throw new TypeError('Image block must be an object.');
   if (value['type'] !== 'image') throw new TypeError('Image block must have type "image".');
   const data = value['data'];
@@ -68,6 +70,12 @@ export function decodeImage(value: unknown): DecodedImage {
   if (declaredMimeType.trim().toLowerCase() !== mimeType) {
     throw new TypeError(`Image mimeType "${declaredMimeType}" does not match the detected ${mimeType} data.`);
   }
+  if (path !== undefined) {
+    const accepted = extension === '.jpg' ? ['.jpg', '.jpeg'] : [extension];
+    if (!accepted.includes(extname(path).toLowerCase())) {
+      throw new Error(`Image target path "${path}" must end with ${accepted.join(' or ')} for ${mimeType} data.`);
+    }
+  }
   return { bytes, mimeType, extension };
 }
 
@@ -87,6 +95,24 @@ function abortReason(signal: AbortSignal): string {
   return reason === undefined ? 'aborted' : String(reason);
 }
 
+function assertSafeImagePath(path: string, target: string): void {
+  if (process.platform !== 'win32') return;
+  for (const candidate of [path, target]) {
+    const normalized = candidate.replaceAll('\\', '/');
+    if (normalized.startsWith('//?/') || normalized.startsWith('//./') || normalized.startsWith('/??/')) {
+      throw new Error('Image target path must not use a Windows device namespace.');
+    }
+    let rest = normalized;
+    if (/^[A-Za-z]:\//.test(rest)) rest = rest.slice(2);
+    if (rest.includes(':')) throw new Error('Image target path must not contain an NTFS stream.');
+    for (const segment of rest.split('/')) {
+      if (segment !== '' && WINDOWS_DEVICE_NAMES.test(segment)) {
+        throw new Error('Image target path must not use a Windows device name.');
+      }
+    }
+  }
+}
+
 async function discardOwnedFile(filePath: string, handle: FileHandle): Promise<void> {
   try {
     const opened = await handle.stat({ bigint: true });
@@ -104,7 +130,7 @@ async function writeExclusiveFile(
   filePath: string,
   bytes: Buffer,
   signal: AbortSignal,
-  mode: number,
+  mode?: number,
 ): Promise<void> {
   signal.throwIfAborted();
   const handle = await open(filePath, 'wx', mode);
@@ -116,6 +142,29 @@ async function writeExclusiveFile(
     await discardOwnedFile(filePath, handle);
     throw error;
   }
+}
+
+/**
+ * Save an image block to an explicit path, resolving relative targets against
+ * the session working directory. The target's parent must already exist and
+ * the file is created exclusively so an existing entry is never overwritten.
+ */
+export async function saveImage(
+  cwd: string,
+  path: unknown,
+  block: unknown,
+  signal: AbortSignal,
+): Promise<{ path: string; mimeType: string; bytes: number }> {
+  if (typeof path !== 'string' || path.trim() === '') {
+    throw new TypeError('Image target path must be a non-empty string.');
+  }
+  if (path.includes('\0')) throw new TypeError('Image target path must not contain NUL bytes.');
+  const target = resolve(cwd, path);
+  assertSafeImagePath(path, target);
+  signal.throwIfAborted();
+  const decoded = decodeImage(block, target);
+  await writeExclusiveFile(target, decoded.bytes, signal);
+  return { path: target, mimeType: decoded.mimeType, bytes: decoded.bytes.length };
 }
 
 async function saveTemporaryImage(item: ImageContent, signal: AbortSignal): Promise<string> {

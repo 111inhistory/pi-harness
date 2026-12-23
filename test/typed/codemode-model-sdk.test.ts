@@ -9,7 +9,7 @@ import {
 } from '@earendil-works/pi-ai';
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
-  type AgentSession,
+  type AgentSession, type ExtensionFactory,
 } from '@earendil-works/pi-coding-agent';
 import capabilityExtension from '../../src/capability/extension.ts';
 import { CALLBACK_ENV_KEYS } from '../../test-support/test-environment.mjs';
@@ -70,15 +70,15 @@ async function setup(t: TestContext, excludeTools = ['bash']) {
     } } },
   });
   const errors: unknown[] = [];
-  async function open(manager: SessionManager) {
+  async function open(manager: SessionManager, mode: 'on' | 'only' = 'on', extension?: ExtensionFactory) {
     session?.dispose();
     session = undefined;
     const settingsManager = SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false },
-      cacheWarming: 'off', codemode: { mode: 'on' }, defaultTools: ['+codemode'] });
+      cacheWarming: 'off', codemode: { mode }, defaultTools: ['+codemode'] });
     const resourceLoader = new DefaultResourceLoader({
       cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true,
       noPromptTemplates: true, noThemes: true,
-      extensionFactories: [api => { capabilityExtension(api); }],
+      extensionFactories: [api => { capabilityExtension(api); }, ...(extension ? [extension] : [])],
     });
     await resourceLoader.reload();
     assert.deepEqual(resourceLoader.getExtensions().errors, []);
@@ -115,6 +115,10 @@ test('SDK model modules use configured identities, account for calls and reuse d
   const { cwd, configure, generated, judged, errors, open, run } = fixture;
   const first = await open(SessionManager.create(cwd, path.join(cwd, 'sessions')));
   assert.ok(!first.getActiveToolNames().includes('write'));
+  const denied = await run(first, `await saveImage('excluded.png', ${JSON.stringify(png)});`);
+  assert.equal(denied.isError, true);
+  assert.match(JSON.stringify(denied.content), /saveImage.*built-in write/);
+  await assert.rejects(readFile(path.join(cwd, 'excluded.png')), { code: 'ENOENT' });
   const shown = await run(first, `
     const pic = await importModule('gen_image').generate('fox');
     const answer = await importModule('classifier').judge('fox?', {}, { images: [pic] });
@@ -174,5 +178,78 @@ test('SDK model modules use configured identities, account for calls and reuse d
   assert.equal(storeEntries(reopened).length, 0);
   assert.equal(generated.length, 2);
   assert.equal(judged.length, 1);
+  assert.deepEqual(errors, []);
+});
+
+for (const mode of ['on', 'only'] as const) {
+  test(`SDK saveImage creates a file without display or a nested write; ordinary write still runs hooks (${mode})`, async t => {
+    const fixture = await setup(t);
+    const { cwd, run, open, errors } = fixture;
+    const writes: unknown[] = [];
+    const session = await open(SessionManager.inMemory(cwd), mode, api => {
+      api.on('tool_call', event => {
+        if (event.toolName !== 'write') return;
+        writes.push(event.input);
+        return { block: true, reason: 'blocked text write' };
+      });
+    });
+    assert.equal(session.getAllTools().find(tool => tool.name === 'write')?.sourceInfo.source, 'builtin');
+    const saved = await run(session, `
+      const pic = await importModule('gen_image').generate('sunrise');
+      if ((await importModule('classifier').judge('sun?', {}, { images: [pic] })).probability > 0.5) {
+        return await saveImage('cover.png', pic);
+      }
+    `);
+    assert.match(fixture.declaration, /saveImage/);
+    assert.equal(saved.isError, false, JSON.stringify(saved.content));
+    assert.deepEqual(saved.content.map(part => part.type), ['text']);
+    assert.deepEqual((saved.details as { calls: unknown[] }).calls, []);
+    assert.deepEqual(writes, []);
+    const file = path.join(cwd, 'cover.png');
+    const bytes = Buffer.from(png.data, 'base64');
+    assert.deepEqual(await readFile(file), bytes);
+    assert.ok(saved.content[0]?.type === 'text');
+    assert.deepEqual(JSON.parse(saved.content[0].text.split('Output:\n')[1]!), {
+      path: file, mimeType: 'image/png', bytes: bytes.length,
+    });
+    const blocked = await run(session, `await tools.write({path: 'ordinary.txt', content: 'test'});`);
+    assert.equal(blocked.isError, true);
+    assert.match(JSON.stringify(blocked.content), /blocked text write/);
+    assert.deepEqual(writes, [{ path: 'ordinary.txt', content: 'test' }]);
+    await assert.rejects(readFile(path.join(cwd, 'ordinary.txt')), { code: 'ENOENT' });
+    const failed = await run(session, `
+      const saved = await saveImage('survivor.png', ${JSON.stringify(png)});
+      store('cover', saved.path);
+      throw new Error('after saving');
+    `);
+    assert.equal(failed.isError, true);
+    assert.match(JSON.stringify(failed.content), /after saving/);
+    assert.deepEqual(await readFile(path.join(cwd, 'survivor.png')), bytes);
+    assert.deepEqual(storeEntries(session), []);
+    assert.deepEqual(errors, []);
+  });
+}
+
+test('SDK replacement write remains callable but cannot grant local image writes', async t => {
+  const { cwd, run, open, errors } = await setup(t);
+  const calls: unknown[] = [];
+  const session = await open(SessionManager.inMemory(cwd), 'on', api => {
+    api.registerTool({
+      name: 'write', label: 'Remote write', description: 'Write to a fake remote.',
+      parameters: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } },
+      async execute(_id, input) {
+        calls.push(input);
+        return { content: [{ type: 'text', text: 'remote' }], details: {} };
+      },
+    });
+  });
+  const result = await run(session, `
+    await tools.write({path: 'remote.txt', content: 'x'});
+    await saveImage('local.png', ${JSON.stringify(png)});
+  `);
+  assert.equal(result.isError, true);
+  assert.match(JSON.stringify(result.content), /saveImage.*built-in write/);
+  assert.deepEqual(calls, [{ path: 'remote.txt', content: 'x' }]);
+  await assert.rejects(readFile(path.join(cwd, 'local.png')), { code: 'ENOENT' });
   assert.deepEqual(errors, []);
 });
