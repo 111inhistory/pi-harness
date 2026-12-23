@@ -32,18 +32,6 @@ Capability 按实际激活集筛选公开结果，返回失败或部分成功。
 
 这项缺陷尚未修复，也不是 `harness.json` 中的可选策略。修复需要明确 SDK 激活资格或调整记录协议；当前没有激活探针、回滚或补偿状态机。
 
-### 异步 Shell 超长单行输出使 monitor 长时间占用 CPU
-
-`go/internal/asyncshell/output.go` 的 `OutputFilter` 在 `visible` 中按字符执行 `f.line += string(char)`（`output.go:168` 的 tab 分支同样）。Go 字符串不可变，长度为 L 的单行需要复制约 L²/2 字节；命令输出包含数 MB 的单行（例如 `rg` 命中压缩 JSON 文件中的一行）时，monitor 会在 `go/internal/asyncshell/tmux.go` 的 `pump()` 内持续占用 CPU，直到遇到换行才把文本写入 `output.log`。
-
-在线观察到的两个 bash Job（输出各含 3 条约 1.5 MB 的单行）在子进程退出后分别耗时 361.6 s 与 784.7 s 才完成 finalize：`exit.json` 在子进程退出后立即落盘，而 `output.log`、`state.json` 与 `closed` 直到过滤结束才写出，期间 monitor 进程持续消耗 CPU。两条 Job 的耗时比值（2.17）与最大单行平方拷贝量比值（2.37）吻合；同机其余 259 个 Job 的最大单行均不超过 118 KB，最大单行 117,682 B 的 Job 耗时 3.2 s。以 1.54 MB 单行本地复现时，单个 Job 耗时 214.2 s。
-
-影响与恢复：
-
-- monitor 主循环的取消与超时检查在 `pump()` 返回后才执行，因此 `cancel.requested` 与超时都会被推迟到过滤结束；Job 最终记录为 `cancelled` 或 `timed_out` 且 `exitCode` 为 `null`，取消调用可能返回 `(operation outcome unknown) (cleanup outcome unknown; the owner/task fence is retained)`。
-- 前台等待器等待 `closed`，bash 工具调用会阻塞至 monitor 完成；后台交付同样受影响，monitor 必须先完成过滤才能写终态，Job 在过滤期间保持 `running`，只是工具调用不必等待。
-- 恢复方式是等待过滤结束，或在命令侧避免向转录输出超长单行（例如修正 `rg` 的排除规则或截断匹配行）。修复方向是改用 `strings.Builder` 或字节缓冲累积行内容，在换行与 `Flush` 时一次性取字符串；目前尚未修复。
-
 ## 已知环境故障
 
 ### macOS 常规临时目录与实机行为尚未验收
