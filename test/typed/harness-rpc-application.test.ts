@@ -1076,3 +1076,48 @@ test("session RPC lists published peers and connects by host-resolved identity o
     (error: unknown) => error instanceof RpcFailure && error.code === "session_not_found",
   );
 });
+
+test("config.reload refreshes Hook rules in place and retains the previous snapshot on invalid edits", { timeout: 20000 }, async (t) => {
+  const fixture = await startApplication(t, true);
+  const hooksFile = path.join(fixture.cwd, "agent", "hooks.toml");
+  const rule = (id: string, text: string) => [
+    "version = 1",
+    `[hooks.${id}]`,
+    'on = "before_agent_start"',
+    "[[hooks." + id + ".actions]]",
+    'type = "injectHint"',
+    `text = ${JSON.stringify(text)}`,
+    "",
+  ].join("\n");
+  await writeFile(hooksFile, rule("alpha", "first hint"), "utf8");
+
+  const first = asRecord(await fixture.client.request("config.reload"));
+  const firstItems = asArray(first?.["items"]).map(asRecord);
+  const firstHooks = firstItems.find((item) => item?.["name"] === "hooks.toml");
+  assert.equal(firstHooks?.["status"], "updated");
+
+  const currentAfterFirst = asRecord(await fixture.client.request("hooks.current"));
+  assert.equal(currentAfterFirst?.["valid"], true);
+  assert.deepEqual(asArray(currentAfterFirst?.["rules"]).map((entry) => asRecord(entry)?.["id"]), ["alpha"]);
+
+  const unchanged = asRecord(await fixture.client.request("config.reload"));
+  const unchangedHooks = asArray(unchanged?.["items"]).map(asRecord).find((item) => item?.["name"] === "hooks.toml");
+  assert.equal(unchangedHooks?.["status"], "unchanged");
+
+  await writeFile(hooksFile, rule("beta", "second hint"), "utf8");
+  const updated = asRecord(await fixture.client.request("config.reload"));
+  const updatedHooks = asArray(updated?.["items"]).map(asRecord).find((item) => item?.["name"] === "hooks.toml");
+  assert.equal(updatedHooks?.["status"], "updated");
+  const currentAfterSecond = asRecord(await fixture.client.request("hooks.current"));
+  assert.deepEqual(asArray(currentAfterSecond?.["rules"]).map((entry) => asRecord(entry)?.["id"]), ["beta"]);
+
+  await writeFile(hooksFile, "version = 999\n", "utf8");
+  const failed = asRecord(await fixture.client.request("config.reload"));
+  const failedHooks = asArray(failed?.["items"]).map(asRecord).find((item) => item?.["name"] === "hooks.toml");
+  assert.equal(failedHooks?.["status"], "failed");
+  assert.equal(failedHooks?.["keptPrevious"], true);
+  assert.ok(typeof failedHooks?.["error"] === "string" && failedHooks["error"].length > 0);
+  const currentAfterFailed = asRecord(await fixture.client.request("hooks.current"));
+  assert.deepEqual(asArray(currentAfterFailed?.["rules"]).map((entry) => asRecord(entry)?.["id"]), ["beta"],
+    "a failed reload retains the last valid Hook snapshot");
+});

@@ -1338,6 +1338,21 @@
       "docs": "367be57ffdab46c6321dbe26258e0e7c4c17a3b35c536dfabc77a2bfabf7581b",
       "tests": "9a8a00552a4a4d50ab0cccf0f1485b685895883f2d40f705c3802e9a5e7564bb",
       "reason": "Measure retry backoff and jitter directly from recorded classify call timestamps with wider Windows CI scheduling margin; routing retry behavior and docs are unchanged."
+    },
+    "hooks.rpc-inspection": {
+      "docs": "9489971aff5d471423016553724155707596641b9d917c1f8038b206c6cf96a5",
+      "tests": "0042f03251c7da86d70e75a71e790a64c801ca38c46f129f86cf6b05f44389f4",
+      "reason": "Added config.reload test to shared harness-rpc-application suite; hooks.current inspection behavior and docs are unchanged."
+    },
+    "async-shell.notify": {
+      "docs": "00ae2984f661f881472d28c066537b6af02916ae3a56706300c7b2280b91cae1",
+      "tests": "e3335db5b3058046d0b7ed8b00ca7fb77c0725c31f397f290623f328c1a3b76d",
+      "reason": "Added config.reload test to shared harness-rpc-application suite; async-shell notification behavior and docs are unchanged."
+    },
+    "async-shell.rpc-observation": {
+      "docs": "3d744d99f58d39e06ad21a7f6f8eaecd662c8f4fcbd8b37c8649a39835c59d0f",
+      "tests": "4ba603dee448734534a33848714f3e388fba4d69b0e31a6adfe2587342186c11",
+      "reason": "Added config.reload test to shared harness-rpc-application suite; shell.jobs.subscribe behavior and docs are unchanged."
     }
   }
 }

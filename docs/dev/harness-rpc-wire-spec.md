@@ -209,6 +209,7 @@ await runRpcMode(runtime); // SDK 循环安装自己的 normal setRebindSession 
 | `presets.current` | 否 | `PresetsCurrentResult` | 严格只读：当前 branch 的 Preset snapshot、版本状态与字段差异，或 `null` |
 | `presets.apply` | 是 | `PresetApplyOutcome` | 整套应用 Preset；可选 `expectedVersion` 拒绝过期预览，返回实际 `contentHash` |
 | `presets.clear` | 否 | `PresetClearOutcome` | 撤回 Preset 工具层与黑名单并回到有效基线；不回滚模型、thinking 或永久 baseline 增量 |
+| `config.reload` | 否 | `ConfigReloadResult` | 原地热重载 Hook 与 Shell 策略文件，不重启会话，按叶子返回 `updated`/`unchanged`/`skipped`/`failed` |
 | `approvals.list` | 否 | `ApprovalsListResult` | Root 上待处理的 Shell approval |
 | `approvals.get` | 是 | `ApprovalsGetResult` | 按 ID 返回一个待处理项，或 `null` |
 | `approvals.respond` | 是 | `ShellApprovalRespondResult` | 回答 `allow`/`deny`；首个有效回答生效 |
@@ -253,7 +254,7 @@ Preset 以内部 `contentHash` 作为原子版本标识：语义字段（model�
   - `history.read.available:false` 是明确不可用；`bounds.startEntryId:null` 是合法分支开头，不是“未开始”。
   - `stream.boundary.history` 与 `partial` 可为 `null`。
   - `ToolDetail.parameters` 与 `promptGuidelines` 可为 `null`。
-  - `main.state.session` 的 `sessionFile`、`name`、`leafId`、`model` 可为 `null`；extension-only fallback 的 `streaming`、`compacting`、`retrying`、`pendingMessageCount` 也可能为 `null`，表示该宿主无法观察 SDK 的对应运行时事实。
+  - `main.state.session` 的 `sessionFile`、`name`、`leafId`、`model`、`codemodeMode` 可为 `null`（`codemodeMode` 为 `null` 表示 `codemode` 当前未启用，否则为当前生效的 `"on"` 或 `"only"`）；extension-only fallback 的 `streaming`、`compacting`、`retrying`、`pendingMessageCount` 也可能为 `null`，表示该宿主无法观察 SDK 的对应运行时事实。
 - `presets.current` 的 `preset`、`status`、`currentVersion` 可为 `null`：`preset:null` 表示当前分支没有激活 Preset，此时 `status` 与 `currentVersion` 也是 `null`；`status:"missing"`／`"unresolvable"` 时 `currentVersion` 为 `null`。`presets.apply.contentHash` 为 `null` 表示没有生效的 snapshot。
 - 数字字段：`seq`、`pid`、`protocolVersion`、`round`、`total`、`modelCalls`、`activeTimeMs` 是整数；`id` 是字符串或数字。大整数按 IEEE-754 处理，精确关联用字符串。
 - `main.input.disposition` 是 `handled`、`queued`、`started` 或 `submitted`；`main.state.generation` 随 Root binding 递增，`main.subscribe` 事件的 `generation`／`rootSessionId` 用于识别事件属于哪一代 Root。
@@ -292,7 +293,7 @@ BASE、DYNAMIC 与 BLACKLIST 是三份独立集合，不压成单一状态枚举
 
 `id` 为 `${kind}:${name}`；`kind` 为 `tool`、`mcp`、`namespace`、`prefix`。
 
-`tools.catalog` 默认返回当前有效成员（含 dynamic）；`includeActivatable` 在当前成员上展开可自加载的已注册/作用域合格工具；`includeUsable` 过滤为当前真正可调用集合；两者同时使用时只列 usable ∪ activatable，不包含不可用的请求基线成员。`tools.detail` 报告同一组事实与 `blacklistSources`；目录与详情还分别报告 `schemaMode`、`configLazy` 与 `schemaWithheld`。六个写方法共用 `ToolWriteResult`，以 `action` 区分；`changed`、`selected`、`containers`、`excluded`、`rejected`、`alreadySet`、`unresolved`、`skipped`、`activated`、`alreadyActive`、`removedActive`、`pendingCompaction`、`noticed`、`notRequested`、`stillBlacklisted`、`remainingSources`、`recordError`、`effectError` 都是独立事实。`targets` 原样接受完整选择 token：`namespace://name`/`mcp://server` 展开当前全部合格成员；`namespace://name[ns]`/`mcp://server[ns]` 只加载容器，后续裸工具 token 是显式正选成员，`-tool` 只排除本次选择。工具和容器都可带 `[lazy]`/`[no-lazy]` 按工具覆盖，容器可用 `[ns,lazy]` 给显式成员设默认；显式成员覆盖容器默认，冲突整批拒绝。`noSchema`/`schema` 分别报告本次请求 lazy/schema-backed 的具体成员，`schemaWithheld` 只列当前实际隐藏 schema 的成员。`containers` 与具体工具分开报告；`rejected` 非空时整批在选择校验阶段拒绝，未写记录、未应用效果。`blacklist remove` 只清除分支贡献与匹配的 config 覆盖；当前 Preset 的 `-tool` 要等到 switch/clear，SDK `--exclude-tools`/`--tools` 限制不会解除。`recordError` 表示记录未写入且无效果；`effectError` 表示记录已持久化但 SDK 效果调用失败，不回滚或重试。
+`tools.catalog` 默认返回当前有效成员（含 dynamic）；`includeActivatable` 在当前成员上展开可自加载的已注册/作用域合格工具；`includeUsable` 过滤为当前真正可调用集合；两者同时使用时只列 usable ∪ activatable，不包含不可用的请求基线成员。`tools.detail` 报告同一组事实与 `blacklistSources`、`dynamicSources`；目录与详情还分别报告 `schemaMode`、`configLazy`、`schemaWithheld`、有效调用面 `surface`（未注册时为 `null`）与 `codemodeShadowed`。六个写方法共用 `ToolWriteResult`，以 `action` 区分；`changed`、`selected`、`containers`、`excluded`、`rejected`、`alreadySet`、`unresolved`、`skipped`、`activated`、`alreadyActive`、`removedActive`、`pendingCompaction`、`noticed`、`notRequested`、`stillBlacklisted`、`remainingSources`、`recordError`、`effectError` 都是独立事实。`targets` 原样接受完整选择 token：`namespace://name`/`mcp://server` 展开当前全部合格成员；`namespace://name[ns]`/`mcp://server[ns]` 只加载容器，后续裸工具 token 是显式正选成员，`-tool` 只排除本次选择。工具和容器都可带 `[lazy]`/`[no-lazy]` 按工具覆盖，容器可用 `[ns,lazy]` 给显式成员设默认；显式成员覆盖容器默认，冲突整批拒绝。`noSchema`/`schema` 分别报告本次请求 lazy/schema-backed 的具体成员，`schemaWithheld` 只列当前实际隐藏 schema 的成员。`containers` 与具体工具分开报告；`rejected` 非空时整批在选择校验阶段拒绝，未写记录、未应用效果。`blacklist remove` 只清除分支贡献与匹配的 config 覆盖；当前 Preset 的 `-tool` 要等到 switch/clear，SDK `--exclude-tools`/`--tools` 限制不会解除。`recordError` 表示记录未写入且无效果；`effectError` 表示记录已持久化但 SDK 效果调用失败，不回滚或重试。
 
 ## 9. 订阅、快照与增量交接
 

@@ -1,4 +1,5 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { ConfigStaleError, configLifecycleFor } from '../../config-lifecycle.ts';
 import {
   loadPresets, currentPresetView, applyPresetToSession, clearPresetFromSession,
 } from '../../preset/application.ts';
@@ -84,6 +85,28 @@ export function buildApplicationPort(api: ExtensionAPI, ctx: ExtensionContext, r
       const result = hookInspection(api)?.current(ctx);
       if (result === undefined) throw new RpcRequestError(RPC_ERROR.unavailable, 'Hooks are not available in this session.');
       return result;
+    },
+    async configReload(): Promise<MethodResult<'config.reload'>> {
+      assertSession();
+      try {
+        const results = await configLifecycleFor(api).refreshLeaves(ctx);
+        assertSession();
+        return {
+          items: results.map(result => result.status === 'failed'
+            ? {
+              name: result.name,
+              status: 'failed' as const,
+              keptPrevious: result.keptPrevious,
+              error: result.error instanceof Error ? result.error.message : String(result.error),
+            }
+            : { name: result.name, status: result.status }),
+        };
+      } catch (error) {
+        if (error instanceof ConfigStaleError || (error instanceof Error && error.name === 'ConfigStaleError')) {
+          throw new RpcRequestError('runtime_transitioning', error.message);
+        }
+        throw error;
+      }
     },
     presetsCatalog(): MethodResult<'presets.catalog'> {
       assertSession();

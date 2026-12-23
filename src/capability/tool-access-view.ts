@@ -6,13 +6,14 @@
  * durable replay with one registry snapshot, one scope view and the active set.
  */
 
+import { effectiveCodemodeMode } from './codemode-mode.ts';
 import { shadowedCodemodeTools } from './declaration-visibility.ts';
 import { planNoSchema } from './lazy-schemas.ts';
 import { createCapabilityScopeView, type CapabilityScopeView } from './scope.ts';
 import { matchesToolTarget, type ToolTarget, type ToolTargetKind, type ToolTargetRecord } from './targets.ts';
 import { classifyTool, isMcpTool, type ToolCategory } from './tool-classify.ts';
 import { surfaceReachability } from './activation.ts';
-import { mcpSurfaceLedger, resolveBaseToolSurface } from './tool-surface.ts';
+import { mcpSurfaceLedger, resolveBaseToolSurface, resolveEffectiveToolSurface, type ToolSurface } from './tool-surface.ts';
 import { replay, type AccessState, type Contribution, type PresetToolLayer } from './tool-access-replay.ts';
 
 /** The host surface reads need. */
@@ -20,6 +21,7 @@ export interface ToolAccessHost {
   getAllTools(): readonly ToolTargetRecord[];
   /** Optional for a pure read host; a query then defaults to no active tools. */
   getActiveTools?(): readonly string[];
+  getSettings?(): { readonly codemode?: { readonly mode?: string | undefined } | undefined } | undefined;
 }
 
 /** One target resolved against the live registry. */
@@ -32,6 +34,7 @@ export interface ResolvedToolTarget {
 export interface ToolAccessFacts {
   readonly base: boolean;
   readonly dynamic: boolean;
+  readonly dynamicSources: readonly ('discovery' | 'activation' | 'branch')[];
   /** Raw stored blacklist fact; base does not delete it. */
   readonly blacklisted: boolean;
   readonly blacklistSources: readonly ('startup' | 'preset' | 'branch')[];
@@ -86,6 +89,7 @@ export interface ToolBlacklistTarget {
 export interface ToolAccessView {
   readonly base: (name: string) => boolean;
   readonly dynamic: (name: string) => boolean;
+  readonly dynamicSources: (name: string) => readonly ('discovery' | 'activation' | 'branch')[];
   /** Raw stored blacklist, for display; never deleted by a base add. */
   readonly blacklisted: (name: string) => boolean;
   readonly blacklistSources: (name: string) => readonly ('startup' | 'preset' | 'branch')[];
@@ -135,6 +139,7 @@ export interface ToolAccessListing {
   readonly active: boolean;
   readonly base: boolean;
   readonly dynamic: boolean;
+  readonly dynamicSources: readonly ('discovery' | 'activation' | 'branch')[];
   readonly blacklisted: boolean;
   readonly blacklistSources: readonly ('startup' | 'preset' | 'branch')[];
   readonly blocked: boolean;
@@ -149,6 +154,10 @@ export interface ToolAccessListing {
   readonly configLazy: boolean;
   /** True only for a usable tool with a live lazy projection. */
   readonly schemaWithheld: boolean;
+  /** Effective ToolSurface after Codemode mode, shadowing and lazy projection; null when unregistered. */
+  readonly surface: ToolSurface | null;
+  /** True when a same-name Codemode module or namespace shadows this tool in scripts. */
+  readonly codemodeShadowed: boolean;
 }
 
 /** Query output shared by the command and the RPC adapter. */
@@ -301,11 +310,16 @@ export function createToolAccessView(
     const overridable = localSources !== null && !manualBanned;
     const blocked = ancestorBlocked || manualBanned || (overridable && !explicit);
     const banOverridden = explicit && overridable && !ancestorBlocked;
+    const dynamicSet = state.dynamic.get(name);
+    const dynamicSources = dynamicSet === undefined
+      ? []
+      : [...dynamicSet].sort() as ('discovery' | 'activation' | 'branch')[];
     const mode = state.schemaModes.get(name) ?? null;
     const requested = (baseMember || state.dynamic.has(name)) && !blocked;
     const facts: ToolAccessFacts = {
       base: baseMember,
       dynamic: state.dynamic.has(name),
+      dynamicSources,
       blacklisted: blacklistSources !== null,
       blacklistSources: blacklistSources === null ? [] : [...blacklistSources] as ('startup' | 'preset' | 'branch')[],
       blocked,
@@ -408,6 +422,7 @@ export function createToolAccessView(
   return {
     base: (name) => facts(name).base,
     dynamic: (name) => facts(name).dynamic,
+    dynamicSources: (name) => facts(name).dynamicSources,
     blacklisted: (name) => facts(name).blacklisted,
     blacklistSources: (name) => facts(name).blacklistSources,
     blocked: (name) => facts(name).blocked,
@@ -456,6 +471,7 @@ export function queryToolAccess(
   const active = new Set(activeSet ?? host.getActiveTools?.() ?? []);
   const codemodeFacts = view.facts('codemode');
   const codemodeAvailable = active.has('codemode') && codemodeFacts.requested && scope.allows('codemode');
+  const codemodeMode = effectiveCodemodeMode(branch, host.getSettings?.()?.codemode?.mode);
   const shadowed = codemodeAvailable ? shadowedCodemodeTools(host) : undefined;
   const plan = planNoSchema({
     codemodeUsable: codemodeAvailable, tools, shadowed,
@@ -509,6 +525,15 @@ export function queryToolAccess(
     const isActive = active.has(name);
     const isEligible = eligible(name);
     const usable = tool !== undefined && isEligible && isActive && facts.requested && reachable(name);
+    const schemaWithheld = usable && plan.withheld.has(name);
+    const codemodeShadowed = shadowed?.has(name) === true;
+    const surface = tool === undefined ? null : resolveEffectiveToolSurface(tool, {
+      ledger,
+      codemodeActive: codemodeAvailable,
+      codemodeMode,
+      schemaWithheld,
+      shadowed: codemodeShadowed,
+    });
     const description = tool === undefined ? undefined : (tool as { readonly description?: unknown }).description;
     const listing: ToolAccessListing = {
       name,
@@ -521,6 +546,7 @@ export function queryToolAccess(
       active: isActive,
       base: facts.base,
       dynamic: facts.dynamic,
+      dynamicSources: facts.dynamicSources,
       blacklisted: facts.blacklisted,
       blacklistSources: facts.blacklistSources,
       blocked: facts.blocked,
@@ -529,7 +555,9 @@ export function queryToolAccess(
       usable,
       schemaMode: facts.schemaMode,
       configLazy: plan.configured.has(name),
-      schemaWithheld: usable && plan.withheld.has(name),
+      schemaWithheld,
+      surface,
+      codemodeShadowed,
     };
     if (options.category !== undefined && listing.category !== options.category) continue;
     if (!matchesFilter(needle, listing)) continue;
@@ -558,4 +586,30 @@ export function listBlacklist(host: ToolAccessHost, branch: readonly unknown[] |
 /** Loaded namespace/MCP containers filtered to current scope and container bans. */
 export function listLoadedContainers(host: ToolAccessHost, branch: readonly unknown[] | null | undefined): readonly ToolContainer[] {
   return createToolAccessView(host, branch).loadedContainers;
+}
+
+/**
+ * Effective surface projection for one registered tool outside `queryToolAccess`
+ * (for example a blocked or hidden tool inspected via `tools.detail`).
+ */
+export function resolveToolSurfaceProjection(
+  host: ToolAccessHost,
+  branch: readonly unknown[] | null | undefined,
+  activeSet: readonly string[],
+  tool: ToolTargetRecord,
+  schemaWithheld: boolean,
+): { readonly surface: ToolSurface; readonly codemodeShadowed: boolean } {
+  const scope = createCapabilityScopeView(host);
+  const view = createToolAccessView(host, branch, undefined, scope);
+  const codemodeAvailable = activeSet.includes('codemode') && view.facts('codemode').requested && scope.allows('codemode');
+  const codemodeMode = effectiveCodemodeMode(branch, host.getSettings?.()?.codemode?.mode);
+  const codemodeShadowed = codemodeAvailable && shadowedCodemodeTools(host)?.has(tool.name) === true;
+  const surface = resolveEffectiveToolSurface(tool, {
+    ledger: mcpSurfaceLedger(host),
+    codemodeActive: codemodeAvailable,
+    codemodeMode,
+    schemaWithheld,
+    shadowed: codemodeShadowed,
+  });
+  return { surface, codemodeShadowed };
 }

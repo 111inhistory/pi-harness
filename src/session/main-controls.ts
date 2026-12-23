@@ -1,5 +1,6 @@
 import type { ImageContent } from '@earendil-works/pi-ai';
 import type { AgentSession, AgentSessionEvent, AgentSessionRuntime } from '@earendil-works/pi-coding-agent';
+import { effectiveCodemodeMode, type EffectiveCodemodeMode } from '../capability/codemode-mode.ts';
 
 export interface MainInput {
   readonly text: string;
@@ -41,6 +42,7 @@ export interface MainState {
   readonly retrying: boolean;
   readonly pendingMessageCount: number;
   readonly activeTools: readonly string[];
+  readonly codemodeMode: EffectiveCodemodeMode | null;
   readonly capabilities: MainCapabilities;
 }
 
@@ -113,12 +115,16 @@ export function createSdkMainControls(options: { session: AgentSession; runtime?
     capabilities,
     state(): MainState {
       const bound = current();
+      const activeTools = bound.getActiveToolNames();
+      const codemodeMode = activeTools.includes('codemode')
+        ? effectiveCodemodeMode(bound.sessionManager.getBranch(), bound.settingsManager.getSettings()?.codemode?.mode)
+        : null;
       return { generation, sessionId: bound.sessionId, sessionFile: bound.sessionFile ?? null,
         name: bound.sessionName ?? null, leafId: bound.sessionManager.getLeafId(),
         model: bound.model === undefined ? null : { provider: bound.model.provider, id: bound.model.id },
         thinkingLevel: bound.thinkingLevel, idle: bound.isIdle, streaming: bound.isStreaming,
         compacting: bound.isCompacting, retrying: bound.isRetrying,
-        pendingMessageCount: bound.pendingMessageCount, activeTools: bound.getActiveToolNames(), capabilities: capabilities() };
+        pendingMessageCount: bound.pendingMessageCount, activeTools, codemodeMode, capabilities: capabilities() };
     },
     subscribe(observer: (event: MainEvent) => void): () => void {
       current();

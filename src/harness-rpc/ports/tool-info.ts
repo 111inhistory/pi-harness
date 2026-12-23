@@ -20,7 +20,7 @@ import {
   removeBlacklistTargets,
   type ToolWriteResult as DomainToolWriteResult,
 } from '../../capability/tool-access.ts';
-import { createToolAccessView, listBaseTools, listBlacklist, queryToolAccess } from '../../capability/tool-access-view.ts';
+import { createToolAccessView, listBaseTools, listBlacklist, queryToolAccess, resolveToolSurfaceProjection } from '../../capability/tool-access-view.ts';
 import type {
   TargetsParams,
   ToolBaseListResult,
@@ -87,6 +87,7 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
           eligible: entry.eligible,
           base: entry.base,
           dynamic: entry.dynamic,
+          dynamicSources: [...entry.dynamicSources],
           active: entry.active,
           blacklisted: entry.blacklisted,
           blocked: entry.blocked,
@@ -97,6 +98,8 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
           schemaMode: entry.schemaMode,
           configLazy: entry.configLazy,
           schemaWithheld: entry.schemaWithheld,
+          surface: entry.surface === null ? null : { ...entry.surface },
+          codemodeShadowed: entry.codemodeShadowed,
         };
       });
       return { entries, total: entries.length };
@@ -110,12 +113,17 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
       }
       const branch = branchOf(ctx);
       const refs = schemaRefs();
+      const activeTools = api.getActiveTools();
       const facts = createToolAccessView(api, branch).factsFor(full);
-      const listing = queryToolAccess(api, branch, api.getActiveTools(), {
+      const listing = queryToolAccess(api, branch, activeTools, {
         schemaRefs: refs,
         includeActivatable: true,
         includeUsable: true,
       }).entries.find((entry) => entry.name === name);
+      const schemaWithheld = listing?.schemaWithheld ?? false;
+      const projection = listing?.surface !== undefined && listing.surface !== null
+        ? { surface: listing.surface, codemodeShadowed: listing.codemodeShadowed }
+        : resolveToolSurfaceProjection(api, branch, activeTools, full, schemaWithheld);
       return {
         name,
         description: typeof full.description === 'string' ? full.description : '',
@@ -125,9 +133,10 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
         promptGuidelines: Array.isArray(full.promptGuidelines) ? [...full.promptGuidelines] : null,
         registered: true,
         eligible: listing?.eligible ?? false,
-        active: listing?.active ?? api.getActiveTools().includes(name),
+        active: listing?.active ?? activeTools.includes(name),
         base: facts.base,
         dynamic: facts.dynamic,
+        dynamicSources: [...facts.dynamicSources],
         blacklisted: facts.blacklisted,
         blocked: facts.blocked,
         banOverridden: facts.banOverridden,
@@ -136,7 +145,9 @@ export function buildToolPort(api: ExtensionAPI, ctx: ExtensionContext): ToolPor
         usable: listing?.usable ?? false,
         schemaMode: facts.schemaMode,
         configLazy: listing?.configLazy ?? matchesLazySchemaRef(parseLazySchemaRefs(refs), name, full.namespace),
-        schemaWithheld: listing?.schemaWithheld ?? false,
+        schemaWithheld,
+        surface: { ...projection.surface },
+        codemodeShadowed: projection.codemodeShadowed,
       };
     },
 

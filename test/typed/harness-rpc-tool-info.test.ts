@@ -8,6 +8,12 @@ import { DEFAULT_HARNESS_CONFIG, harnessConfigFor } from "../../src/harness-conf
 import { RpcRequestError } from "../../src/harness-rpc/error.ts";
 import { PRESET_STATE_RECORD, PRESET_STATE_VERSION, buildPresetSnapshot } from "../../src/preset/state.ts";
 import { setIndependentDeclarations } from "../../src/capability/declaration-visibility.ts";
+import {
+  createMcpSurfaceLedger,
+  publishMcpSurfaceLedger,
+  recordMcpConfigServers,
+  recordMcpToolRegistration,
+} from "../../src/capability/tool-surface.ts";
 
 interface FakeTool {
   name: string;
@@ -439,4 +445,51 @@ test("container and member schema modifiers stay one raw-target batch with separ
   const blacklist = port.blacklistAdd({ targets: ["namespace://subagent[lazy]"] });
   assert.equal(blacklist.rejected?.code, "selection_not_supported");
   assert.equal(branch.length, before, "blacklist rejects selection modifiers");
+});
+
+test("tool catalog and detail report effective ToolSurface, shadowing and dynamic activation sources", () => {
+  const branch: unknown[] = [];
+  seedBaseline(branch, ["codemode", "read", "write"]);
+  branch.push({ type: "custom", customType: "codemode-mode", data: { version: 1, mode: "only" } });
+  branch.push({ type: "custom", customType: "capability-tool-dynamic", data: { version: 1, source: "module", activate: ["mcp__docs__read_item"] } });
+  const tools: FakeTool[] = [
+    { name: "codemode", description: "Run scripts", exposure: "direct" },
+    { name: "read", description: "Read files", exposure: "direct" },
+    { name: "write", description: "Write files", exposure: "direct" },
+    { name: "mcp__docs__read_item", description: "Read docs", exposure: "deferred", namespace: { name: "mcp__docs", aliases: ["docs"] } },
+  ];
+  const bus = makeBus();
+  const api = makeApi(tools, ["codemode", "read", "write", "mcp__docs__read_item"], branch, bus);
+  const ledger = createMcpSurfaceLedger();
+  recordMcpConfigServers(ledger, [{ name: "docs", config: { exposure: "deferred", toolExposure: { "read-item": "codemode" } } }]);
+  recordMcpToolRegistration(ledger, { name: "mcp__docs__read_item", label: "docs/read-item" });
+  publishMcpSurfaceLedger(api, ledger);
+  setIndependentDeclarations(api, () => ["codemode", "read"], { shadowed: () => new Set(["read"]) });
+
+  const port = buildToolPort(api, makeContext(branch));
+  const catalog = port.catalog({});
+  const readEntry = byName(catalog.entries, "read");
+  const writeEntry = byName(catalog.entries, "write");
+  const mcpEntry = byName(catalog.entries, "mcp__docs__read_item");
+
+  assert.equal(readEntry?.codemodeShadowed, true);
+  assert.deepEqual(readEntry?.surface, { direct: true, codemode: false, discovery: "native", schema: "inline" });
+  assert.equal(writeEntry?.codemodeShadowed, false);
+  assert.deepEqual(writeEntry?.surface, { direct: false, codemode: true, discovery: "native", schema: "inline" });
+  assert.equal(mcpEntry?.exposure, "deferred");
+  assert.deepEqual(mcpEntry?.dynamicSources, ["activation"]);
+  assert.equal(mcpEntry?.schemaWithheld, true);
+  assert.deepEqual(mcpEntry?.surface, { direct: false, codemode: true, discovery: "namespace", schema: "on-demand" });
+
+  // Detail agrees with catalog for both active and blacklisted tools.
+  const mcpDetail = port.detail({ name: "mcp__docs__read_item" });
+  assert.deepEqual(mcpDetail.dynamicSources, ["activation"]);
+  assert.deepEqual(mcpDetail.surface, mcpEntry?.surface);
+  assert.equal(mcpDetail.codemodeShadowed, false);
+
+  port.blacklistAdd({ targets: ["write"] });
+  const blockedDetail = port.detail({ name: "write" });
+  assert.equal(blockedDetail.blocked, true);
+  assert.deepEqual(blockedDetail.surface, { direct: false, codemode: true, discovery: "native", schema: "inline" });
+  assert.equal(blockedDetail.codemodeShadowed, false);
 });

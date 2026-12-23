@@ -1,3 +1,4 @@
+import { effectiveCodemodeMode } from '../../capability/codemode-mode.ts';
 import type { MainInput, SdkMainControls } from '../../session/main-controls.ts';
 import type { RpcSessionBinding } from '../../session/rpc-binding.ts';
 import type { MethodParams, MethodResult } from '../contract.ts';
@@ -39,12 +40,16 @@ export function buildMainPort(access: MainPortAccess) {
           capabilities: { ...session.capabilities, inputAdmission: true } } };
       }
       const { api, ctx } = binding();
+      const activeTools = api.getActiveTools();
+      const codemodeMode = activeTools.includes('codemode')
+        ? effectiveCodemodeMode(ctx.sessionManager.getBranch(), api.getSettings?.()?.codemode?.mode)
+        : null;
       return { generation: access.generation(), session: {
         sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile() ?? null,
         name: api.getSessionName() ?? null, leafId: ctx.sessionManager.getLeafId(),
         model: ctx.model === undefined ? null : { provider: ctx.model.provider, id: ctx.model.id },
         thinkingLevel: api.getThinkingLevel(), idle: ctx.isIdle(), streaming: null, compacting: null,
-        retrying: null, pendingMessageCount: ctx.hasPendingMessages() ? null : 0, activeTools: api.getActiveTools(),
+        retrying: null, pendingMessageCount: ctx.hasPendingMessages() ? null : 0, activeTools, codemodeMode,
         capabilities: { input: true, interrupt: true, compact: true, events: true, inputAdmission: false,
           navigateTree: false, reload: false, newSession: false, switchSession: false, fork: false },
       } };

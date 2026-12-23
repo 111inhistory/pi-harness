@@ -165,6 +165,31 @@ export const ToolBaseSourceSchema = Type.Union([
   Type.Literal('branch'),
 ], description('Where a base membership currently comes from.'));
 
+export const ToolDynamicSourceSchema = Type.Union([
+  Type.Literal('discovery'),
+  Type.Literal('activation'),
+  Type.Literal('branch'),
+], description('Where a dynamic membership currently comes from.'));
+
+export const ToolDiscoveryModeSchema = Type.Union([
+  Type.Literal('native'),
+  Type.Literal('namespace'),
+  Type.Literal('search'),
+  Type.Literal('hidden'),
+]);
+
+export const ToolSchemaProjectionSchema = Type.Union([
+  Type.Literal('inline'),
+  Type.Literal('on-demand'),
+]);
+
+export const ToolSurfaceSchema = Type.Object({
+  direct: Type.Boolean(description('Whether the tool is currently callable directly at top level.')),
+  codemode: Type.Boolean(description('Whether the tool is currently callable inside Codemode scripts.')),
+  discovery: ToolDiscoveryModeSchema,
+  schema: ToolSchemaProjectionSchema,
+}, { additionalProperties: false, description: 'Effective ToolSurface after Codemode mode, shadowing and lazy-schema projection.' });
+
 export const ToolCollectionTargetSchema = Type.Object({
   target: ToolTargetSchema,
   sources: Type.Array(ToolBaseSourceSchema, description('Base sources that currently contribute this target.')),
@@ -226,6 +251,7 @@ const toolStatusFields = {
   eligible: Type.Boolean(description('Scope-level eligibility for the candidate catalog.')),
   base: Type.Boolean(description('An effective base target currently covers this tool.')),
   dynamic: Type.Boolean(description('Recorded dynamic activation currently covers this tool.')),
+  dynamicSources: Type.Array(ToolDynamicSourceSchema, description('Every source contributing to dynamic membership for this tool.')),
   active: Type.Boolean(description('Live SDK active-set membership; independent of base/dynamic/blacklist.')),
   blacklisted: Type.Boolean(description('Raw local blacklist fact; a base member does not delete it.')),
   blocked: Type.Boolean(description('Effective blacklist prohibition after an explicit-selection override of a startup/preset ban; manual branch bans and outer ancestor bans always block.')),
@@ -236,6 +262,8 @@ const toolStatusFields = {
   schemaMode: Type.Union([Type.Literal('no-schema'), Type.Literal('schema'), Type.Null()], description('Latest explicit branch schema override; null means none.')),
   configLazy: Type.Boolean(description('Configured lazy default explicitly matches this tool or group; independent of the branch override and actual projection.')),
   schemaWithheld: Type.Boolean(description('The schema is actually withheld now by the live lazy-schema projection.')),
+  surface: nullable(ToolSurfaceSchema),
+  codemodeShadowed: Type.Boolean(description('True when a same-name Codemode module or namespace shadows this tool in scripts.')),
 };
 
 export const ToolStatusSchema = Type.Object(toolStatusFields);
@@ -745,6 +773,23 @@ export const HooksCurrentResultSchema = Type.Object({
   rules: Type.Array(hookRuleSummary), disabled: Type.Array(hookId), muted: Type.Array(hookId), warnings: Type.Array(hookWarning),
 }, { additionalProperties: false });
 
+export const ConfigReloadItemSchema = Type.Union([
+  Type.Object({
+    name: Type.String({ minLength: 1 }),
+    status: Type.Union([Type.Literal('updated'), Type.Literal('unchanged'), Type.Literal('skipped')]),
+  }, { additionalProperties: false }),
+  Type.Object({
+    name: Type.String({ minLength: 1 }),
+    status: Type.Literal('failed'),
+    keptPrevious: Type.Boolean(),
+    error: Type.String(),
+  }, { additionalProperties: false }),
+]);
+
+export const ConfigReloadResultSchema = Type.Object({
+  items: Type.Array(ConfigReloadItemSchema),
+}, { additionalProperties: false, description: 'Per-leaf outcome of an in-place Hook and Shell rule reload.' });
+
 export const PresetApplyParamsSchema = Type.Object({
   name: Type.String({ minLength: 1 }),
   expectedVersion: Type.Optional(Type.String({
@@ -957,6 +1002,7 @@ export const MainSessionStateSchema = Type.Object({
   retrying: nullable(Type.Boolean()),
   pendingMessageCount: nullable(Type.Integer({ minimum: 0 })),
   activeTools: stringArray(),
+  codemodeMode: nullable(CodemodeModeSchema),
   capabilities: MainCapabilitiesSchema,
 }, { additionalProperties: false });
 
@@ -1083,6 +1129,10 @@ export const SHARED_CONTRACT_DEFS = {
   ToolWriteResult: ToolWriteResultSchema,
   ToolBaseListResult: ToolBaseListResultSchema,
   ToolBaseSource: ToolBaseSourceSchema,
+  ToolDynamicSource: ToolDynamicSourceSchema,
+  ToolDiscoveryMode: ToolDiscoveryModeSchema,
+  ToolSchemaProjection: ToolSchemaProjectionSchema,
+  ToolSurface: ToolSurfaceSchema,
   ToolCollectionTarget: ToolCollectionTargetSchema,
   ToolBlacklistSource: ToolBlacklistSourceSchema,
   ToolBlacklistTarget: ToolBlacklistTargetSchema,
@@ -1156,6 +1206,8 @@ export const SHARED_CONTRACT_DEFS = {
   HooksCurrentResult: HooksCurrentResultSchema,
   HookIdParams: hookIdParams,
   HookOverrideResult: hookOverrideResult,
+  ConfigReloadItem: ConfigReloadItemSchema,
+  ConfigReloadResult: ConfigReloadResultSchema,
   PresetApplyParams: PresetApplyParamsSchema,
   PresetIssueSeverity: PresetIssueSeveritySchema,
   PresetIssueKind: PresetIssueKindSchema,
@@ -1350,6 +1402,10 @@ export const HARNESS_RPC_CONTRACT = {
     description: 'Clear all branch Hook mutes while the session is idle.',
     params: 'NoParams', result: 'HookOverrideResult', paramsRequired: false,
   }),
+  [RPC_METHODS.configReload]: defineMethod({
+    description: 'Reload Hook and Shell rule files in place without restarting the session.',
+    params: 'NoParams', result: 'ConfigReloadResult', paramsRequired: false,
+  }),
   [RPC_METHODS.presetsApply]: defineMethod({
     description: 'Resolve and apply a named preset as one atomic version, optionally refusing a stale expectedVersion before any write.',
     params: 'PresetApplyParams', result: 'PresetApplyOutcome', paramsRequired: true,
@@ -1464,6 +1520,10 @@ export type ToolWriteAction = DeepReadonly<Static<typeof ToolWriteActionSchema>>
 export type ToolWriteResult = DeepReadonly<Static<typeof ToolWriteResultSchema>>;
 export type ToolBaseListResult = DeepReadonly<Static<typeof ToolBaseListResultSchema>>;
 export type ToolBaseSource = DeepReadonly<Static<typeof ToolBaseSourceSchema>>;
+export type ToolDynamicSource = DeepReadonly<Static<typeof ToolDynamicSourceSchema>>;
+export type ToolSurfaceView = DeepReadonly<Static<typeof ToolSurfaceSchema>>;
+export type ConfigReloadItem = DeepReadonly<Static<typeof ConfigReloadItemSchema>>;
+export type ConfigReloadResult = DeepReadonly<Static<typeof ConfigReloadResultSchema>>;
 export type ToolCollectionTarget = DeepReadonly<Static<typeof ToolCollectionTargetSchema>>;
 export type ToolBlacklistSource = DeepReadonly<Static<typeof ToolBlacklistSourceSchema>>;
 export type ToolBlacklistTarget = DeepReadonly<Static<typeof ToolBlacklistTargetSchema>>;

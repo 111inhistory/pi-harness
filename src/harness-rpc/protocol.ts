@@ -89,6 +89,7 @@ export const RPC_METHODS = {
   hooksMute: 'hooks.mute',
   hooksUnmute: 'hooks.unmute',
   hooksReset: 'hooks.reset',
+  configReload: 'config.reload',
   presetsApply: 'presets.apply',
   presetsClear: 'presets.clear',
   approvalsList: 'approvals.list',

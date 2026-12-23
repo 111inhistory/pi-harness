@@ -41,6 +41,11 @@ async function fixture(t: test.TestContext) {
       resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, noThemes: true, noPromptTemplates: true,
         extensionFactories: [{ name: 'main-test', factory(api) {
           api.registerCommand('handled', { description: 'Consume input without a run', handler: async () => {} });
+          api.registerTool({
+            name: 'codemode', label: 'codemode', description: 'Stub codemode tool',
+            parameters: { type: 'object', properties: {} } as never,
+            async execute() { return { content: [], details: {} }; },
+          });
           api.on('before_agent_start', async () => { await beforeRun?.(); });
           api.on('session_before_switch', () => cancelReplacement ? { cancel: true } : undefined);
         } }] } });
@@ -93,6 +98,13 @@ test('SDK prompt admission returns before completion, reports handled inputs and
   await fx.finish();
   await fx.runtime.session.waitForIdle();
   assert.equal(controls.state().idle, true);
+  assert.equal(controls.state().codemodeMode, 'on', 'active codemode defaults to on');
+  const withoutCodemode = fx.runtime.session.getActiveToolNames().filter(name => name !== 'codemode');
+  fx.runtime.session.setActiveToolsByName(withoutCodemode);
+  assert.equal(controls.state().codemodeMode, null, 'inactive codemode reports null effective mode');
+  fx.runtime.session.setActiveToolsByName([...withoutCodemode, 'codemode']);
+  fx.runtime.session.sessionManager.appendCustomEntry('codemode-mode', { version: 1, mode: 'only' });
+  assert.equal(controls.state().codemodeMode, 'only', 'branch override projects effective only mode');
   assert.doesNotThrow(() => JSON.stringify(controls.state()));
   await controls.interrupt();
 });

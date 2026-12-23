@@ -564,14 +564,15 @@ Harness RPC 是现有领域操作的远程适配层。会话宿主拥有组合�
 | 方法 | 职责 |
 | --- | --- |
 | `harness.info` | 协议版本、会话标识与进程标识 |
-| `main.*` | SDK 状态、输入准入、中断、压缩、导航、reload、新建、切换、fork 和观察；preflight 区分 handled、queued、started，不等待整次运行完成 |
+| `main.*` | SDK 状态（含当前生效 `codemodeMode`）、输入准入、中断、压缩、导航、reload、新建、切换、fork 和观察；preflight 区分 handled、queued、started，不等待整次运行完成 |
 | `presets.catalog/current/apply/clear` | 共享 Preset 配置、分支快照及应用／清除结果，保持稀疏选择语义 |
 | `hooks.current` | 当前有效 Hook 结构、禁用规则、分支静音及脱敏配置诊断 |
 | `hooks.mute/unmute/reset` | 写入当前分支的 Hook 静音增量 |
+| `config.reload` | 原地热重载 Hook 与 Shell 策略文件，与 `/config reload` 共用刷新逻辑，不重启会话 |
 | `approvals.list/get/respond/subscribe` | 真实审批队列和首次有效决定，保持超时、取消、无消费者时拒绝及退役释放 |
 | `approvals.mode.get/set` | 读取 Shell 审批模式，或为当前分支固定后续请求使用的模式 |
 | `sessions.list/connect` | 共享会话目录与联系操作，联系和发送相互独立 |
-| `tools.catalog`、`tools.detail` | 当前作用域目录与详情，报告 registered、eligible、active、managed 和 permission；禁用项保留，供用户管理 |
+| `tools.catalog`、`tools.detail` | 当前作用域目录与详情，报告 `registered`、`eligible`、`active`、`base`、`dynamic`、`dynamicSources`、`blacklisted`、`blocked`、`blacklistSources`、`schemaMode`、`configLazy`、`schemaWithheld`、有效调用面 `surface` 与 `codemodeShadowed`；禁用项保留，供用户管理 |
 | `tools.activate`、`tools.deactivate` | 修改当前会话按需激活集合，与用户命令共用领域操作 |
 | `tools.base.list/add/remove` | 查询与修改工具基线，不修改按需集合与黑名单 |
 | `tools.blacklist.list/add/remove` | 查询与管理禁用目标，结果说明仍生效的来源与声明延期移除 |
@@ -604,6 +605,10 @@ Harness RPC 是现有领域操作的远程适配层。会话宿主拥有组合�
 `hooks.mute` 和 `hooks.unmute` 接收 `{ id }`。`hooks.reset` 无参数。三种方法均返回 `{ changed, muted }`，其中 `muted` 按 ID 的 ASCII 顺序排列。会话必须空闲；分支无法写入时返回 `not_ready`。未安装 Hooks 时返回 `unavailable`。
 
 客户端可静音尚未定义的 ID。`hooks.unmute` 和 `hooks.reset` 只清除分支静音。TOML 中的 `enabled = false` 仍然生效。重复设置相同状态时，方法返回 `changed: false`，不追加记录。静音会撤销旧规则的待提交动作；取消静音只授权后续匹配。
+
+### 配置热重载
+
+`config.reload` 无参数，与 `/config reload` 共用 `configLifecycleFor(api).refreshLeaves(ctx)`，在不重启会话的情况下原地重载 Hook 规则与 Shell 策略文件。响应为 `{ items }`，每项按叶子报告 `updated`、`unchanged`、`skipped` 或 `failed`（附带 `keptPrevious` 与错误文本）。单叶子失败且保留旧快照时继续返回成功响应，不清空旧配置；若刷新期间会话或配置作用域切换，返回 `runtime_transitioning`。
 
 ### Shell Job 观察
 

@@ -75,6 +75,7 @@ sha256sum --check schemas/SHA256SUMS
 | `hooks.current` | `NoParams` | `HooksCurrentResult` |
 | `hooks.mute`、`hooks.unmute` | `HookIdParams` | `HookOverrideResult` |
 | `hooks.reset` | `NoParams` | `HookOverrideResult` |
+| `config.reload` | `NoParams` | `ConfigReloadResult` |
 | `presets.apply` | `PresetApplyParams` | `PresetApplyOutcome` |
 | `presets.clear` | `NoParams` | `PresetClearOutcome` |
 | `approvals.list` | `NoParams` | `ApprovalsListResult` |
@@ -103,7 +104,7 @@ sha256sum --check schemas/SHA256SUMS
 schema 与实现使用同一套集合模型，不把成员关系压成单一状态枚举：
 
 - BASE 是会话基线成员，DYNAMIC 是用户或 Capability 发现激活的动态成员，BLACKLIST 是原始禁止记录；有效请求成员为 `(base ∪ dynamic) − blocked`，仍受注册、作用域与 SDK 限制（`blocked` 裁定规则见[工具权限管理](interface-contract.md#工具权限管理)）。
-- `ToolAccessEntry` 分别报告 `base`、`dynamic`、`active`、`blacklisted`、`activatable`、`usable`；`active` 只是 SDK 激活集事实。`blacklistSources` 报告 `startup`、`preset`、`branch` 中当前贡献禁止的来源。
+- `ToolAccessEntry` 分别报告 `base`、`dynamic`、`dynamicSources`、`active`、`blacklisted`、`activatable`、`usable`、`surface` 与 `codemodeShadowed`；`active` 只是 SDK 激活集事实。`blacklistSources` 报告 `startup`、`preset`、`branch` 中当前贡献禁止的来源，`dynamicSources` 报告 `discovery`、`activation`、`branch` 中当前贡献动态激活的来源。`surface` 报告经当前 Codemode 模式、同名遮蔽与延迟 schema 投影后的有效调用面（未注册工具为 `null`）。`codemodeShadowed` 标记该工具是否因同名 Codemode 模块或命名空间而被移出脚本目录。
 - `tools.catalog` 默认返回当前有效成员（含 dynamic）；`includeActivatable` 在当前请求成员上展开可自加载的已注册/作用域合格工具；`includeUsable` 过滤为当前真正可调用集合。两者同时使用时只列 usable ∪ activatable，不包含不可用的请求基线成员。黑名单成员即使属于 base 也不是 usable。
 - `schemaMode` 只报告用户显式偏好，`configLazy` 表示配置命中，`schemaWithheld` 表示实际延迟状态。例如，仅由模块自动激活的成员可以同时报告 `schemaMode: null`、`configLazy: false` 和 `schemaWithheld: true`。
 - `ToolTarget` 的 `kind` 为 `tool`、`mcp`、`namespace` 或 `prefix`；目标形式分别为精确工具名、`mcp://server`、`namespace://name` 与 config 默认的 `foo*`。`id` 是 `${kind}:${name}`。

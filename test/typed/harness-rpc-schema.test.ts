@@ -473,6 +473,7 @@ test('envelopes and all method requests validate', () => {
     [RPC_METHODS.hooksMute]: { id: 'r', method: RPC_METHODS.hooksMute, params: { id: 'fixture' } },
     [RPC_METHODS.hooksUnmute]: { id: 'r', method: RPC_METHODS.hooksUnmute, params: { id: 'fixture' } },
     [RPC_METHODS.hooksReset]: { id: 'r', method: RPC_METHODS.hooksReset },
+    [RPC_METHODS.configReload]: { id: 'r', method: RPC_METHODS.configReload },
     [RPC_METHODS.presetsApply]: { id: 'r', method: RPC_METHODS.presetsApply, params: { name: 'fast' } },
     [RPC_METHODS.presetsClear]: { id: 'r', method: RPC_METHODS.presetsClear },
     [RPC_METHODS.approvalsList]: { id: 'r', method: RPC_METHODS.approvalsList },
@@ -988,6 +989,7 @@ test('main session control contracts match domain inputs and validate results an
       retrying: false,
       pendingMessageCount: 0,
       activeTools: ['read'],
+      codemodeMode: null,
       capabilities: {
         input: true,
         interrupt: true,
@@ -1017,6 +1019,7 @@ test('main session control contracts match domain inputs and validate results an
       retrying: null,
       pendingMessageCount: null,
       activeTools: [],
+      codemodeMode: 'only',
       capabilities: {
         input: true,
         interrupt: true,
@@ -1034,6 +1037,19 @@ test('main session control contracts match domain inputs and validate results an
 
   assertResult(RPC_METHODS.mainState, sdkState);
   assertResult(RPC_METHODS.mainState, extState);
+  assertResult(RPC_METHODS.configReload, {
+    items: [
+      { name: 'hooks', status: 'updated' },
+      { name: 'shell-rules', status: 'unchanged' },
+      { name: 'extra', status: 'skipped' },
+      { name: 'broken', status: 'failed', keptPrevious: true, error: 'parse failed' },
+    ],
+  });
+  assert.equal(validateMethodParams(RPC_METHODS.configReload, undefined).ok, true);
+  assert.equal(validateMethodParams(RPC_METHODS.configReload, null).ok, true);
+  assert.equal(validateMethodResult(RPC_METHODS.configReload, {
+    items: [{ name: 'broken', status: 'failed', keptPrevious: true }],
+  }).ok, false);
   assertResult(RPC_METHODS.mainInput, { generation: 1, sessionId: 'root-1', disposition: 'submitted' });
   assertResult(RPC_METHODS.mainInterrupt, { requested: true });
   assertResult(RPC_METHODS.mainReload, { requested: true });

@@ -360,6 +360,7 @@ function mainState(result: unknown): {
   sessionFile: string | null;
   leafId: string | null;
   idle: boolean;
+  codemodeMode: string | null;
 } {
   const state = asRecord(result);
   const session = asRecord(state?.["session"]);
@@ -371,6 +372,7 @@ function mainState(result: unknown): {
     sessionFile: typeof session["sessionFile"] === "string" ? session["sessionFile"] : null,
     leafId: typeof session["leafId"] === "string" ? session["leafId"] : null,
     idle: session["idle"] === true,
+    codemodeMode: typeof session["codemodeMode"] === "string" ? session["codemodeMode"] : null,
   };
 }
 
@@ -392,6 +394,7 @@ test("Main input admission, control interrupt and cleanup use the real SDK host"
   const fx = await startMainHost(t);
   const initial = mainState(await fx.client.request("main.state"));
   assert.equal(initial.idle, true);
+  assert.equal(initial.codemodeMode, null);
   assert.equal(fx.runtime.session.sessionId, initial.sessionId);
 
   const started = new Promise<void>((resolve) => {
