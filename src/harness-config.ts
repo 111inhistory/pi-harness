@@ -12,7 +12,7 @@ export interface RoutingRetryConfig {
   readonly maxDelayMs: number;
   readonly jitterRatio: number;
 }
-export interface ClassifierModelRef {
+export interface ConfiguredModelRef {
   readonly provider: string;
   readonly id: string;
 }
@@ -26,7 +26,8 @@ export interface CapabilitySearchLimits {
   readonly skillBodyChars: number;
 }
 export interface HarnessConfig {
-  readonly classifier: { readonly models: readonly ClassifierModelRef[] };
+  readonly classifier: { readonly models: readonly ConfiguredModelRef[] };
+  readonly image: { readonly models: readonly ConfiguredModelRef[] };
   readonly hooks: { readonly timeoutMs: number };
   readonly subagent: {
     readonly maxDepth: number;
@@ -108,6 +109,7 @@ export interface HarnessConfig {
 
 export const DEFAULT_HARNESS_CONFIG: HarnessConfig = {
   classifier: { models: [] },
+  image: { models: [] },
   hooks: { timeoutMs: 5000 },
   subagent: {
     maxDepth: 2,
@@ -206,7 +208,7 @@ function requireNewBudget(value: unknown, source: string, field: string): void {
 /** Last layer that wrote each numeric field, for relation error messages. */
 type FieldOrigins = Map<string, number>;
 const GLOBAL_ONLY_FIELDS = new Set([
-  'classifier', 'shell.approval', 'btw', 'codemode', 'capability.search',
+  'classifier', 'image', 'shell.approval', 'btw', 'codemode', 'capability.search',
   'subagent.routingRetry', 'subagent.inheritedToolWaitMs',
 ]);
 
@@ -247,9 +249,9 @@ function mergeNode(base: object, value: unknown, source: string, field: string, 
     } else if (child === 'shell.approval.reviewer.provider' || child === 'shell.approval.reviewer.model') {
       if (typeof item !== 'string' || item.trim() === '') throw new HarnessConfigError(source, child, 'must be a non-empty string.');
       merged[key] = item;
-    } else if (child === 'classifier.models') {
+    } else if (child === 'classifier.models' || child === 'image.models') {
       if (!Array.isArray(item)) throw new HarnessConfigError(source, child, 'must be an array of model identities.');
-      merged[key] = item.map((entry, index): ClassifierModelRef => {
+      merged[key] = item.map((entry, index): ConfiguredModelRef => {
         const location = `${child}.${index}`;
         const model = object(entry, source, location);
         const { provider, id } = model;

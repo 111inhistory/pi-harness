@@ -1,12 +1,12 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { isRetryableAssistantError, type ClassifierContext, type ClassifierResult } from '@earendil-works/pi-ai';
 import type { ModelRegistry } from '@earendil-works/pi-coding-agent';
-import type { ClassifierModelRef } from './harness-config.ts';
+import type { ConfiguredModelRef } from './harness-config.ts';
 
 export type ClassifierRun = {
-  readonly outcome: 'answered'; readonly model: ClassifierModelRef; readonly result: ClassifierResult;
+  readonly outcome: 'answered'; readonly model: ConfiguredModelRef; readonly result: ClassifierResult;
 } | {
-  readonly outcome: 'failed'; readonly model: ClassifierModelRef;
+  readonly outcome: 'failed'; readonly model: ConfiguredModelRef;
   readonly errorMessage: string;
 } | {
   readonly outcome: 'aborted' | 'not_in_catalog';
@@ -14,7 +14,7 @@ export type ClassifierRun = {
 
 interface ClassifierRequest {
   readonly registry: Pick<ModelRegistry, 'findOfType' | 'classify'>;
-  readonly models: readonly ClassifierModelRef[];
+  readonly models: readonly ConfiguredModelRef[];
   readonly context: ClassifierContext;
   /** The caller owns the operation deadline and aborts this signal. */
   readonly signal?: AbortSignal | undefined;
@@ -30,7 +30,7 @@ function unavailable(error: unknown): boolean {
 }
 
 export async function runClassifier({ registry, models, context, signal, maxAttemptsPerModel, retryDelayMs, debitAttempt }: ClassifierRequest): Promise<ClassifierRun> {
-  let lastFailure: { model: ClassifierModelRef; errorMessage: string } | undefined;
+  let lastFailure: { model: ConfiguredModelRef; errorMessage: string } | undefined;
   const aborted = (): ClassifierRun => ({ outcome: 'aborted' });
   for (const ref of models) {
     if (signal?.aborted) return aborted();

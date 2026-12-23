@@ -21,14 +21,14 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { parse, stringify } from 'smol-toml';
-import { HARNESS_CONFIG_VERSION, harnessConfigBody, resolveHarnessConfig, type ClassifierModelRef } from '../../src/harness-config.ts';
+import { HARNESS_CONFIG_VERSION, harnessConfigBody, resolveHarnessConfig, type ConfiguredModelRef } from '../../src/harness-config.ts';
 import { RoutingConfigError, validateRoutingConfig, type RoutingConfig } from '../../src/subagent/routing.ts';
 
 export const BACKUP_SUFFIX = '.pre-routing-v4';
 
 export interface LegacyRoutingConfig {
   readonly version: 3;
-  readonly classifier: ClassifierModelRef;
+  readonly classifier: ConfiguredModelRef;
   readonly instructions: RoutingConfig['instructions'];
   readonly roles: RoutingConfig['roles'];
 }
@@ -42,7 +42,7 @@ export interface PlannedChange {
 
 export interface RoutingV4Plan {
   readonly agentDir: string;
-  readonly classifier: ClassifierModelRef | null;
+  readonly classifier: ConfiguredModelRef | null;
   /** Fixed commit order: harness.json first, subagent-routing.toml second. */
   readonly changes: readonly PlannedChange[];
 }
@@ -204,7 +204,7 @@ export function planRoutingV4Migration(rawAgentDir: string): RoutingV4Plan {
   const harnessStat = inspectRegularFile(harnessPath);
   let harnessBefore: Buffer | undefined;
   let harnessParsed: Record<string, unknown> | undefined;
-  let existingModels: readonly ClassifierModelRef[] = [];
+  let existingModels: readonly ConfiguredModelRef[] = [];
   if (harnessStat.exists) {
     harnessBefore = readFileSync(harnessPath);
     const parsedJson: unknown = JSON.parse(harnessBefore.toString('utf8'));

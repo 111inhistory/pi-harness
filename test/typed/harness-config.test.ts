@@ -110,6 +110,7 @@ test('absent config files resolve to the built-in defaults', async (t) => {
   const config = loadHarnessConfig({ cwd, agentDir, projectTrusted: true });
   assert.deepEqual(config, DEFAULT_HARNESS_CONFIG);
   assert.deepEqual(config.classifier.models, []);
+  assert.deepEqual(config.image.models, []);
   assert.equal(config.subagent.maxDepth, 2);
   assert.equal(config.subagent.maxActiveBatches, 4);
   assert.equal(config.subagent.maxActiveSubagents, 7);
@@ -652,6 +653,27 @@ test('only global files may configure classifier.models', async (t) => {
     'an untrusted project list is ignored');
 });
 
+test('only global files may configure image.models', async (t) => {
+  const { agentDir, cwd } = await tempRoots(t);
+  assert.deepEqual(DEFAULT_HARNESS_CONFIG.image.models, []);
+  assert.deepEqual(loadHarnessConfig({ cwd, agentDir, projectTrusted: true }).image.models, []);
+
+  await writeJson(path.join(agentDir, 'harness.json'), {
+    image: { models: [{ provider: 'fake-provider', id: 'fake-image-primary' }] },
+  });
+  assert.deepEqual(loadHarnessConfig({ cwd, agentDir, projectTrusted: true }).image.models,
+    [{ provider: 'fake-provider', id: 'fake-image-primary' }]);
+
+  await writeJson(path.join(cwd, '.pi', 'harness.json'), {
+    image: { models: [{ provider: 'fake-provider', id: 'fake-image-project' }] },
+  });
+  assert.throws(() => loadHarnessConfig({ cwd, agentDir, projectTrusted: true }),
+    (error: unknown) => error instanceof HarnessConfigError && error.field === 'image');
+  const untrusted = loadHarnessConfig({ cwd, agentDir, projectTrusted: false });
+  assert.deepEqual(untrusted.image.models, [{ provider: 'fake-provider', id: 'fake-image-primary' }],
+    'an untrusted project list is ignored');
+});
+
 test('every existing layer must declare the current Harness version', async (t) => {
   const { agentDir, cwd } = await tempRoots(t);
   const file = path.join(cwd, '.pi', 'harness.json');
@@ -665,7 +687,8 @@ test('every existing layer must declare the current Harness version', async (t) 
 
 test('project layers reject global-only nodes even when empty and append blacklist patterns once', () => {
   const denied = [
-    ['classifier', { classifier: {} }], ['shell.approval', { shell: { approval: { ruleFiles: [] } } }],
+    ['classifier', { classifier: {} }], ['image', { image: {} }],
+    ['shell.approval', { shell: { approval: { ruleFiles: [] } } }],
     ['btw', { btw: {} }], ['codemode', { codemode: {} }], ['capability.search', { capability: { search: {} } }],
     ['subagent.routingRetry', { subagent: { routingRetry: {} } }],
     ['subagent.inheritedToolWaitMs', { subagent: { inheritedToolWaitMs: 10 } }],
@@ -678,16 +701,18 @@ test('project layers reject global-only nodes even when empty and append blackli
     ['global-a', 'global-b', 'local-a', 'local-b']);
 });
 
-test('classifier.models rejects non-list and malformed model identities', () => {
-  const bad = (value: unknown) => resolveError([{ source: 'global', value: { classifier: { models: value } } }]);
-  for (const value of [null, 'fake-provider/fake-model', { provider: 'fake-provider', id: 'fake-model' }]) {
-    expectError(bad(value), 'global', 'classifier.models');
+test('classifier.models and image.models reject non-list and malformed model identities', () => {
+  for (const key of ['classifier', 'image'] as const) {
+    const bad = (value: unknown) => resolveError([{ source: 'global', value: { [key]: { models: value } } }]);
+    for (const value of [null, 'fake-provider/fake-model', { provider: 'fake-provider', id: 'fake-model' }]) {
+      expectError(bad(value), 'global', `${key}.models`);
+    }
+    for (const value of [[null], [{}], [{ provider: 'fake-provider' }], [{ id: 'fake-model' }],
+      [{ provider: ' ', id: 'fake-model' }], [{ provider: 'fake-provider', id: ' ' }],
+      [{ provider: 'fake-provider', id: 'fake-model', api: 'fake-api' }]]) {
+      expectError(bad(value), 'global', `${key}.models.0`);
+    }
+    expectError(bad([{ provider: 'fake-provider', id: 'fake-model' }, { provider: 1, id: 'fake-other' }]),
+      'global', `${key}.models.1`);
   }
-  for (const value of [[null], [{}], [{ provider: 'fake-provider' }], [{ id: 'fake-model' }],
-    [{ provider: ' ', id: 'fake-model' }], [{ provider: 'fake-provider', id: ' ' }],
-    [{ provider: 'fake-provider', id: 'fake-model', api: 'fake-api' }]]) {
-    expectError(bad(value), 'global', 'classifier.models.0');
-  }
-  expectError(bad([{ provider: 'fake-provider', id: 'fake-model' }, { provider: 1, id: 'fake-other' }]),
-    'global', 'classifier.models.1');
 });

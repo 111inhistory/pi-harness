@@ -11,7 +11,7 @@ Use the configuration references from the same installed package as this skill. 
 
 | User goal | File and reference |
 | --- | --- |
-| Subagent limits and budgets, classifier models, Capability search or lazy schema, Shell preflight, Codemode sandbox limits, or `/btw` | `harness.json` with `"version": 1`. Read `../../docs/dev/harness-configuration.md` and `../../config/harness.json`. |
+| Subagent limits and budgets, classifier or image models, Capability search or lazy schema, Shell preflight, Codemode sandbox limits, or `/btw` | `harness.json` with `"version": 1`. Read `../../docs/dev/harness-configuration.md` and `../../config/harness.json`. |
 | Model, thinking level, tools, instructions, or per-branch Codemode mode | `presets.toml` with `version = 1` and `[presets.<name>]`. Read the model Preset section in `../../docs/dev/harness-configuration.md` and `../../config/presets.toml`. |
 | Fresh Subagent roles and model candidates | `subagent-routing.toml` with `version = 4`. Read Fresh routing Presets in `../../docs/dev/harness-configuration.md` and `../../config/subagent-routing.toml`. Set `classifier.models` in global `harness.json`. Verify that candidate Presets and models exist. |
 | Hooks and branch overrides | `hooks.toml` with `version = 1` and `[hooks.<id>]`, or the `hooks` table of a Preset. Read Hooks in `../../docs/dev/harness-configuration.md`. Use `/hooks` for branch muting. |

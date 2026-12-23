@@ -1,6 +1,7 @@
 {
   "version": 1,
   "classifier": { "models": [] },
+  "image": { "models": [] },
   "hooks": { "timeoutMs": 5000 },
   "subagent": {
     "maxDepth": 2,

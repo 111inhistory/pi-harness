@@ -4,7 +4,7 @@
  */
 
 import { readConfigDocument } from '../config-storage.ts';
-import { DEFAULT_HARNESS_CONFIG, type ClassifierModelRef, type RoutingRetryConfig } from '../harness-config.ts';
+import { DEFAULT_HARNESS_CONFIG, type ConfiguredModelRef, type RoutingRetryConfig } from '../harness-config.ts';
 import { runClassifier } from '../classifier-client.ts';
 import { composeAssignment } from './prompt.ts';
 import { retryDelayMs, type Api, type Model, type ClassifierContext, type ClassifierChoiceQuestion } from '@earendil-works/pi-ai';
@@ -109,7 +109,7 @@ export function validateRoutingConfig(value: unknown): RoutingConfig {
 
 export interface RouteSubagentInput {
   readonly registry: Pick<ModelRegistry, 'find' | 'findOfType' | 'classify'>;
-  readonly models: readonly ClassifierModelRef[];
+  readonly models: readonly ConfiguredModelRef[];
   readonly task: string;
   readonly context?: string | null;
   readonly signal?: AbortSignal | undefined;
@@ -192,7 +192,7 @@ function abortedError(stage: number): SubagentRoutingError {
   return new SubagentRoutingError("routing_aborted", `Routing aborted before classifier call ${stage}.`, { stage });
 }
 
-function classificationFailedError(stage: number, classifier: ClassifierModelRef, nativeError: string): SubagentRoutingError {
+function classificationFailedError(stage: number, classifier: ConfiguredModelRef, nativeError: string): SubagentRoutingError {
   return new SubagentRoutingError(
     "routing_classification_failed",
     `Classifier call ${stage} (${classifier.provider}/${classifier.id}) failed: ${nativeError}`,
@@ -249,7 +249,7 @@ function selectLabel(stage: number, key: string, answers: unknown, criteria: Rec
 
 /** Keep routing-specific diagnostics and answer validation at the caller. */
 async function classifyChoice({ stage, key, registry, models, signal, budget, retry, state, question }: {
-  stage: number; key: string; registry: RouteSubagentInput['registry']; models: readonly ClassifierModelRef[];
+  stage: number; key: string; registry: RouteSubagentInput['registry']; models: readonly ConfiguredModelRef[];
   signal: AbortSignal | undefined; budget: RouteSubagentInput['budget']; retry: RoutingRetryConfig;
   state: ClassifierContext['state']; question: ClassifierChoiceQuestion;
 }): Promise<string> {

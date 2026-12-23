@@ -15,7 +15,7 @@ Harness 使用 `harness.json` 配置执行限额、检索参数和 Subagent 的�
 
 缺少文件时使用前一层值。普通对象按字段合并；提示词段落按后文的替换与追加顺序应用。未知字段、类型错误、无效数值或不完整的新深度 Budget 会报错，消息包含来源和字段路径。无效配置不静默回退。
 
-每份存在的 `harness.json` 都必须声明顶层 `"version": 1`。Harness 独立校验两层文件的版本，再合并设置。项目层不能声明 `classifier`、`shell.approval`、`btw`、`codemode`、`capability.search`、`subagent.routingRetry` 或 `subagent.inheritedToolWaitMs`。即使配置块为空，Harness 也会拒绝项目层的这些字段。
+每份存在的 `harness.json` 都必须声明顶层 `"version": 1`。Harness 独立校验两层文件的版本，再合并设置。项目层不能声明 `classifier`、`image`、`shell.approval`、`btw`、`codemode`、`capability.search`、`subagent.routingRetry` 或 `subagent.inheritedToolWaitMs`。即使配置块为空，Harness 也会拒绝项目层的这些字段。
 
 **迁移旧文件。** 停止 Pi 后，执行 `npm run migrate:config-v1 -- --agent-dir DIR [--project-dir DIR]` 预检；确认后添加 `--apply`。若项目文件包含仅限全局的字段，脚本报告违规路径且不写入。迁移逐文件替换，生成 `.pre-config-v1` 备份并拒绝覆盖同名备份。若中途失败，先检查原文件与备份，再决定是否继续。
 
@@ -339,6 +339,18 @@ npm run migrate:config-toml -- subagent-routing.json
 脚本显式提供的 `max_output_tokens` 优先于插件默认值。宿主按每 token 4 个 UTF-8 字节估算输出大小，并同时限制为最多 2,000 行。超出任一上限时保留头尾，保存完整输出并返回文件路径。
 
 `codemode.mode` 默认读取 Pi 设置。模型 Preset 可在本会话分支上覆盖生效模式（见下节），影响声明投影和顶层调用资格，不改写 Pi 设置或工具 `exposure`。
+
+### 分类与图片生成模型
+
+全局 `harness.json` 配置有序候选。`classifier.models` 与 Fresh 路由和 Hook 分类共用，`image.models` 用于生成图片。两者默认均为 `[]`，每项只接受非空的 `provider` 和 `id`。例如：
+
+```json
+{
+  "version": 1,
+  "classifier": { "models": [{ "provider": "fake-provider", "id": "fake-classifier" }] },
+  "image": { "models": [{ "provider": "fake-provider", "id": "fake-image" }] }
+}
+```
 
 ### 模块加载限制
 
