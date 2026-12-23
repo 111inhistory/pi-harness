@@ -139,23 +139,21 @@ test("retries a network failure and a recoverable 5xx once each, with bounded ex
 
   const pending = outcome(route({
     registry, budget, task: "TASK", config: CONFIG,
-    retry: { maxAttempts: 3, baseDelayMs: 80, maxDelayMs: 120, jitterRatio: 0 },
+    retry: { maxAttempts: 3, baseDelayMs: 100, maxDelayMs: 160, jitterRatio: 0 },
   }));
   await flush();
   assert.equal(registry.calls.length, 1);
-
-  await waitForCalls(registry, 2, "the first retry");
-  assert.ok(registry.calls[1].startedAt - registry.calls[0].startedAt >= 70,
-    "the first retry waits close to the configured base delay");
-  const secondAt = performance.now();
-  await waitForCalls(registry, 3, "the second retry");
-  const thirdAt = performance.now();
-  assert.ok(thirdAt - secondAt >= 100, "the second retry waits the capped longer delay");
 
   const { value, error } = await pending;
   assert.equal(error, undefined);
   assert.equal(value.roleId, "executor");
   assert.equal(registry.calls.length, 3);
+  // Measure intervals between recorded call entries rather than polling wake-ups
+  // so Windows timer-tick quantization and CI scheduling lag do not shrink the gap.
+  const firstWait = registry.calls[1].startedAt - registry.calls[0].startedAt;
+  const secondWait = registry.calls[2].startedAt - registry.calls[1].startedAt;
+  assert.ok(firstWait >= 75, `the first retry waits close to the 100ms base delay (got ${firstWait.toFixed(1)}ms)`);
+  assert.ok(secondWait >= 130, `the second retry waits the capped 160ms delay (got ${secondWait.toFixed(1)}ms)`);
   assert.deepEqual(budget.debits, [1, 2, 3], "each physical provider attempt is charged exactly once");
   assert.ok(registry.calls.every((call) => call.options.maxRetries === 0), "the SDK inner retry is disabled, not stacked");
 });
@@ -209,25 +207,23 @@ test("jitter shortens the retry wait but never increases the attempt count", asy
   ]);
   const budget = createBudget();
 
-  const started = performance.now();
   const pending = outcome(route({
     registry, budget, task: "TASK", config: CONFIG,
-    retry: { maxAttempts: 3, baseDelayMs: 200, maxDelayMs: 200, jitterRatio: 0.25 },
+    retry: { maxAttempts: 3, baseDelayMs: 400, maxDelayMs: 400, jitterRatio: 0.5 },
   }));
   await flush();
   assert.equal(registry.calls.length, 1);
-
-  await sleep(100);
-  assert.equal(registry.calls.length, 1, "jitter never shortens the wait below the configured fraction");
-  await waitForCalls(registry, 2, "the first jittered retry");
-  const secondAt = performance.now();
-  assert.ok(secondAt - started < 200, "full jitter shortens the 200ms base wait");
-  await waitForCalls(registry, 3, "the second jittered retry");
 
   const { error } = await pending;
   assert.equal(error?.code, "routing_classification_failed");
   assert.equal(error.detail.nativeError, "fetch failed");
   assert.equal(error.detail.stage, 1);
+  assert.equal(registry.calls.length, 3);
+  const firstWait = registry.calls[1].startedAt - registry.calls[0].startedAt;
+  const secondWait = registry.calls[2].startedAt - registry.calls[1].startedAt;
+  assert.ok(firstWait >= 165, `jitter never shortens the 200ms floor (got ${firstWait.toFixed(1)}ms)`);
+  assert.ok(firstWait < 360, `full jitter shortens the 400ms base wait (got ${firstWait.toFixed(1)}ms)`);
+  assert.ok(secondWait >= 165, `the second retry also respects the 200ms floor (got ${secondWait.toFixed(1)}ms)`);
   assert.deepEqual(budget.debits, [1, 2, 3], "three attempts are the bound, even with a fourth response available");
 
   await sleep(250);

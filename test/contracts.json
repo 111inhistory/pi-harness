@@ -1335,9 +1335,9 @@
       "reason": "Shared tests only retire journal cases and update current instruction expectations. Configuration lookup, trust, precedence, defaults and capacity resolution are unchanged and passed."
     },
     "subagent.routing": {
-      "docs": "5f7985e8e485204910c46b8defe449cfee3ce392a6df0a06aa90fbfcd14c752a",
-      "tests": "3961795d07c8169af06f9b01ae632320c2f1c4830d29f7e814ba4f5445d5c567",
-      "reason": "The harness config wording separates Preset execution denials from SDK registration depth limits; routing selection and tests are unchanged."
+      "docs": "367be57ffdab46c6321dbe26258e0e7c4c17a3b35c536dfabc77a2bfabf7581b",
+      "tests": "9a8a00552a4a4d50ab0cccf0f1485b685895883f2d40f705c3802e9a5e7564bb",
+      "reason": "Measure retry backoff and jitter directly from recorded classify call timestamps with wider Windows CI scheduling margin; routing retry behavior and docs are unchanged."
     }
   }
 }
