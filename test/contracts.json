@@ -108,6 +108,24 @@
       ]
     },
     {
+      "id": "codemode.model-modules",
+      "kind": "design",
+      "docs": [
+        {
+          "path": "docs/dev/harness-configuration.md",
+          "heading": "### 分类与图片生成模型"
+        },
+        {
+          "path": "docs/dev/interface-contract.md",
+          "heading": "### Codemode 分类与图片生成"
+        }
+      ],
+      "tests": [
+        "test/typed/harness-config.test.ts",
+        "test/typed/codemode-model-modules.test.ts"
+      ]
+    },
+    {
       "id": "codemode.output-limits",
       "kind": "design",
       "docs": [
@@ -1204,9 +1222,9 @@
       "reason": "Only duplicate in-process MCP transport listener and microtask response plumbing is shared. All five real-SDK scenarios retain original server-specific capabilities, request responses, call/resource tracking, actual extension installation order, assertions and per-file environment isolation. No protocol or runtime contract changed."
     },
     "capability.activation-reachability": {
-      "docs": "745288e779332fe9cc8749a9477d0e924a59689de7f4e0551205673eda911130",
-      "tests": "722b6d6e33c13206362117339bb45edb4c12d99d99a7728f5538b1bf56782c6c",
-      "reason": "Only placement replay and cache claims changed in the memory document. MCP registration waiting, reachability, coverage and backend eligibility are unchanged; their existing tests passed."
+      "docs": "cd80a08b07116564a1116c61a48762b91245beb970591c077e019ee773e7d483",
+      "tests": "5e7ade8c4a8e920b56c017b8ddab03df873694cff6c70d0025286e96b6988ffe",
+      "reason": "The Codemode section now names two package modules; tool activation and reachability rules did not change. An offline Pi CLI run in only mode with colliding extensions resolved both names as modules, retained the direct classifier declaration, and did not promote a script-only gen_image tool. The SDK model test also ran with write and bash excluded."
     },
     "preset.runtime": {
       "docs": "c45579af22042555801e090274dfc8a8f7f9284bd3343cecef199ead61d65a0d",

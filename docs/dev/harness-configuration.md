@@ -342,7 +342,7 @@ npm run migrate:config-toml -- subagent-routing.json
 
 ### 分类与图片生成模型
 
-全局 `harness.json` 配置有序候选。`classifier.models` 与 Fresh 路由和 Hook 分类共用，`image.models` 用于生成图片。两者默认均为 `[]`，每项只接受非空的 `provider` 和 `id`。例如：
+[预置模型模块](interface-contract.md#codemode-分类与图片生成)读取全局 `harness.json` 的有序候选。`classifier.models` 与 Fresh 路由和 Hook 分类共用，`image.models` 用于生成图片。两者默认均为 `[]`，每项只接受非空的 `provider` 和 `id`。例如：
 
 ```json
 {
@@ -351,6 +351,10 @@ npm run migrate:config-toml -- subagent-routing.json
   "image": { "models": [{ "provider": "fake-provider", "id": "fake-image" }] }
 }
 ```
+
+`await models.getDefaults("classifier")` 和 `await models.getDefaults("image")` 只返回当前加载的全局候选标识。模块每次先读分支 Store 的同名键，如 `load("image.models")`。键不存在时读取全局候选，不写回 Store；`/reload` 后随新配置生效。显式列表替换全部候选，`[]` 禁用，`store("image.models", undefined)` 恢复跟随全局配置。分支覆盖不改变 Hook 或路由选模。
+
+`store("image.options", { aspectRatio: "16:9", size: "2K" })` 为当前分支设置生成参数。仅接受这两个可选的非空字符串。单次 `generate()` 按字段覆盖默认值，不修改 Store；省略字段或传入 `undefined` 时沿用该字段的默认值。参考图只从当次调用传入。
 
 ### 模块加载限制
 

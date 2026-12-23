@@ -71,6 +71,8 @@ Capability 应避免让 Main 接触与当前工作无关的资源目录和检索
 
 Codemode 脚本使用静态字符串字面量同步调用 `importModule(id)`，支持包内模块、`agentDir/codemode-modules` 模块和工作区内的相对路径。路径、依赖图和大小限制见[模块加载限制](harness-configuration.md#模块加载限制)。预置模块的首部 JSDoc 摘要供 `api()`／`describe()` 查询，完整源码不进入系统提示词。
 
+包内[分类与图片生成模块](#codemode-分类与图片生成)占用 `classifier` 和 `gen_image` 两个脚本名称。已有同名用户模块需要改名。两者不增加顶层工具，导入和调用均不激活 `write` 或 Shell。
+
 模块首部可用 [`@requires` 声明依赖](harness-configuration.md#模块依赖自动激活)。宿主整批预检静态模块图中的依赖，通过 Capability 动态激活缺少的成员，确认实际可调用后再固定本次脚本和模块共用的工具集合。声明不授予额外权限。
 
 模块中的 `tools.*` 和 `models.*` 沿用当前会话权限，`sleep(ms)` 受取消信号、截止时间和会话代次约束。跨调用需要保留的配置或可恢复状态使用分支级 `store()`／`load()`，仅在脚本成功且代次仍有效时写入。
@@ -80,6 +82,27 @@ Codemode 可用时，`on` 和 `only` 均支持[延迟 schema](harness-configurat
 未声明的依赖需要在脚本启动前通过 Capability 选好。脚本运行期间激活的普通工具从下一次调用起可用。对启动时已准入的 pending namespace，按名称查询或调用会在当前取消信号、截止时间和会话代次内等待就绪。就绪后，无论成员在脚本启动前还是启动后注册，当前脚本都只能访问该 namespace 中通过准入的成员，报错也只列出这些成员。
 
 该边界不承诺让模型忘记此前已读的用户正文，也不构成文件系统沙箱。基础文件工具仍按当前权限工作。
+
+### Codemode 分类与图片生成
+
+用 `await api("classifier", "gen_image")` 查看两个包内模块。分类函数的 `state` 是 JSON 对象，末尾均可传 `{ images: [图片块] }`。返回值沿用 Pi 的单题答案：
+
+- `judge(question, state, options?)` 返回 `probability`，默认判据是条件成立或不成立。`options.criteria` 可用 `{ true: "…", false: "…" }` 指定判据。阈值由调用方决定，切换模型时应[重新验收](known-issues.md#分类器模型切换需要按调用场景验收)。
+- `choose(question, state, criteria, options?)` 接收标签到判据的映射，返回 `choice`、`probabilities` 和 `confidence`。
+- `score(question, state, criteria, options?)` 接收从低到高的判据数组，返回 `score` 和 `confidence`。
+
+`generate(prompt, options?)` 接受 `images` 参考图、`aspectRatio` 和 `size`，返回第一个标准图片块，不自动展示或保存。只收到文字时报告未生成图片并附上说明。多题分类或需要完整输出时使用 `models.classify()` 或 `models.generateImages()`。
+
+```js
+const { generate } = importModule("gen_image")
+const { judge } = importModule("classifier")
+const pic = await generate("雪山日出", { aspectRatio: "16:9" })
+const answer = await judge("画面中有雪山吗？", {}, { images: [pic] })
+if (answer.probability > 0.8) image(pic)
+return answer
+```
+
+每次从[当前候选](harness-configuration.md#分类与图片生成模型)首项开始，按供应商查询可用目录，跳过目录中不可用的模型。传入图片时，只选择 `input` 数组明确包含 `"image"` 的模型。没有候选时提示配置，全部跳过时汇总各项标识与原因。配置跨供应商候选时，实际接收状态、提示词或图片的供应商可能随可用性变化。目录查询抛错、取消、超时或模型请求发出后失败均停止，不根据错误文案切换模型重发。调用沿用会话身份、取消信号、代次检查、每脚本最多四个并发模型调用和工具结果用量汇总。
 
 ### 本地与远端分流
 

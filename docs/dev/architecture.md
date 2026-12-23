@@ -176,6 +176,8 @@ Harness 用 `result-rendering.ts` 为没有专用结果渲染器的工具提供�
 
 `src/capability/codemode.ts` 注册 Codemode，使用 `@earendil-works/pi-codemode` 的沙盒、解析和声明渲染能力。`codemode-renderer.ts` 负责 TUI 展示。`native-discovery.ts` 在 MCP 注册时保留原始工具名，`tool-surface.ts` 以原名匹配配置，区分 Pi 统一标为 `deferred` 的两种调用面。会话内的扩展通过事件总线共享这份记录。
 
+`codemode-modules/classifier.js` 和 `gen_image.js` 在沙盒内读取分支覆盖、选择候选并组装请求。宿主从当前配置提供默认标识，经 Pi 模型目录解析实际模型并汇总用量。见[分类与图片生成](interface-contract.md#codemode-分类与图片生成)。
+
 `codemode-catalog.ts` 统一判定资源准入与[名称优先级](interface-contract.md#原生发现入口与-codemode)。`prepareLoadout` 按 Pi 本次传入的启用集合判定冲突；钩子内读取的活动列表可能仍属上一次加载。宿主只保留冲突工具名供顶层调用和声明查询复用，执行时另查实时权限。提示词和沙箱分别按当前状态构建目录。脚本启动时确定普通工具集合，沙箱的 `ALL_TOOLS` 和 `tools` 使用这份快照。已准入的 pending namespace 就绪后，按名称查询、执行和错误提示只补入该 namespace 中获准的新成员，不重新加载其他工具。
 
 受控模块加载（`src/capability/module-loader.ts`、`src/capability/module-runtime.ts`）在进入沙盒前解析静态字符串字面量的 `importModule(...)` 依赖图、校验路径与大小／深度／循环限制，并在沙盒内同步返回缓存的 `module.exports` 对象。`module-dependencies.ts` 按注册表和 MCP 原名解析 `@requires`，按当前作用域、黑名单和整批目录投影筛选成员。首次选择只预检 pending 命名空间的权限与名称占用，不授予调用权。宿主等待获准的连接，复核代次、项目信任与成员权限，通过 `tool-access.ts` 持久化动态选择，再从 SDK 实际可用的工具建立脚本快照。`sleep(ms)` 绑定当前执行取消信号、deadline 与代次围栏。顶层调用与活跃 Codemode 嵌套调用通过宿主维护的活跃 `toolCallId` 集合严格区分：非 Codemode 嵌套调用不能获得 `codemode-only` 权限，模型侧 `<capabilities>` 与发现结果不再暴露原始 Pi `exposure` 枚举。

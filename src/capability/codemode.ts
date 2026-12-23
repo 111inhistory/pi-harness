@@ -33,7 +33,7 @@ import {
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
 import { combineModelUsage } from '../model-usage.ts';
-import { DEFAULT_HARNESS_CONFIG, type HarnessConfigProvider } from '../harness-config.ts';
+import { DEFAULT_HARNESS_CONFIG, type HarnessConfig, type HarnessConfigProvider } from '../harness-config.ts';
 import { promptString } from '../prompt-text.ts';
 import { planNoSchema } from './lazy-schemas.ts';
 import { effectiveCodemodeMode } from './codemode-mode.ts';
@@ -62,6 +62,7 @@ import {
 } from './codemode-renderer.ts';
 
 const codemodeScope = promptString('native-discovery.json', 'codemodeScope');
+const codemodeModels = promptString('native-discovery.json', 'codemodeModels');
 const codemodeWorkflowReuse = promptString('native-discovery.json', 'codemodeWorkflowReuse');
 const harnessPackageDir = fileURLToPath(new URL('../../', import.meta.url));
 
@@ -229,7 +230,7 @@ function modelInfo<T extends object>(model: T): Omit<T, 'headers'> {
 }
 
 /** Reuse native model execution; resolve only catalog identities, never caller URLs/headers. */
-function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undefined) => void): CodemodeTool[] {
+function modelGlobals(ctx: ExtensionToolContext, config: HarnessConfig, addUsage: (usage: Usage | undefined) => void): CodemodeTool[] {
   const registry = ctx.modelRegistry;
   let active = 0;
   const waiting: (() => void)[] = [];
@@ -239,6 +240,11 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
   };
   const release = () => { const next = waiting.shift(); if (next) next(); else active--; };
   return [
+    { name: 'models.getDefaults', spread: true, execute(value) {
+      const [type] = argsOf(value);
+      if (type !== 'classifier' && type !== 'image') throw new Error('Expected classifier or image.');
+      return config[type].models.map(({ provider, id }) => ({ provider, id }));
+    } },
     { name: 'models.getModelsOfType', spread: true, execute(value) {
       const [type, provider] = argsOf(value);
       return registry.getModelsOfType(modelType(type), typeof provider === 'string' ? provider : undefined).map(modelInfo);
@@ -304,8 +310,7 @@ function modelGlobals(ctx: ExtensionToolContext, addUsage: (usage: Usage | undef
 }
 
 function buildCodemodeDescription(): string {
-  const base = `${CODEMODE_DESCRIPTION}\n\`models\`: classifiers and image generation via \`models.getAvailableOfType()\`, \`models.classify()\`, \`models.generateImages()\`.`;
-  return `${base}\n${codemodeScope}\n${codemodeWorkflowReuse}`
+  return `${CODEMODE_DESCRIPTION}\n${codemodeModels}\n${codemodeScope}\n${codemodeWorkflowReuse}`
     .split('\n')
     .filter((line) => !/\bsearchTools\b/.test(line))
     .join('\n');
@@ -934,7 +939,7 @@ export function installCapabilityCodemode(
                   return undefined;
                 },
               },
-              ...modelGlobals(ctx, addUsage),
+              ...modelGlobals(ctx, config, addUsage),
             ],
           });
 
