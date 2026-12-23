@@ -199,23 +199,32 @@ test('configured Codemode memory and output defaults apply per call while script
   assert.match(scriptOutput(exhausted), /out of memory/i);
 });
 
-test('Codemode keeps both ends by line budget and saves the complete text', { timeout: 20000 }, async () => {
+test('Codemode clips text independently of displayed images and their paths', { timeout: 20000 }, async t => {
   const { pi, definitions } = registrationFixture();
   installCapabilityCodemode(pi, () => () => true, () => () => true);
   const ctx = {
     tools: [], sessionManager: { getBranch: () => [] }, modelRegistry: {},
   } as unknown as ExtensionToolContext;
   const rows = Array.from({ length: 2500 }, (_, index) => `row ${index + 1}`).join('\n');
+  const gif = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
   const result = await definitions.get('codemode')!.execute('line-output',
-    { code: `// @options: {"max_output_tokens": ${Number.MAX_SAFE_INTEGER}}\nreturn ${JSON.stringify(rows)};` }, undefined, undefined, ctx);
+    { code: `// @options: {"max_output_tokens": ${Number.MAX_SAFE_INTEGER}}\nimage("data:image/gif;base64,${gif}"); return ${JSON.stringify(rows)};` }, undefined, undefined, ctx);
+  const label = result.content[1];
+  assert.ok(label?.type === 'text');
+  const imagePath = /^\[Image saved to (.+) \(image\/gif, /.exec(label.text)?.[1];
+  assert.ok(imagePath, label.text);
+  t.after(() => rm(imagePath, { force: true }));
+  assert.equal((await readFile(imagePath)).toString('base64'), gif);
+  assert.deepEqual(result.content[2], { type: 'image', mimeType: 'image/gif', data: gif });
   const output = scriptOutput(result).slice(scriptOutput(result).indexOf('\nOutput:\n') + '\nOutput:\n'.length);
   assert.match(output, /^row 1\n/);
   assert.match(output, /\nrow 2500\n\n\[Full output: /);
   assert.match(output, /\n\.\.\. \[omitted lines 1001-1500\] \.\.\.\n/);
   assert.doesNotMatch(output, /\nrow 1001\n/);
   const fullOutputPath = (result as { details?: { fullOutputPath?: unknown } }).details?.fullOutputPath;
-  assert.equal(typeof fullOutputPath, 'string');
-  assert.equal(await readFile(fullOutputPath as string, 'utf8'), rows, 'the full text is saved before clipping');
+  assert.ok(typeof fullOutputPath === 'string');
+  t.after(() => rm(path.dirname(fullOutputPath), { recursive: true, force: true }));
+  assert.equal(await readFile(fullOutputPath, 'utf8'), rows, 'the full text is saved before clipping');
 });
 
 test('Codemode owns accumulated model usage without mutating the producer', { timeout: 20000 }, async () => {

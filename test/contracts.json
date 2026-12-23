@@ -122,7 +122,9 @@
       ],
       "tests": [
         "test/typed/harness-config.test.ts",
-        "test/typed/codemode-model-modules.test.ts"
+        "test/typed/codemode-model-modules.test.ts",
+        "test/typed/codemode-model-sdk.test.ts",
+        "test/typed/codemode-images.test.ts"
       ]
     },
     {

@@ -33,6 +33,7 @@ import {
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import type { ClassifierContext, ImagesContext, ModelType, Usage } from '@earendil-works/pi-ai';
 import { combineModelUsage } from '../model-usage.ts';
+import { displayImages } from './codemode-images.ts';
 import { DEFAULT_HARNESS_CONFIG, type HarnessConfig, type HarnessConfigProvider } from '../harness-config.ts';
 import { promptString } from '../prompt-text.ts';
 import { planNoSchema } from './lazy-schemas.ts';
@@ -1028,13 +1029,15 @@ export function installCapabilityCodemode(
             text = `${clipped.text}\n\n[Full output: ${fullOutputPath}]`;
           }
 
+          // Keep the path next to its image, outside the clipped script text.
+          const images = await displayImages(result.output.filter(item => item.type === 'image'), execController.signal);
           return {
             content: [
               {
                 type: 'text' as const,
                 text: `Script ${result.ok ? 'completed' : 'failed'}\nWall time ${((performance.now() - started) / 1000).toFixed(3)} seconds\nOutput:\n${text}`,
               },
-              ...result.output.filter((item) => item.type === 'image').map(({ type, data, mimeType }) => ({ type, data, mimeType })),
+              ...images,
             ],
             details: {
               calls: calls.map((call): CodemodeNestedCallDetail => ({

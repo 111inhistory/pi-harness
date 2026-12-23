@@ -336,7 +336,7 @@ npm run migrate:config-toml -- subagent-routing.json
 | `codemode.memoryLimitBytes` | 268,435,456 | Harness 沙箱内存上限，单位为字节 |
 | `codemode.defaultMaxOutputTokens` | 10,000 | 未显式指定时的输出 token 上限 |
 
-脚本显式提供的 `max_output_tokens` 优先于插件默认值。宿主按每 token 4 个 UTF-8 字节估算输出大小，并同时限制为最多 2,000 行。超出任一上限时保留头尾，保存完整输出并返回文件路径。
+脚本显式提供的 `max_output_tokens` 优先于插件默认值。宿主按每 token 4 个 UTF-8 字节估算文本输出大小，并同时限制为最多 2,000 行。超出任一上限时保留头尾，保存完整文本并返回文件路径。展示的图片及其临时路径独立交付，不参与文本截断。
 
 `codemode.mode` 默认读取 Pi 设置。模型 Preset 可在本会话分支上覆盖生效模式（见下节），影响声明投影和顶层调用资格，不改写 Pi 设置或工具 `exposure`。
 
