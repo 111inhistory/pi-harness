@@ -4,6 +4,18 @@
 
 ## 已知缺陷
 
+### Pi 1.10.0 上游：轮次启动失败后恢复空闲，但扩展收不到结算事件
+
+Pi 在准备轮次时就把 Main 标为忙碌。如果准备过程在 `agent_start` 前失败，`isIdle()` 会恢复为 `true`，但 Pi 不发出 `agent_start` 或 `agent_settled`。扩展的 `pi.sendMessage()` 和 `pi.sendUserMessage()` 返回 `void`。宿主能收到 `send_message` 或 `send_user_message` 错误，调用扩展却无法通过返回值判断本次启动是否成功。
+
+复现时让 `before_agent_start` 扩展向 `event.systemPromptOptions.sections` 写入保留名称 `preamble`。Pi 在构建提示词时拒绝该名称，未发出模型请求。仅让处理器抛错通常不会复现，Pi 会捕获该异常并继续准备轮次。
+
+- **发给 Main 的 `msg_write`**：跨会话发送方已收到 Socket 确认，但触发启动的消息没有进入接收方历史，下一次正常请求也不可见。同会话子节点发给 Main 的消息共用这条交接路径。
+- **异步 Shell**：触发启动的[运行中通知](async-shell.md#运行中通知)或自动完成消息可能没有写入历史。如果通知唤醒 Main 后，同一 Job 在 `agent_start` 前结束，暂存的终态可能延迟到下一次无关启动才交付。启动准备期间另行排队的通知也可能到下一轮的第二次模型请求才可见。
+- **RPC `main.input`**：仅加载扩展时返回的 `submitted` 只表示已提交。完整 SDK 宿主直接观察 `prompt()` 的结果，能向调用方报告此次准入前失败。
+
+先排除启动错误，再核对原分支历史和任务日志。持久会话可通过[恢复证据](async-shell.md#会话恢复证据)确认 Shell 终态，不能据此还原通知正文或普通消息。Harness 不轮询空闲状态，也不自动重放交接结果未知的消息。升级 Pi 时复核启动失败事件和扩展能否获知单次交接结果。
+
 ### Harness 升级不会自动替换已安装的 `pi-job`
 
 `pi-job` 是 `go/` 中独立构建的原生异步 Shell CLI，不属于 npm 中的 Pi SDK 依赖。升级 Harness、Pi SDK 或 TypeScript 宿主代码不会自动替换 Pi agent 目录下已经安装的 `pi-job` 二进制；如果只重启 Pi，宿主可能继续使用旧的 Job 协议或生命周期实现。
